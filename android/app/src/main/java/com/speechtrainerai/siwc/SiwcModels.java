@@ -16,8 +16,15 @@ final class SiwcModels {
     static final String NETWORK_ERROR = "NETWORK_ERROR";
     static final String STORAGE_ERROR = "STORAGE_ERROR";
     static final String ACCOUNT_MISMATCH = "ACCOUNT_MISMATCH";
+    static final String NOT_AUTHENTICATED = "NOT_AUTHENTICATED";
+    static final String INVALID_PROMPT = "INVALID_PROMPT";
+    static final String INVALID_MODEL = "INVALID_MODEL";
+    static final String API_ERROR = "API_ERROR";
+    static final String INVALID_RESPONSE = "INVALID_RESPONSE";
+    static final String REQUEST_FAILED = "REQUEST_FAILED";
 
     static final String RESOURCE = "https://api.openai.com/v1";
+    static final String MODELS_URL = RESOURCE + "/models";
     static final String AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize";
     static final String TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token";
     static final String DISCOVERY_URL = "https://auth.openai.com/.well-known/openid-configuration";
@@ -74,6 +81,16 @@ final class SiwcModels {
             this.idToken = idToken;
             this.scopes = scopes;
             this.expiresAt = expiresAt;
+        }
+    }
+
+    static final class AvailableModel {
+        final String slug;
+        final String displayName;
+
+        AvailableModel(String slug, String displayName) {
+            this.slug = slug;
+            this.displayName = displayName;
         }
     }
 

@@ -32,8 +32,18 @@ public final class SiwcModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
+    public void getAvailableModels(Promise promise) {
+        oauthManager.getAvailableModels(promise);
+    }
+
+    @ReactMethod
     public void signOut(Promise promise) {
         oauthManager.signOut(promise);
+    }
+
+    @ReactMethod
+    public void sendPrompt(String prompt, String model, Promise promise) {
+        oauthManager.sendPrompt(prompt, model, promise);
     }
 
     @Override public void invalidate() {

@@ -29,6 +29,7 @@ import { dataRows } from "./testPhraseData";
 import { get } from "react-native/Libraries/TurboModule/TurboModuleRegistry";
 import { convertToTaskDisplayItem, CreateTask, LearnTask } from "../helpers/getNextItemUid";
 import { ErrorItemsTask } from "../components/TaskEditor";
+import { SiwcTest } from "../OAuth/siwc";
 
 export async function dropPhrasesTable() {
   const db = await openSpeechDb();
@@ -165,9 +166,10 @@ export async function getSelTopicItems(): Promise<SpItem[]> {
 // }
 
 export async function test(){
-  let allItems = (await loadAllPhrases()).filter(itm=>itm.topic == 'IntrvAnsw');
+  //let allItems = (await loadAllPhrases()).filter(itm=>itm.topic == 'IntrvAnsw');
   //let allItems = (await loadAllPhrases());
-  console.log(allItems); 
+  //console.log(allItems); 
+  await SiwcTest();
   // const tl = getAppSettingValue<LearnTask[]>('taskList');
   // const newTaskList = tl.filter(t=>t.name !== ErrorItemsTask);
   // setAppSettingValue('taskList',newTaskList);

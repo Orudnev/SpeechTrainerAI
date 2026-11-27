@@ -24,7 +24,9 @@ import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.proc.ConfigurableJWTProcessor;
 import com.nimbusds.jwt.proc.DefaultJWTProcessor;
 import org.json.JSONArray;
+import java.io.BufferedReader;
 import okhttp3.FormBody;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -33,6 +35,7 @@ import okhttp3.Response;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
@@ -40,8 +43,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -63,11 +68,15 @@ final class SiwcOAuthManager {
     private static final String KEY_ALIAS = "SpeechTrainerAI.SIWC.pending.v1";
     static final long TRANSACTION_TTL_MS = 5 * 60 * 1000L;
     private static final int CALLBACK_TIMEOUT_MS = (int) TRANSACTION_TTL_MS;
+    private static final String RESPONSES_URL = SiwcModels.RESOURCE + "/responses";
+    private static final MediaType JSON_MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
 
     private final Context appContext;
     private final SharedPreferences prefs;
     private final OkHttpClient http;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService promptExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService modelsExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SiwcAttemptState attempts = new SiwcAttemptState();
     private volatile SiwcModels.TokenResponse memoryTokens;
@@ -116,8 +125,11 @@ final class SiwcOAuthManager {
                 try { savePendingTransaction(tx, System.currentTimeMillis()); }
                 catch (Exception e) { storageFailure[0] = e; }
             })) return;
-            if (storageFailure[0] != null)
+            if (storageFailure[0] != null) {
+                android.util.Log.e("SiwcOAuthManager",
+                        "Failed to save pending sign-in transaction.", storageFailure[0]);
                 throw new OAuthFailure(SiwcModels.STORAGE_ERROR, "Could not save the pending sign-in.");
+            }
             listener.setOnCallbackConsumed(() -> {
                 final boolean[] cleared = {false};
                 if (!attempts.runIfCurrent(attempt, () -> cleared[0] = clearPendingTransaction())
@@ -421,9 +433,12 @@ final class SiwcOAuthManager {
         json.put("state", tx.state); json.put("nonce", tx.nonce); json.put("verifier", tx.verifier);
         json.put("redirect_uri", tx.redirectUri); json.put("client_id", tx.clientId);
         json.put("new_registration", tx.newRegistration); json.put("created_at", createdAt);
-        byte[] iv = new byte[12]; new SecureRandom().nextBytes(iv);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(128, iv));
+        // Android Keystore requires a provider-generated IV for keys configured with
+        // randomized encryption. Persist that IV with the ciphertext for decryption.
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+        byte[] iv = cipher.getIV();
+        if (iv == null || iv.length != 12) throw new IOException("Could not generate encryption IV.");
         byte[] encrypted = cipher.doFinal(json.toString().getBytes(StandardCharsets.UTF_8));
         byte[] envelope = new byte[iv.length + encrypted.length];
         System.arraycopy(iv, 0, envelope, 0, iv.length);
@@ -513,6 +528,293 @@ final class SiwcOAuthManager {
         return status;
     }
 
+    void getAvailableModels(Promise promise) {
+        try {
+            modelsExecutor.execute(() -> {
+                SiwcModels.TokenResponse tokens = memoryTokens;
+                if (tokens == null || tokens.accessToken == null || tokens.accessToken.trim().isEmpty()
+                        || tokens.expiresAt <= System.currentTimeMillis()) {
+                    promise.reject(SiwcModels.NOT_AUTHENTICATED,
+                            "Sign in before requesting the available models.");
+                    return;
+                }
+                try {
+                    List<SiwcModels.AvailableModel> models = fetchAvailableModels(
+                            http, SiwcModels.MODELS_URL, tokens.accessToken);
+                    WritableArray result = Arguments.createArray();
+                    for (SiwcModels.AvailableModel model : models) {
+                        WritableMap item = Arguments.createMap();
+                        item.putString("slug", model.slug);
+                        item.putString("displayName", model.displayName);
+                        result.pushMap(item);
+                    }
+                    promise.resolve(result);
+                } catch (ModelListFailure failure) {
+                    promise.reject(failure.code, failure.getMessage());
+                }
+            });
+        } catch (RuntimeException rejected) {
+            promise.reject(SiwcModels.REQUEST_FAILED, "The model list request could not be started.");
+        }
+    }
+
+    static List<SiwcModels.AvailableModel> fetchAvailableModels(
+            OkHttpClient client, String endpoint, String accessToken) throws ModelListFailure {
+        if (accessToken == null || accessToken.trim().isEmpty()) {
+            throw new ModelListFailure(SiwcModels.NOT_AUTHENTICATED,
+                    "Sign in before requesting the available models.");
+        }
+        try {
+            Request request = new Request.Builder().url(endpoint)
+                    .header("Authorization", "Bearer " + accessToken)
+                    .get()
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                String body = response.body() == null ? "" : response.body().string();
+                if (!response.isSuccessful()) {
+                    throw new ModelListFailure(SiwcModels.API_ERROR,
+                            "Models API returned HTTP " + response.code() + ".");
+                }
+                final JSONObject root;
+                try {
+                    root = new JSONObject(body);
+                } catch (Exception malformedJson) {
+                    throw new ModelListFailure(SiwcModels.INVALID_RESPONSE,
+                            "The models API returned invalid JSON.");
+                }
+                JSONArray models = root.optJSONArray("models");
+                if (models == null) {
+                    throw new ModelListFailure(SiwcModels.INVALID_RESPONSE,
+                            "The models API response did not contain a models array.");
+                }
+                List<SiwcModels.AvailableModel> result = new ArrayList<>();
+                for (int i = 0; i < models.length(); i++) {
+                    JSONObject model = models.optJSONObject(i);
+                    if (model == null || !(model.opt("visibility") instanceof String)
+                            || !"list".equals(model.optString("visibility"))) continue;
+                    Object slug = model.opt("slug");
+                    Object displayName = model.opt("display_name");
+                    if (!(slug instanceof String) || ((String) slug).trim().isEmpty()
+                            || !(displayName instanceof String) || ((String) displayName).trim().isEmpty()) continue;
+                    result.add(new SiwcModels.AvailableModel((String) slug, (String) displayName));
+                }
+                return result;
+            }
+        } catch (ModelListFailure failure) {
+            throw failure;
+        } catch (IOException networkError) {
+            throw new ModelListFailure(SiwcModels.NETWORK_ERROR,
+                    "A network error interrupted the models request.");
+        } catch (Exception failure) {
+            throw new ModelListFailure(SiwcModels.REQUEST_FAILED,
+                    "The available models request could not be completed.");
+        }
+    }
+
+    static final class ModelListFailure extends Exception {
+        final String code;
+        ModelListFailure(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    void sendPrompt(String prompt, String model, Promise promise) {
+        try {
+            promptExecutor.execute(() -> {
+                SiwcModels.TokenResponse tokens = memoryTokens;
+                if (tokens == null || tokens.accessToken == null || tokens.accessToken.trim().isEmpty()
+                        || tokens.expiresAt <= System.currentTimeMillis()) {
+                    promise.reject(SiwcModels.NOT_AUTHENTICATED,
+                            "Sign in before sending a prompt; the access token is unavailable or expired.");
+                    return;
+                }
+                try {
+                    String text = executePrompt(http, RESPONSES_URL, tokens.accessToken, model, prompt);
+                    WritableMap result = Arguments.createMap();
+                    result.putString("text", text);
+                    promise.resolve(result);
+                } catch (PromptFailure failure) {
+                    android.util.Log.w("SiwcOAuthManager", "Responses API request failed: "
+                            + failure.code + " - " + failure.getMessage());
+                    promise.reject(failure.code, failure.getMessage());
+                }
+            });
+        } catch (RuntimeException rejected) {
+            promise.reject(SiwcModels.REQUEST_FAILED, "The prompt request could not be started.");
+        }
+    }
+
+    static String executePrompt(OkHttpClient client, String endpoint, String accessToken,
+                                String model, String prompt) throws PromptFailure {
+        if (prompt == null || prompt.trim().isEmpty())
+            throw new PromptFailure(SiwcModels.INVALID_PROMPT, "Prompt must not be empty.");
+        if (model == null || !model.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"))
+            throw new PromptFailure(SiwcModels.INVALID_MODEL, "A valid model name is required.");
+        if (accessToken == null || accessToken.trim().isEmpty())
+            throw new PromptFailure(SiwcModels.NOT_AUTHENTICATED, "Sign in before sending a prompt.");
+
+        try {
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            JSONArray input = new JSONArray();
+            input.put(new JSONObject().put("role", "user").put("content", prompt));
+            body.put("input", input);
+            body.put("store", false);
+            body.put("stream", true);
+            Request request = new Request.Builder().url(endpoint)
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Content-Type", "application/json")
+                    .post(RequestBody.create(JSON_MEDIA_TYPE, body.toString()))
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                String responseBody = response.body() == null ? "" : response.body().string();
+                if (!response.isSuccessful()) {
+                    throw new PromptFailure(SiwcModels.API_ERROR,
+                            extractApiError(responseBody, response.code()));
+                }
+                return extractResponseStream(responseBody);
+            }
+        } catch (PromptFailure failure) {
+            throw failure;
+        } catch (IOException networkError) {
+            throw new PromptFailure(SiwcModels.NETWORK_ERROR,
+                    "A network error interrupted the prompt request.");
+        } catch (Exception failure) {
+            throw new PromptFailure(SiwcModels.REQUEST_FAILED,
+                    "The prompt request could not be completed.");
+        }
+    }
+
+    static String extractResponseStream(String eventStream) throws PromptFailure {
+        StringBuilder outputText = new StringBuilder();
+        boolean completed = false;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new java.io.ByteArrayInputStream(eventStream.getBytes(StandardCharsets.UTF_8)),
+                StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (!line.startsWith("data:")) continue;
+                String data = line.substring("data:".length()).trim();
+                if (data.isEmpty() || "[DONE]".equals(data)) continue;
+                final JSONObject event;
+                try {
+                    event = new JSONObject(data);
+                } catch (Exception invalidEvent) {
+                    throw new PromptFailure(SiwcModels.INVALID_RESPONSE,
+                            "The model returned an invalid response event.");
+                }
+                String type = event.optString("type", "");
+                if ("response.output_text.delta".equals(type)) {
+                    outputText.append(event.optString("delta", ""));
+                } else if ("response.failed".equals(type)) {
+                    JSONObject response = event.optJSONObject("response");
+                    throw new PromptFailure(SiwcModels.API_ERROR, response == null
+                            ? "The model request failed."
+                            : extractResponseError(response, "The model request failed."));
+                } else if ("response.incomplete".equals(type)) {
+                    throw new PromptFailure(SiwcModels.REQUEST_FAILED,
+                            "The model response was incomplete.");
+                } else if ("response.completed".equals(type)) {
+                    completed = true;
+                    if (outputText.length() == 0) {
+                        JSONObject response = event.optJSONObject("response");
+                        if (response != null) {
+                            try {
+                                outputText.append(extractResponseText(response.toString()));
+                            } catch (PromptFailure ignored) {
+                                // The final response can legitimately contain no text;
+                                // report that consistently after consuming the stream.
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (PromptFailure failure) {
+            throw failure;
+        } catch (IOException failure) {
+            throw new PromptFailure(SiwcModels.NETWORK_ERROR,
+                    "A network error interrupted the prompt response.");
+        }
+        if (!completed)
+            throw new PromptFailure(SiwcModels.INVALID_RESPONSE,
+                    "The model response stream ended before completion.");
+        if (outputText.length() == 0)
+            throw new PromptFailure(SiwcModels.INVALID_RESPONSE,
+                    "The model response did not contain any output text.");
+        return outputText.toString();
+    }
+
+    static String extractResponseText(String responseBody) throws PromptFailure {
+        try {
+            JSONObject response = new JSONObject(responseBody);
+            String status = response.optString("status", "");
+            if (!status.isEmpty() && !"completed".equals(status)) {
+                throw new PromptFailure(SiwcModels.REQUEST_FAILED,
+                        extractResponseError(response, "The model response did not complete successfully."));
+            }
+            if (response.has("error") && !response.isNull("error")) {
+                throw new PromptFailure(SiwcModels.REQUEST_FAILED,
+                        extractResponseError(response, "The model request failed."));
+            }
+            StringBuilder result = new StringBuilder();
+            JSONArray output = response.optJSONArray("output");
+            if (output != null) {
+                for (int i = 0; i < output.length(); i++) {
+                    JSONObject item = output.optJSONObject(i);
+                    if (item == null || !"message".equals(item.optString("type"))) continue;
+                    JSONArray content = item.optJSONArray("content");
+                    if (content == null) continue;
+                    for (int j = 0; j < content.length(); j++) {
+                        JSONObject part = content.optJSONObject(j);
+                        if (part != null && "output_text".equals(part.optString("type"))) {
+                            String text = part.optString("text", "");
+                            if (!text.isEmpty()) {
+                                if (result.length() > 0) result.append('\n');
+                                result.append(text);
+                            }
+                        }
+                    }
+                }
+            }
+            if (result.length() == 0)
+                throw new PromptFailure(SiwcModels.INVALID_RESPONSE,
+                        "The model response did not contain any output text.");
+            return result.toString();
+        } catch (PromptFailure failure) {
+            throw failure;
+        } catch (Exception invalidJson) {
+            throw new PromptFailure(SiwcModels.INVALID_RESPONSE,
+                    "The model returned an invalid response.");
+        }
+    }
+
+    private static String extractApiError(String body, int statusCode) {
+        String fallback = "OpenAI API returned HTTP " + statusCode + ".";
+        try {
+            JSONObject response = new JSONObject(body);
+            return extractResponseError(response, fallback);
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private static String extractResponseError(JSONObject response, String fallback) {
+        JSONObject error = response.optJSONObject("error");
+        if (error == null) return fallback;
+        String message = error.optString("message", "").trim();
+        if (message.isEmpty()) return fallback;
+        return message.length() > 500 ? message.substring(0, 500) : message;
+    }
+
+    static final class PromptFailure extends Exception {
+        final String code;
+        PromptFailure(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
     void signOut(Promise promise) {
         SiwcAttemptState.Attempt cancelled;
         boolean cleared;
@@ -537,6 +839,8 @@ final class SiwcOAuthManager {
             memoryIdentity = null;
         }
         executor.shutdownNow();
+        promptExecutor.shutdownNow();
+        modelsExecutor.shutdownNow();
     }
 
     private static String safeErrorMessage(String code) {

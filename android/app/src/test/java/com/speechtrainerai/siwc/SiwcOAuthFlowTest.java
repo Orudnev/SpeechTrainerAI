@@ -8,6 +8,7 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.facebook.react.bridge.Promise;
+import org.json.JSONObject;
 
 import org.junit.Test;
 
@@ -22,6 +23,83 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class SiwcOAuthFlowTest {
+    private interface PromptCall {
+        String run() throws Exception;
+    }
+
+    private static void assertPromptError(String expectedCode, PromptCall call) throws Exception {
+        try {
+            call.run();
+            fail("Expected prompt error " + expectedCode);
+        } catch (SiwcOAuthManager.PromptFailure failure) {
+            assertEquals(expectedCode, failure.code);
+            assertNotNull(failure.getMessage());
+            assertFalse(failure.getMessage().contains("synthetic-access"));
+        }
+    }
+
+    @Test public void sendPromptRejectsMissingAuthenticationAndEmptyPrompt() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
+            assertPromptError(SiwcModels.NOT_AUTHENTICATED, () -> SiwcOAuthManager.executePrompt(
+                    new OkHttpClient(), server.url("/responses").toString(), null, "gpt-test", "hello"));
+            assertPromptError(SiwcModels.INVALID_PROMPT, () -> SiwcOAuthManager.executePrompt(
+                    new OkHttpClient(), server.url("/responses").toString(), "token", "gpt-test", "  "));
+            assertEquals(0, server.getRequestCount());
+        }
+    }
+
+    @Test public void sendPromptBuildsExpectedRequestAndExtractsTextFromMultipleBlocks() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream")
+                    .setBody("data: {\"type\":\"response.output_text.delta\",\"delta\":\"First part\"}\n\n"
+                            + "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\nSecond part\"}\n\n"
+                            + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"));
+            server.start();
+            String text = SiwcOAuthManager.executePrompt(new OkHttpClient(),
+                    server.url("/v1/responses").toString(), "synthetic-access", "gpt-test", "hello there");
+            assertEquals("First part\nSecond part", text);
+            RecordedRequest request = server.takeRequest();
+            assertEquals("POST", request.getMethod());
+            assertEquals("/v1/responses", request.getPath());
+            assertEquals("Bearer synthetic-access", request.getHeader("Authorization"));
+            assertTrue(request.getHeader("Content-Type").startsWith("application/json"));
+            JSONObject body = new JSONObject(request.getBody().readUtf8());
+            assertEquals("gpt-test", body.getString("model"));
+            assertEquals("user", body.getJSONArray("input").getJSONObject(0).getString("role"));
+            assertEquals("hello there", body.getJSONArray("input").getJSONObject(0).getString("content"));
+            assertFalse(body.getBoolean("store"));
+            assertTrue(body.getBoolean("stream"));
+        }
+    }
+
+    @Test public void sendPromptMapsHttpAndMalformedResponsesToControlledErrors() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                    .setBody("{\"error\":{\"message\":\"Invalid access\"}}"));
+            server.enqueue(new MockResponse().setResponseCode(200).setBody("data: not-json\n\n"));
+            server.enqueue(new MockResponse().setResponseCode(200).setBody(
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"));
+            server.enqueue(new MockResponse().setResponseCode(200).setBody(
+                    "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"Model request failed\"}}}\n\n"));
+            server.start();
+            String endpoint = server.url("/responses").toString();
+            assertPromptError(SiwcModels.API_ERROR, () -> SiwcOAuthManager.executePrompt(
+                    new OkHttpClient(), endpoint, "token", "gpt-test", "hello"));
+            assertPromptError(SiwcModels.INVALID_RESPONSE, () -> SiwcOAuthManager.executePrompt(
+                    new OkHttpClient(), endpoint, "token", "gpt-test", "hello"));
+            assertPromptError(SiwcModels.INVALID_RESPONSE, () -> SiwcOAuthManager.executePrompt(
+                    new OkHttpClient(), endpoint, "token", "gpt-test", "hello"));
+            assertPromptError(SiwcModels.API_ERROR, () -> SiwcOAuthManager.executePrompt(
+                    new OkHttpClient(), endpoint, "token", "gpt-test", "hello"));
+        }
+    }
+
+    @Test public void sendPromptRejectsInvalidModel() throws Exception {
+        assertPromptError(SiwcModels.INVALID_MODEL, () -> SiwcOAuthManager.executePrompt(
+                new OkHttpClient(), "https://example.invalid/responses", "token", "", "hello"));
+    }
+
     @Test public void pkceUsesRfc7636S256Vector() throws Exception {
         assertEquals("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", SiwcOAuthManager.codeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
     }
