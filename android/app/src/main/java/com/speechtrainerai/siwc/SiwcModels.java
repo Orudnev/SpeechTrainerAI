@@ -1,0 +1,81 @@
+package com.speechtrainerai.siwc;
+
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+
+final class SiwcModels {
+    static final String AUTH_CANCELLED = "AUTH_CANCELLED";
+    static final String AUTH_FAILED = "AUTH_FAILED";
+    static final String INVALID_STATE = "INVALID_STATE";
+    static final String TOKEN_EXCHANGE_FAILED = "TOKEN_EXCHANGE_FAILED";
+    static final String ID_TOKEN_INVALID = "ID_TOKEN_INVALID";
+    static final String REQUIRED_SCOPE_MISSING = "REQUIRED_SCOPE_MISSING";
+    static final String CALLBACK_TIMEOUT = "CALLBACK_TIMEOUT";
+    static final String CALLBACK_SERVER_ERROR = "CALLBACK_SERVER_ERROR";
+    static final String NETWORK_ERROR = "NETWORK_ERROR";
+    static final String STORAGE_ERROR = "STORAGE_ERROR";
+    static final String ACCOUNT_MISMATCH = "ACCOUNT_MISMATCH";
+
+    static final String RESOURCE = "https://api.openai.com/v1";
+    static final String AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize";
+    static final String TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token";
+    static final String DISCOVERY_URL = "https://auth.openai.com/.well-known/openid-configuration";
+    static final String CALLBACK_PATH = "/auth/callback";
+    static final Set<String> REQUIRED_SCOPES;
+
+    static {
+        Set<String> scopes = new HashSet<>();
+        Collections.addAll(scopes, "openid", "profile", "email", "offline_access",
+                "resource.invoke", "chatgpt.tokens.use.direct");
+        REQUIRED_SCOPES = Collections.unmodifiableSet(scopes);
+    }
+
+    static final class OAuthTransaction {
+        final String state;
+        final String nonce;
+        final String verifier;
+        final String redirectUri;
+        final String clientId;
+        final boolean newRegistration;
+
+        OAuthTransaction(String state, String nonce, String verifier, String redirectUri,
+                         String clientId, boolean newRegistration) {
+            this.state = state;
+            this.nonce = nonce;
+            this.verifier = verifier;
+            this.redirectUri = redirectUri;
+            this.clientId = clientId;
+            this.newRegistration = newRegistration;
+        }
+    }
+
+    static final class Callback {
+        final String code;
+        final String clientId;
+
+        Callback(String code, String clientId) {
+            this.code = code;
+            this.clientId = clientId;
+        }
+    }
+
+    static final class TokenResponse {
+        final String accessToken;
+        final String refreshToken;
+        final String idToken;
+        final Set<String> scopes;
+        final long expiresAt;
+
+        TokenResponse(String accessToken, String refreshToken, String idToken,
+                      Set<String> scopes, long expiresAt) {
+            this.accessToken = accessToken;
+            this.refreshToken = refreshToken;
+            this.idToken = idToken;
+            this.scopes = scopes;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    private SiwcModels() {}
+}
