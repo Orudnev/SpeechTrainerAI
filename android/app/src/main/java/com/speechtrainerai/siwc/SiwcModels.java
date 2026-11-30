@@ -71,14 +71,16 @@ final class SiwcModels {
         final String accessToken;
         final String refreshToken;
         final String idToken;
+        final String tokenType;
         final Set<String> scopes;
         final long expiresAt;
 
-        TokenResponse(String accessToken, String refreshToken, String idToken,
+        TokenResponse(String accessToken, String refreshToken, String idToken, String tokenType,
                       Set<String> scopes, long expiresAt) {
             this.accessToken = accessToken;
             this.refreshToken = refreshToken;
             this.idToken = idToken;
+            this.tokenType = tokenType;
             this.scopes = scopes;
             this.expiresAt = expiresAt;
         }

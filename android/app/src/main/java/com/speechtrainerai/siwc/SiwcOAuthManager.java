@@ -73,6 +73,7 @@ final class SiwcOAuthManager {
 
     private final Context appContext;
     private final SharedPreferences prefs;
+    private final SiwcCredentialStore credentialStore;
     private final OkHttpClient http;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService promptExecutor = Executors.newSingleThreadExecutor();
@@ -85,7 +86,24 @@ final class SiwcOAuthManager {
     SiwcOAuthManager(Context context) {
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        credentialStore = new SiwcCredentialStore(appContext);
         http = new OkHttpClient.Builder().build();
+        executor.execute(this::restoreCredentials);
+    }
+
+    private void restoreCredentials() {
+        try {
+            SiwcCredentials c=credentialStore.loadCredentials(); if(c==null)return;
+            String registered=prefs.getString(CLIENT_ID,null), host=prefs.getString(HOST_ID,null);
+            if(!c.clientId.equals(registered)||!c.hostId.equals(host)) return;
+            String subjectKey=subjectKey(c.clientId);
+            String registeredSubject=prefs.getString(subjectKey,null);
+            if(registeredSubject==null||!identityMatches(registeredSubject,c.subject))return;
+            JSONObject identity=new JSONObject(); identity.put("sub",c.subject); identity.put("id_token",c.idToken);
+            if(c.name!=null)identity.put("name",c.name); if(c.email!=null)identity.put("email",c.email);
+            memoryTokens=new SiwcModels.TokenResponse(c.accessToken,c.refreshToken,c.idToken,c.tokenType,c.scopes,c.expiresAt);
+            memoryIdentity=identity;
+        } catch(Exception e) { android.util.Log.w("SiwcOAuthManager","Could not restore SIWC credentials.",e); }
     }
 
     void signIn(Activity activity, Promise promise) {
@@ -174,6 +192,11 @@ final class SiwcOAuthManager {
                 throw new OAuthFailure(SiwcModels.REQUIRED_SCOPE_MISSING,
                         "ChatGPT plan usage permission was not granted.");
             }
+            SiwcCredentials credentials=new SiwcCredentials(tokens.accessToken,tokens.refreshToken,tokens.idToken,
+                    tokens.tokenType,tokens.expiresAt,tokens.scopes,issuedClientId,getExtAgentHostId(),subject,
+                    identity.optString("name",null),identity.optString("email",null),System.currentTimeMillis());
+            try { credentialStore.saveCredentials(credentials); }
+            catch(Exception storageError) { throw new OAuthFailure(SiwcModels.STORAGE_ERROR,"Could not securely save the SIWC session."); }
             WritableMap result = createSignInResult(identity, tokens.scopes);
             if (!attempts.runIfCurrent(attempt, () -> {
                 memoryTokens = tokens;
@@ -319,7 +342,7 @@ final class SiwcOAuthManager {
             if (access.isEmpty() || refresh.isEmpty() || id.isEmpty() || expires <= 0)
                 throw new OAuthFailure(SiwcModels.TOKEN_EXCHANGE_FAILED, "Token response was incomplete.");
             Set<String> scopes = parseScopes(scopeString);
-            return new SiwcModels.TokenResponse(access, refresh, id, scopes,
+            return new SiwcModels.TokenResponse(access, refresh, id, json.optString("token_type","Bearer"), scopes,
                     System.currentTimeMillis() + expires * 1000L);
         }
     }
@@ -403,11 +426,8 @@ final class SiwcOAuthManager {
             throws OAuthFailure {
         if (subject == null || subject.trim().isEmpty())
             throw new OAuthFailure(SiwcModels.ID_TOKEN_INVALID, "Identity token subject is missing.");
-        String key;
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(clientId.getBytes(StandardCharsets.UTF_8));
-            key = SUBJECT_PREFIX + Base64URL.encode(digest).toString();
-        } catch (Exception e) {
+        final String key;
+        try { key=subjectKey(clientId); } catch (Exception e) {
             throw new OAuthFailure(SiwcModels.STORAGE_ERROR, "Could not identify the registered account.");
         }
         String existingSubject = prefs.getString(key, null);
@@ -419,6 +439,11 @@ final class SiwcOAuthManager {
             if (!attempts.runIfCurrent(attempt, () -> saved[0] = prefs.edit().putString(key, subject).commit())) return;
             if (!saved[0]) throw new OAuthFailure(SiwcModels.STORAGE_ERROR, "Could not save the account identity.");
         }
+    }
+
+    private static String subjectKey(String clientId) throws Exception {
+        byte[] digest=MessageDigest.getInstance("SHA-256").digest(clientId.getBytes(StandardCharsets.UTF_8));
+        return SUBJECT_PREFIX+Base64URL.encode(digest).toString();
     }
 
     private JSONObject getJson(String url) throws Exception {
@@ -513,7 +538,7 @@ final class SiwcOAuthManager {
         return result;
     }
 
-    WritableMap getConnectionStatus() {
+    private WritableMap connectionStatus() {
         WritableMap status = Arguments.createMap();
         status.putBoolean("connected", memoryTokens != null);
         if (memoryTokens != null && memoryIdentity != null) {
@@ -526,6 +551,11 @@ final class SiwcOAuthManager {
             status.putArray("scopes", scopes);
         }
         return status;
+    }
+
+    void getConnectionStatus(Promise promise) {
+        try { executor.execute(() -> promise.resolve(connectionStatus())); }
+        catch(RuntimeException e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not read the SIWC connection state."); }
     }
 
     void getAvailableModels(Promise promise) {
@@ -816,17 +846,18 @@ final class SiwcOAuthManager {
     }
 
     void signOut(Promise promise) {
-        SiwcAttemptState.Attempt cancelled;
-        boolean cleared;
         synchronized (attempts) {
-            cancelled = attempts.cancelActive(SiwcModels.AUTH_CANCELLED, "Sign-in was cancelled.");
+            SiwcAttemptState.Attempt cancelled = attempts.cancelActive(SiwcModels.AUTH_CANCELLED, "Sign-in was cancelled.");
             if (cancelled != null && cancelled.callbackServer != null) cancelled.callbackServer.close();
             memoryTokens = null;
             memoryIdentity = null;
-            cleared = clearPendingTransaction();
         }
-        if (cleared) promise.resolve(null);
-        else promise.reject(SiwcModels.STORAGE_ERROR, "Could not clear the pending sign-in.");
+        try { executor.execute(() -> {
+            try { credentialStore.clearCredentials(); }
+            catch(Exception e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the saved SIWC session."); return; }
+            if(clearPendingTransaction()) promise.resolve(null);
+            else promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the pending sign-in.");
+        }); } catch(RuntimeException e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the saved SIWC session."); }
     }
 
     void onReactContextDestroyed() {

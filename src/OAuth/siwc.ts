@@ -58,16 +58,27 @@ export const SiwcService = {
 
 
 export async function SiwcTest() {
-    console.log('SiwcTest started');
-
     try {
-        const auth = await SiwcService.signIn();
-        console.log('Auth:', JSON.stringify(auth, null, 2));
+        let status = await SiwcService.getConnectionStatus();
 
-        const status = await SiwcService.getConnectionStatus();
-        console.log('Status:', JSON.stringify(status, null, 2));
+        console.log(
+            'Initial status:',
+            JSON.stringify(status, null, 2)
+        );
 
-        console.log('Requesting available models...');
+        if (!status.connected) {
+            console.log('Not connected. Starting sign-in...');
+            await SiwcService.signIn();
+
+            status = await SiwcService.getConnectionStatus();
+        } else {
+            console.log('Restored existing SIWC session.');
+        }
+
+        console.log(
+            'Final status:',
+            JSON.stringify(status, null, 2)
+        );
 
         const models = await SiwcService.getAvailableModels();
 
@@ -84,12 +95,7 @@ export async function SiwcTest() {
         console.log('LLM answer:', result.text);
 
     } catch (e: any) {
-        console.log('SiwcTest error message:', e?.message);
-        console.log('SiwcTest error code:', e?.code);
-        console.log('SiwcTest error object:', e);
-    } finally {
-        await SiwcService.signOut();
-        console.log('Signed out');
+        console.log('Error:', e?.message, e?.code);
     }
 }
 

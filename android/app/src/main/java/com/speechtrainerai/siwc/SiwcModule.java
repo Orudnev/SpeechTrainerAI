@@ -23,12 +23,7 @@ public final class SiwcModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void getConnectionStatus(Promise promise) {
-        try {
-            WritableMap status = oauthManager.getConnectionStatus();
-            promise.resolve(status);
-        } catch (Exception e) {
-            promise.reject(SiwcModels.STORAGE_ERROR, "Could not read the SIWC connection state.");
-        }
+        oauthManager.getConnectionStatus(promise);
     }
 
     @ReactMethod
