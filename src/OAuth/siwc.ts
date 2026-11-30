@@ -1,6 +1,6 @@
 
 
-import { NativeModules } from 'react-native';
+import { NativeEventEmitter, NativeModules } from 'react-native';
 
 interface SiwcAccount {
     email?: string;
@@ -23,6 +23,12 @@ interface SiwcPromptResult {
     text: string;
 }
 
+interface SiwcStreamEvent {
+    requestId: string;
+    type: string;
+    delta?: string;
+}
+
 export interface SiwcModel {
     slug: string;
     displayName: string;
@@ -36,6 +42,7 @@ interface SiwcNativeModule {
     getConnectionStatus(): Promise<SiwcConnectionStatus>;
     getAvailableModels(): Promise<SiwcModel[]>;
     sendPrompt(prompt: string, model: string): Promise<SiwcPromptResult>;
+    sendPromptStream(prompt: string, model: string, requestId: string): Promise<SiwcPromptResult>;
 }
 
 interface SiwcRefreshDiagnostics {
@@ -56,6 +63,7 @@ interface SiwcDebugNativeModule {
 
 const nativeModule = NativeModules.SiwcModule as
     SiwcNativeModule;
+const createSiwcEmitter = () => new NativeEventEmitter(NativeModules.SiwcModule);
 const siwcDebugModule = NativeModules.SiwcDebugModule as
     SiwcDebugNativeModule | undefined;
 
@@ -71,8 +79,34 @@ export const SiwcService = {
         nativeModule.getAvailableModels(),
 
     sendPrompt: (prompt: string, model = DEFAULT_SIWC_MODEL) =>
-        nativeModule.sendPrompt(prompt, model)
+        nativeModule.sendPrompt(prompt, model),
+
+    sendPromptStream: (prompt: string, model: string, onDelta: (delta: string) => void) => {
+        const requestId = `${Date.now()}-${++streamRequestSequence}-${Math.random().toString(36).slice(2)}`;
+        let accumulatedText = '';
+        let callbackError: unknown;
+        let callbackFailed = false;
+        const subscription = createSiwcEmitter().addListener('siwcStreamEvent', (event: SiwcStreamEvent) => {
+            if (event.requestId !== requestId || event.type !== 'response.output_text.delta' || typeof event.delta !== 'string') return;
+            accumulatedText += event.delta;
+            if (!callbackFailed) {
+                try { onDelta(event.delta); }
+                catch (error) { callbackFailed = true; callbackError = error; }
+            }
+        });
+
+        let nativePromise: Promise<SiwcPromptResult>;
+        try { nativePromise = nativeModule.sendPromptStream(prompt, model, requestId); }
+        catch (error) { subscription.remove(); return Promise.reject(error); }
+        return nativePromise.then(result => {
+            if (callbackFailed) throw callbackError;
+            if (result.text !== accumulatedText) throw new Error('Streamed deltas did not match the completed response.');
+            return result;
+        }).finally(() => subscription.remove());
+    }
 };
+
+let streamRequestSequence = 0;
 
 
 export async function SiwcTest(options: { refreshScenario?: boolean; bypassEarliestRefreshAt?: boolean } = {}) {
@@ -178,6 +212,24 @@ export async function SiwcRefreshTest(bypassEarliestRefreshAt = false) {
     } finally {
         await siwcDebugModule.resetExpiryOverrideForTesting();
     }
+}
+
+/** Manual SIWC streaming check for debug builds. Requires an existing session. */
+export async function SiwcStreamTest() {
+    const status = await SiwcService.getConnectionStatus();
+    if (!status.connected) throw new Error('SIWC is not connected. Sign in before running the streaming test.');
+    let streamedText = '';
+    const result = await SiwcService.sendPromptStream(
+        'Explain the phrase "look forward to" in two short sentences.',
+        'gpt-6-luna',
+        delta => {
+            streamedText += delta;
+            console.log('SIWC stream delta:', delta);
+        },
+    );
+    if (result.text !== streamedText) throw new Error('Final response did not match the streamed text fragments.');
+    console.log('SIWC stream completed. Final text:', result.text);
+    return result;
 }
 
 

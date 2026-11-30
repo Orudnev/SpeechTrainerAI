@@ -45,6 +45,17 @@ public final class SiwcModule extends ReactContextBaseJavaModule {
         oauthManager.sendPrompt(prompt, model, promise);
     }
 
+    @ReactMethod
+    public void sendPromptStream(String prompt,String model,String requestId,Promise promise) {
+        oauthManager.sendPromptStream(prompt,model,requestId,promise);
+    }
+
+    @ReactMethod public void addListener(String eventName) {
+        if("siwcStreamEvent".equals(eventName))oauthManager.addStreamListener();
+    }
+
+    @ReactMethod public void removeListeners(double count) { oauthManager.removeStreamListeners(count); }
+
     @Override public void invalidate() {
         oauthManager.onReactContextDestroyed();
         if(debugManagerInstance==oauthManager)debugManagerInstance=null;

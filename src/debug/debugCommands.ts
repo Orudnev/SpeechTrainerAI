@@ -29,7 +29,7 @@ import { dataRows } from "./testPhraseData";
 import { get } from "react-native/Libraries/TurboModule/TurboModuleRegistry";
 import { convertToTaskDisplayItem, CreateTask, LearnTask } from "../helpers/getNextItemUid";
 import { ErrorItemsTask } from "../components/TaskEditor";
-import { SiwcTest } from "../OAuth/siwc";
+import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
 
 export async function dropPhrasesTable() {
   const db = await openSpeechDb();
@@ -180,6 +180,10 @@ export async function test(){
 
 export async function testSiwcRefresh(bypassEarliestRefreshAt = false) {
   await SiwcTest({ refreshScenario: true, bypassEarliestRefreshAt });
+}
+
+export async function testSiwcStream() {
+  await SiwcStreamTest();
 }
 
 

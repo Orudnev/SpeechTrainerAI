@@ -13,8 +13,10 @@ import androidx.browser.customtabs.CustomTabsIntent;
 
 import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.Promise;
+import com.facebook.react.bridge.ReactContext;
 import com.facebook.react.bridge.WritableArray;
 import com.facebook.react.bridge.WritableMap;
+import com.facebook.react.modules.core.DeviceEventManagerModule;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.util.Base64URL;
 import com.nimbusds.jose.jwk.source.JWKSource;
@@ -74,15 +76,19 @@ final class SiwcOAuthManager {
     private static final int CALLBACK_TIMEOUT_MS = (int) TRANSACTION_TTL_MS;
     private static final String RESPONSES_URL = SiwcModels.RESOURCE + "/responses";
     private static final MediaType JSON_MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
+    private static final long STREAM_READ_TIMEOUT_SECONDS = 120L;
     static final long REFRESH_EARLY_WINDOW_MS = 60_000L;
 
     private final Context appContext;
+    private final ReactContext reactContext;
     private final SharedPreferences prefs;
     private final SiwcCredentialStore credentialStore;
     private final OkHttpClient http;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService promptExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService modelsExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService streamingExecutor = Executors.newCachedThreadPool();
+    private final AtomicInteger listenerCount = new AtomicInteger();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SiwcAttemptState attempts = new SiwcAttemptState();
     private final Object refreshLock = new Object();
@@ -99,6 +105,7 @@ final class SiwcOAuthManager {
     private volatile boolean debugIgnoreEarliestRefreshAt;
 
     SiwcOAuthManager(Context context) {
+        reactContext = context instanceof ReactContext ? (ReactContext)context : null;
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         credentialStore = new SiwcCredentialStore(appContext);
@@ -969,6 +976,90 @@ final class SiwcOAuthManager {
         }
     }
 
+    void addStreamListener() { listenerCount.incrementAndGet(); }
+
+    void removeStreamListeners(double count) {
+        int remove=(int)Math.max(0,Math.ceil(count));
+        listenerCount.updateAndGet(current -> Math.max(0,current-remove));
+    }
+
+    void sendPromptStream(String prompt,String model,String requestId,Promise promise) {
+        if(prompt==null||prompt.trim().isEmpty()) {promise.reject(SiwcModels.INVALID_PROMPT,"Prompt must not be empty.");return;}
+        if(model==null||!model.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {promise.reject(SiwcModels.INVALID_MODEL,"A valid model name is required.");return;}
+        if(requestId==null||requestId.trim().isEmpty()) {promise.reject(SiwcModels.INVALID_PROMPT,"A stream request ID is required.");return;}
+        try {
+            streamingExecutor.execute(() -> {
+                long requestGeneration=sessionGeneration.get();
+                try {
+                    AccessSnapshot access=getUsableAccessToken("responses_stream");
+                    AtomicInteger apiAttempt=new AtomicInteger();
+                    Response response=runWithOneUnauthorizedRetry(access.accessToken,
+                            token -> {
+                                int n=apiAttempt.incrementAndGet();
+                                recordApiRequest("responses_stream",n==1?access.generation:credentialGeneration.get(),n);
+                                return executePromptStreamRequest(http,RESPONSES_URL,token,model,prompt);
+                            },
+                            () -> refreshAfterUnauthorized(access.credentials));
+                    String text;
+                    try(Response openResponse=response) {
+                        if(openResponse.body()==null)throw new PromptFailure(SiwcModels.INVALID_RESPONSE,"The model returned an empty response stream.");
+                        try(InputStreamReader reader=new InputStreamReader(openResponse.body().byteStream(),StandardCharsets.UTF_8)) {
+                            text=SiwcResponseStream.read(reader,requestId,this::emitStreamDelta);
+                        } catch(SiwcResponseStream.StreamFailure failure) {
+                            throw new PromptFailure(failure.code,failure.getMessage());
+                        }
+                    }
+                    if(sessionGeneration.get()!=requestGeneration)throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"The SIWC session changed during the request.");
+                    WritableMap result=Arguments.createMap();result.putString("text",text);promise.resolve(result);
+                } catch(RefreshFailure failure) {
+                    promise.reject(failure.code,failure.getMessage());
+                } catch(ApiFailure failure) {
+                    promise.reject(failure.code,failure.getMessage());
+                } catch(Exception failure) {
+                    promise.reject(SiwcModels.REQUEST_FAILED,"The streaming response could not be completed.");
+                }
+            });
+        } catch(RuntimeException rejected) {
+            promise.reject(SiwcModels.REQUEST_FAILED,"The streaming request could not be started.");
+        }
+    }
+
+    private void emitStreamDelta(String requestId,String delta) {
+        if(listenerCount.get()<=0||reactContext==null||!reactContext.hasActiveCatalystInstance())return;
+        WritableMap event=Arguments.createMap();
+        event.putString("requestId",requestId);
+        event.putString("type","response.output_text.delta");
+        event.putString("delta",delta);
+        reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class).emit("siwcStreamEvent",event);
+    }
+
+    static Response executePromptStreamRequest(OkHttpClient client,String endpoint,String accessToken,
+                                                String model,String prompt) throws PromptFailure {
+        if(prompt==null||prompt.trim().isEmpty())throw new PromptFailure(SiwcModels.INVALID_PROMPT,"Prompt must not be empty.");
+        if(model==null||!model.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"))throw new PromptFailure(SiwcModels.INVALID_MODEL,"A valid model name is required.");
+        if(accessToken==null||accessToken.trim().isEmpty())throw new PromptFailure(SiwcModels.NOT_AUTHENTICATED,"Sign in before sending a prompt.");
+        try {
+            JSONObject body=new JSONObject();body.put("model",model);
+            JSONArray input=new JSONArray();input.put(new JSONObject().put("role","user").put("content",prompt));
+            body.put("input",input);body.put("store",false);body.put("stream",true);
+            Request request=new Request.Builder().url(endpoint).header("Authorization","Bearer "+accessToken)
+                    .header("Content-Type","application/json").header("Accept","text/event-stream")
+                    .post(RequestBody.create(MediaType.parse("application/json"),body.toString().getBytes(StandardCharsets.UTF_8))).build();
+            OkHttpClient streamingClient=client.newBuilder().readTimeout(STREAM_READ_TIMEOUT_SECONDS,TimeUnit.SECONDS).build();
+            Response response=streamingClient.newCall(request).execute();
+            if(!response.isSuccessful()) {
+                String errorBody="";
+                try {errorBody=response.body()==null?"":response.body().string();}
+                catch(IOException ignored) { /* Preserve the HTTP status as the controlled error. */ }
+                int status=response.code();response.close();
+                throw new PromptFailure(SiwcModels.API_ERROR,extractApiError(errorBody,status),status);
+            }
+            return response;
+        } catch(PromptFailure failure) {throw failure;}
+        catch(IOException networkError) {throw new PromptFailure(SiwcModels.NETWORK_ERROR,"A network error interrupted the streaming request.");}
+        catch(Exception failure) {throw new PromptFailure(SiwcModels.REQUEST_FAILED,"The streaming request could not be completed.");}
+    }
+
     static String executePrompt(OkHttpClient client, String endpoint, String accessToken,
                                 String model, String prompt) throws PromptFailure {
         if (prompt == null || prompt.trim().isEmpty())
@@ -1169,6 +1260,7 @@ final class SiwcOAuthManager {
         executor.shutdownNow();
         promptExecutor.shutdownNow();
         modelsExecutor.shutdownNow();
+        streamingExecutor.shutdownNow();
     }
 
     private static String safeErrorMessage(String code) {

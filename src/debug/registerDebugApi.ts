@@ -1,7 +1,7 @@
 import { executeSql } from "../db/speechDb";
 import { getDataForBarDiagram } from "../helpers/statistics";
 import { clearDb, reseedDb, list,listc, asrinit, asrshutdown,
-grantFullAccess, fireSpeechResultEvent,getSelTopicItems,printObjectArray,test,testSiwcRefresh } from "./debugCommands";
+grantFullAccess, fireSpeechResultEvent,getSelTopicItems,printObjectArray,test,testSiwcRefresh,testSiwcStream } from "./debugCommands";
 export const testReg = ()=>{
     console.log("blablabla");
 };
@@ -24,7 +24,8 @@ export function registerDebugApi() {
     getSelTopicItems,
     printObjectArray,
     test,
-    testSiwcRefresh
+    testSiwcRefresh,
+    testSiwcStream
   };
 
   console.log("✅ Debug API registered: globalThis.dbg");

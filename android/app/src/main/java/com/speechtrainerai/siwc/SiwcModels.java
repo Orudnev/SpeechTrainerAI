@@ -21,6 +21,7 @@ final class SiwcModels {
     static final String INVALID_MODEL = "INVALID_MODEL";
     static final String API_ERROR = "API_ERROR";
     static final String INVALID_RESPONSE = "INVALID_RESPONSE";
+    static final String INCOMPLETE_RESPONSE = "INCOMPLETE_RESPONSE";
     static final String REQUEST_FAILED = "REQUEST_FAILED";
     static final String REAUTH_REQUIRED = "REAUTH_REQUIRED";
     static final String TOKEN_REFRESH_TEMPORARY = "TOKEN_REFRESH_TEMPORARY";
