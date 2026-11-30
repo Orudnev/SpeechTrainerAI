@@ -7,12 +7,16 @@ import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.WritableMap;
 
 public final class SiwcModule extends ReactContextBaseJavaModule {
+    private static volatile SiwcOAuthManager debugManagerInstance;
     private final SiwcOAuthManager oauthManager;
 
     SiwcModule(ReactApplicationContext context) {
         super(context);
         oauthManager = new SiwcOAuthManager(context);
+        debugManagerInstance = oauthManager;
     }
+
+    static SiwcOAuthManager debugManager() { return debugManagerInstance; }
 
     @Override public String getName() { return "SiwcModule"; }
 
@@ -43,6 +47,7 @@ public final class SiwcModule extends ReactContextBaseJavaModule {
 
     @Override public void invalidate() {
         oauthManager.onReactContextDestroyed();
+        if(debugManagerInstance==oauthManager)debugManagerInstance=null;
         super.invalidate();
     }
 }

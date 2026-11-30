@@ -22,6 +22,9 @@ final class SiwcModels {
     static final String API_ERROR = "API_ERROR";
     static final String INVALID_RESPONSE = "INVALID_RESPONSE";
     static final String REQUEST_FAILED = "REQUEST_FAILED";
+    static final String REAUTH_REQUIRED = "REAUTH_REQUIRED";
+    static final String TOKEN_REFRESH_TEMPORARY = "TOKEN_REFRESH_TEMPORARY";
+    static final String CLIENT_CONFIGURATION_ERROR = "CLIENT_CONFIGURATION_ERROR";
 
     static final String RESOURCE = "https://api.openai.com/v1";
     static final String MODELS_URL = RESOURCE + "/models";
@@ -74,15 +77,17 @@ final class SiwcModels {
         final String tokenType;
         final Set<String> scopes;
         final long expiresAt;
+        final long earliestRefreshAt;
 
         TokenResponse(String accessToken, String refreshToken, String idToken, String tokenType,
-                      Set<String> scopes, long expiresAt) {
+                      Set<String> scopes, long expiresAt, long earliestRefreshAt) {
             this.accessToken = accessToken;
             this.refreshToken = refreshToken;
             this.idToken = idToken;
             this.tokenType = tokenType;
             this.scopes = scopes;
             this.expiresAt = expiresAt;
+            this.earliestRefreshAt = earliestRefreshAt;
         }
     }
 

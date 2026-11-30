@@ -27,7 +27,13 @@ final class SiwcCredentialStore {
     SiwcCredentialStore(Values values,Crypto crypto){this.values=values;this.crypto=crypto;}
     void saveCredentials(SiwcCredentials c) throws Exception {
         String encoded=hex(crypto.encrypt(c.toJson().toString().getBytes(StandardCharsets.UTF_8)));
-        if(!values.put(encoded)) throw new IOException("Could not save SIWC credentials.");
+        String previous=values.get();
+        if(!values.put(encoded)) {
+            // SharedPreferences.commit() can update its in-process map before reporting a disk error.
+            // Restore the prior complete envelope so callers cannot observe a failed rotation.
+            if(previous==null) values.remove(); else values.put(previous);
+            throw new IOException("Could not save SIWC credentials.");
+        }
     }
     SiwcCredentials loadCredentials() throws Exception {
         String stored=values.get(); if(stored==null)return null;

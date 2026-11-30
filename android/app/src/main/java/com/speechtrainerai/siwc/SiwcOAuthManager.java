@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import com.speechtrainerai.BuildConfig;
 
 import androidx.browser.customtabs.CustomTabsIntent;
 
@@ -44,6 +45,7 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -53,6 +55,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -70,6 +74,7 @@ final class SiwcOAuthManager {
     private static final int CALLBACK_TIMEOUT_MS = (int) TRANSACTION_TTL_MS;
     private static final String RESPONSES_URL = SiwcModels.RESOURCE + "/responses";
     private static final MediaType JSON_MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
+    static final long REFRESH_EARLY_WINDOW_MS = 60_000L;
 
     private final Context appContext;
     private final SharedPreferences prefs;
@@ -80,18 +85,29 @@ final class SiwcOAuthManager {
     private final ExecutorService modelsExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SiwcAttemptState attempts = new SiwcAttemptState();
+    private final Object refreshLock = new Object();
+    private final Object sessionStateLock = new Object();
+    private final AtomicLong sessionGeneration = new AtomicLong();
+    private final AtomicLong credentialGeneration = new AtomicLong();
+    private final Object debugDiagnosticsLock = new Object();
+    private final ArrayDeque<JSONObject> debugDiagnostics = new ArrayDeque<>();
+    private final CountDownLatch restorationComplete = new CountDownLatch(1);
     private volatile SiwcModels.TokenResponse memoryTokens;
     private volatile JSONObject memoryIdentity;
+    private volatile SiwcCredentials memoryCredentials;
+    private volatile Long debugExpiresAtOverride;
+    private volatile boolean debugIgnoreEarliestRefreshAt;
 
     SiwcOAuthManager(Context context) {
         appContext = context.getApplicationContext();
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         credentialStore = new SiwcCredentialStore(appContext);
         http = new OkHttpClient.Builder().build();
-        executor.execute(this::restoreCredentials);
+        executor.execute(() -> { try { restoreCredentials(); } finally { restorationComplete.countDown(); } });
     }
 
     private void restoreCredentials() {
+        long generation=sessionGeneration.get();
         try {
             SiwcCredentials c=credentialStore.loadCredentials(); if(c==null)return;
             String registered=prefs.getString(CLIENT_ID,null), host=prefs.getString(HOST_ID,null);
@@ -101,8 +117,13 @@ final class SiwcOAuthManager {
             if(registeredSubject==null||!identityMatches(registeredSubject,c.subject))return;
             JSONObject identity=new JSONObject(); identity.put("sub",c.subject); identity.put("id_token",c.idToken);
             if(c.name!=null)identity.put("name",c.name); if(c.email!=null)identity.put("email",c.email);
-            memoryTokens=new SiwcModels.TokenResponse(c.accessToken,c.refreshToken,c.idToken,c.tokenType,c.scopes,c.expiresAt);
-            memoryIdentity=identity;
+            synchronized(sessionStateLock) {
+                if(sessionGeneration.get()!=generation)return;
+                memoryTokens=new SiwcModels.TokenResponse(c.accessToken,c.refreshToken,c.idToken,c.tokenType,c.scopes,c.expiresAt,c.earliestRefreshAt);
+                memoryCredentials=c;
+                memoryIdentity=identity;
+                credentialGeneration.incrementAndGet();
+            }
         } catch(Exception e) { android.util.Log.w("SiwcOAuthManager","Could not restore SIWC credentials.",e); }
     }
 
@@ -193,15 +214,23 @@ final class SiwcOAuthManager {
                         "ChatGPT plan usage permission was not granted.");
             }
             SiwcCredentials credentials=new SiwcCredentials(tokens.accessToken,tokens.refreshToken,tokens.idToken,
-                    tokens.tokenType,tokens.expiresAt,tokens.scopes,issuedClientId,getExtAgentHostId(),subject,
+                    tokens.tokenType,tokens.expiresAt,tokens.earliestRefreshAt,tokens.scopes,issuedClientId,getExtAgentHostId(),subject,
                     identity.optString("name",null),identity.optString("email",null),System.currentTimeMillis());
-            try { credentialStore.saveCredentials(credentials); }
-            catch(Exception storageError) { throw new OAuthFailure(SiwcModels.STORAGE_ERROR,"Could not securely save the SIWC session."); }
             WritableMap result = createSignInResult(identity, tokens.scopes);
-            if (!attempts.runIfCurrent(attempt, () -> {
-                memoryTokens = tokens;
-                memoryIdentity = identity;
-            })) return;
+            synchronized(refreshLock) {
+                if(!attempts.isCurrent(attempt))return;
+                try {credentialStore.saveCredentials(credentials);}
+                catch(Exception storageError) {throw new OAuthFailure(SiwcModels.STORAGE_ERROR,"Could not securely save the SIWC session.");}
+                if (!attempts.runIfCurrent(attempt, () -> {
+                    synchronized(sessionStateLock) {
+                        sessionGeneration.incrementAndGet();
+                        memoryTokens = tokens;
+                        memoryIdentity = identity;
+                        memoryCredentials = credentials;
+                        credentialGeneration.incrementAndGet();
+                    }
+                })) return;
+            }
             attempts.finish(attempt, () -> attempt.promise.resolve(result));
             return;
         } catch (OAuthFailure e) {
@@ -343,7 +372,7 @@ final class SiwcOAuthManager {
                 throw new OAuthFailure(SiwcModels.TOKEN_EXCHANGE_FAILED, "Token response was incomplete.");
             Set<String> scopes = parseScopes(scopeString);
             return new SiwcModels.TokenResponse(access, refresh, id, json.optString("token_type","Bearer"), scopes,
-                    System.currentTimeMillis() + expires * 1000L);
+                    System.currentTimeMillis() + expires * 1000L, 0L);
         }
     }
 
@@ -384,6 +413,30 @@ final class SiwcOAuthManager {
         identity.put("sub", claims.getSubject());
         // Kept in native memory only; used as id_token_hint while this process lives.
         identity.put("id_token", serialized);
+        return identity;
+    }
+
+    private JSONObject verifyRefreshedIdToken(String serialized,String clientId,String expectedSubject) throws Exception {
+        JSONObject discovery=getJson(SiwcModels.DISCOVERY_URL);
+        String issuer=discovery.getString("issuer"); URL jwksUrl=new URL(discovery.getString("jwks_uri"));
+        JSONArray algorithms=discovery.getJSONArray("id_token_signing_alg_values_supported"); boolean supported=false;
+        for(int i=0;i<algorithms.length();i++)if(JWSAlgorithm.RS256.getName().equals(algorithms.optString(i)))supported=true;
+        if(!supported)throw new IOException("Expected ID token algorithm is unavailable.");
+        ConfigurableJWTProcessor<SecurityContext> processor=new DefaultJWTProcessor<>();
+        processor.setJWSKeySelector(new JWSVerificationKeySelector<>(JWSAlgorithm.RS256,new RemoteJWKSet<>(jwksUrl)));
+        JWTClaimsSet claims=processor.process(serialized,null);
+        List<String> audience=claims.getAudience(); String azp=claims.getStringClaim("azp"); long now=System.currentTimeMillis();
+        if(!expectedSubject.equals(claims.getSubject())||!issuer.equals(claims.getIssuer())||audience==null||!audience.contains(clientId)
+                ||claims.getExpirationTime()==null||claims.getExpirationTime().getTime()<=now
+                ||(audience.size()>1&&!clientId.equals(azp))||(azp!=null&&!clientId.equals(azp)))
+            throw new IOException("Refreshed identity token validation failed.");
+        long futureLimit=now+60_000L;
+        if((claims.getIssueTime()!=null&&claims.getIssueTime().getTime()>futureLimit)
+                ||(claims.getNotBeforeTime()!=null&&claims.getNotBeforeTime().getTime()>futureLimit))
+            throw new IOException("Refreshed identity token is not yet valid.");
+        JSONObject identity=new JSONObject().put("sub",expectedSubject).put("id_token",serialized);
+        if(claims.getStringClaim("email")!=null)identity.put("email",claims.getStringClaim("email"));
+        if(claims.getStringClaim("name")!=null)identity.put("name",claims.getStringClaim("name"));
         return identity;
     }
 
@@ -553,24 +606,258 @@ final class SiwcOAuthManager {
         return status;
     }
 
+    WritableMap debugSetExpiryOverrideForTesting(long secondsFromNow,boolean bypassEarliestRefreshAt) {
+        if(!BuildConfig.DEBUG)throw new IllegalStateException("Debug SIWC controls are unavailable.");
+        if(secondsFromNow<0||secondsFromNow>86_400)throw new IllegalArgumentException("Expiry offset must be between 0 and 86400 seconds.");
+        synchronized(refreshLock) {
+            if(memoryCredentials==null)throw new IllegalStateException("A connected SIWC session is required.");
+            debugExpiresAtOverride=System.currentTimeMillis()+secondsFromNow*1000L;
+            debugIgnoreEarliestRefreshAt=bypassEarliestRefreshAt;
+        }
+        recordDebugEvent("expiry_override_set",debugDetails("expires_in_ms",secondsFromNow*1000L,
+                "earliest_refresh_bypassed",bypassEarliestRefreshAt,"credential_generation",credentialGeneration.get()));
+        return debugDiagnosticsSnapshot();
+    }
+
+    void debugResetExpiryOverrideForTesting() {
+        if(!BuildConfig.DEBUG)throw new IllegalStateException("Debug SIWC controls are unavailable.");
+        synchronized(refreshLock) {debugExpiresAtOverride=null;debugIgnoreEarliestRefreshAt=false;}
+        recordDebugEvent("expiry_override_reset",debugDetails("credential_generation",credentialGeneration.get()));
+    }
+
+    WritableMap debugDiagnosticsSnapshot() {
+        if(!BuildConfig.DEBUG)throw new IllegalStateException("Debug SIWC diagnostics are unavailable.");
+        WritableMap result=Arguments.createMap(); result.putBoolean("connected",memoryCredentials!=null);
+        result.putDouble("credentialGeneration",credentialGeneration.get());
+        SiwcCredentials current=memoryCredentials;
+        if(current!=null) {
+            long expiry=debugExpiresAtOverride==null?current.expiresAt:debugExpiresAtOverride;
+            result.putDouble("expiresInMs",expiry-System.currentTimeMillis());
+            result.putDouble("earliestRefreshInMs",Math.max(0,current.earliestRefreshAt-System.currentTimeMillis()));
+            result.putBoolean("expiryOverrideActive",debugExpiresAtOverride!=null);
+            result.putBoolean("earliestRefreshBypassActive",debugIgnoreEarliestRefreshAt&&debugExpiresAtOverride!=null);
+        }
+        WritableArray events=Arguments.createArray();
+        synchronized(debugDiagnosticsLock) {
+            for(JSONObject event:debugDiagnostics) {
+                WritableMap item=Arguments.createMap(); java.util.Iterator<String> keys=event.keys();
+                while(keys.hasNext()) {String key=keys.next();Object value=event.opt(key);
+                    if(value instanceof Boolean)item.putBoolean(key,(Boolean)value);
+                    else if(value instanceof Number)item.putDouble(key,((Number)value).doubleValue());
+                    else if(value instanceof String)item.putString(key,(String)value);
+                }
+                events.pushMap(item);
+            }
+        }
+        result.putArray("events",events);return result;
+    }
+
+    private void recordDebugEvent(String name,JSONObject details) {
+        if(!BuildConfig.DEBUG)return;
+        JSONObject event=new JSONObject();
+        try {event.put("event",name);if(details!=null) {
+            java.util.Iterator<String> keys=details.keys();while(keys.hasNext()){String key=keys.next();event.put(key,details.get(key));}
+        }} catch(Exception ignored) {return;}
+        synchronized(debugDiagnosticsLock) {if(debugDiagnostics.size()>=100)debugDiagnostics.removeFirst();debugDiagnostics.addLast(event);}
+        android.util.Log.d("SIWC_DEBUG",event.toString());
+    }
+
+    private void recordApiRequest(String operation,long generation,int attempt) {
+        recordDebugEvent("api_request",debugDetails("operation",operation,"credential_generation",generation,"attempt",attempt));
+    }
+
+    private static JSONObject debugDetails(Object... values) {
+        JSONObject result=new JSONObject();
+        try {for(int i=0;i+1<values.length;i+=2)result.put(String.valueOf(values[i]),values[i+1]);}
+        catch(Exception ignored) {}
+        return result;
+    }
+
     void getConnectionStatus(Promise promise) {
         try { executor.execute(() -> promise.resolve(connectionStatus())); }
         catch(RuntimeException e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not read the SIWC connection state."); }
     }
 
+    static boolean shouldRefresh(long now, long expiresAt, long earliestRefreshAt) {
+        return expiresAt - now <= REFRESH_EARLY_WINDOW_MS && (earliestRefreshAt <= 0 || now >= earliestRefreshAt);
+    }
+    static boolean shouldRetryUnauthorized(int statusCode) { return statusCode==401; }
+    interface RefreshOperation<T> { T run() throws RefreshFailure; }
+    interface ApiOperation<T> { T run(String accessToken) throws ApiFailure; }
+    static <T> T runSingleFlight(Object lock,RefreshOperation<T> operation) throws RefreshFailure {
+        synchronized(lock) { return operation.run(); }
+    }
+    static <T> T runWithOneUnauthorizedRetry(String accessToken,ApiOperation<T> request,RefreshOperation<String> refresh)
+            throws ApiFailure,RefreshFailure {
+        try{return request.run(accessToken);}
+        catch(ApiFailure failure) {
+            if(!shouldRetryUnauthorized(failure.httpStatus))throw failure;
+            return request.run(refresh.run());
+        }
+    }
+
+    private AccessSnapshot getUsableAccessToken(String operation) throws RefreshFailure {
+        try { restorationComplete.await(); }
+        catch(InterruptedException e) { Thread.currentThread().interrupt(); throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The SIWC session could not be loaded."); }
+        return runSingleFlight(refreshLock, () -> {
+            SiwcCredentials current=memoryCredentials;
+            if(current==null||memoryTokens==null)throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"Sign in before making this request.");
+            long now=System.currentTimeMillis();
+            long expiry=debugExpiresAtOverride==null?current.expiresAt:debugExpiresAtOverride;
+            long earliest=debugIgnoreEarliestRefreshAt&&debugExpiresAtOverride!=null?0:current.earliestRefreshAt;
+            boolean required=expiry-now<=REFRESH_EARLY_WINDOW_MS;
+            boolean permitted=earliest<=0||now>=earliest;
+            recordDebugEvent("api_refresh_decision",debugDetails("operation",operation,"refresh_required",required,
+                    "refresh_permitted",permitted,"expires_in_ms",expiry-now,"earliest_refresh_in_ms",Math.max(0,earliest-now),
+                    "credential_generation",credentialGeneration.get()));
+            if(required&&permitted) {current=refreshLocked(current);expiry=current.expiresAt;}
+            if(expiry<=System.currentTimeMillis())throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The access token expired before it can be refreshed.");
+            return new AccessSnapshot(current.accessToken,current,credentialGeneration.get());
+        });
+    }
+
+    private static final class AccessSnapshot {
+        final String accessToken; final SiwcCredentials credentials; final long generation;
+        AccessSnapshot(String accessToken,SiwcCredentials credentials,long generation){this.accessToken=accessToken;this.credentials=credentials;this.generation=generation;}
+    }
+
+    private String refreshAfterUnauthorized(SiwcCredentials used) throws RefreshFailure {
+        return runSingleFlight(refreshLock, () -> {
+            SiwcCredentials current=memoryCredentials;
+            if(current==null)throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"Sign in before making this request.");
+            if(current!=used) {
+                long now=System.currentTimeMillis();
+                if(shouldRefresh(now,current.expiresAt,current.earliestRefreshAt))return refreshLocked(current).accessToken;
+                if(current.expiresAt<=now)throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The access token expired before it can be refreshed.");
+                return current.accessToken;
+            }
+            if(current.earliestRefreshAt>System.currentTimeMillis())
+                if(!(debugIgnoreEarliestRefreshAt&&debugExpiresAtOverride!=null))
+                    throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The service has not yet allowed this session to refresh.");
+            return refreshLocked(current).accessToken;
+        });
+    }
+
+    private SiwcCredentials refreshLocked(SiwcCredentials old) throws RefreshFailure {
+        recordDebugEvent("refresh_started",debugDetails("credential_generation",credentialGeneration.get()));
+        try {
+            SiwcCredentials updated=refreshLockedInternal(old);
+            debugExpiresAtOverride=null; debugIgnoreEarliestRefreshAt=false;
+            recordDebugEvent("refresh_succeeded",debugDetails("credential_generation",credentialGeneration.get()));
+            return updated;
+        } catch(RefreshFailure failure) {
+            recordDebugEvent("refresh_failed",debugDetails("code",failure.code,"credential_generation",credentialGeneration.get()));
+            throw failure;
+        }
+    }
+
+    private SiwcCredentials refreshLockedInternal(SiwcCredentials old) throws RefreshFailure {
+        final long generation=sessionGeneration.get();
+        JSONObject json;
+        try {json=executeRefreshRequest(http,SiwcModels.TOKEN_URL,old.clientId,old.refreshToken);}
+        catch(RefreshFailure failure) {
+            if(SiwcModels.REAUTH_REQUIRED.equals(failure.code)) {
+                if(sessionGeneration.get()!=generation||memoryCredentials!=old)
+                    throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"The SIWC session changed during token refresh.");
+                try {credentialStore.clearCredentials();}
+                catch(Exception e) {throw new RefreshFailure(SiwcModels.STORAGE_ERROR,"Could not clear an invalid SIWC session.");}
+                sessionGeneration.incrementAndGet();
+                synchronized(sessionStateLock) {memoryCredentials=null;memoryTokens=null;memoryIdentity=null;}
+            }
+            throw failure;
+        }
+        String access=json.optString("access_token","").trim();
+        String rotatedRefresh=json.optString("refresh_token","").trim();
+        long expiresIn=json.optLong("expires_in",0);
+        if(access.isEmpty()||expiresIn<=0)throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The token service returned an incomplete response.");
+        long earliest=parseEarliestRefreshAt(json.opt("earliest_refresh_at"));
+        Set<String> returnedScopes=json.has("scope")?parseScopes(json.optString("scope","")):java.util.Collections.emptySet();
+        Set<String> scopes=returnedScopes.isEmpty()?old.scopes:returnedScopes;
+        String refresh=rotatedRefresh.isEmpty()?old.refreshToken:rotatedRefresh;
+        String returnedType=json.optString("token_type","").trim();
+        String tokenType=returnedType.isEmpty()?old.tokenType:returnedType;
+        long expiresAt=System.currentTimeMillis()+expiresIn*1000L;
+        String refreshedIdToken=json.optString("id_token","").trim();
+        JSONObject updatedIdentity=memoryIdentity;
+        if(!refreshedIdToken.isEmpty()) {
+            try {updatedIdentity=verifyRefreshedIdToken(refreshedIdToken,old.clientId,old.subject);}
+            catch(Exception e) {throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The refreshed identity token could not be validated.");}
+        }
+        String idToken=refreshedIdToken.isEmpty()?old.idToken:refreshedIdToken;
+        String name=updatedIdentity==null?old.name:updatedIdentity.optString("name",old.name);
+        String email=updatedIdentity==null?old.email:updatedIdentity.optString("email",old.email);
+        SiwcCredentials updated=new SiwcCredentials(access,refresh,idToken,tokenType,expiresAt,earliest,
+                scopes,old.clientId,old.hostId,old.subject,name,email,System.currentTimeMillis());
+        if(sessionGeneration.get()!=generation||memoryCredentials!=old)
+            throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"The SIWC session changed during token refresh.");
+        try {credentialStore.saveCredentials(updated);}
+        catch(Exception e) {
+            recordDebugEvent("credentials_persistence",debugDetails("succeeded",false,
+                    "credential_generation",credentialGeneration.get()));
+            throw new RefreshFailure(SiwcModels.STORAGE_ERROR,"Could not securely save the refreshed SIWC session.");
+        }
+        recordDebugEvent("credentials_persistence",debugDetails("succeeded",true,
+                "credential_generation",credentialGeneration.get()+1));
+        synchronized(sessionStateLock) {
+            if(sessionGeneration.get()!=generation)throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"The SIWC session changed during token refresh.");
+            memoryCredentials=updated;
+            memoryTokens=new SiwcModels.TokenResponse(updated.accessToken,updated.refreshToken,updated.idToken,
+                    updated.tokenType,updated.scopes,updated.expiresAt,updated.earliestRefreshAt);
+            if(updatedIdentity!=null)memoryIdentity=updatedIdentity;
+            credentialGeneration.incrementAndGet();
+        }
+        return updated;
+    }
+
+    static JSONObject executeRefreshRequest(OkHttpClient client,String endpoint,String clientId,String refreshToken)
+            throws RefreshFailure {
+        RequestBody body=new FormBody.Builder().add("grant_type","refresh_token").add("client_id",clientId)
+                .add("refresh_token",refreshToken).add("resource",SiwcModels.RESOURCE).build();
+        try(Response response=client.newCall(new Request.Builder().url(endpoint).post(body).build()).execute()) {
+            String responseBody=response.body()==null?"":response.body().string();
+            if(!response.isSuccessful()) {
+                String error="";try{error=new JSONObject(responseBody).optString("error","");}catch(Exception ignored){}
+                if(isInvalidRefreshError(error))throw new RefreshFailure(SiwcModels.REAUTH_REQUIRED,"The SIWC session expired. Sign in again.");
+                if("invalid_client".equals(error))throw new RefreshFailure(SiwcModels.CLIENT_CONFIGURATION_ERROR,"The SIWC client configuration is invalid.");
+                throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The SIWC session could not be refreshed.");
+            }
+            try{return new JSONObject(responseBody);}catch(Exception e){throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"The token service returned an invalid response.");}
+        } catch(RefreshFailure failure){throw failure;}
+        catch(IOException e){throw new RefreshFailure(SiwcModels.TOKEN_REFRESH_TEMPORARY,"A network error interrupted token refresh.");}
+    }
+
+    private static boolean isInvalidRefreshError(String error) {
+        return "invalid_grant".equals(error)||"invalid_refresh_token".equals(error)||"token_expired".equals(error)
+                ||"refresh_token_expired".equals(error)||"refresh_token_invalidated".equals(error)||"refresh_token_reused".equals(error);
+    }
+
+    static long parseEarliestRefreshAt(Object value) {
+        if(value instanceof Number) {long n=((Number)value).longValue();return n>0&&n<100000000000L?n*1000L:n;}
+        if(value instanceof String) {
+            String s=((String)value).trim(); if(s.isEmpty())return 0;
+            try {long n=Long.parseLong(s);return n>0&&n<100000000000L?n*1000L:n;} catch(NumberFormatException ignored) {}
+            try {java.text.SimpleDateFormat f=new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSX",java.util.Locale.US); f.setLenient(false);return f.parse(s).getTime();}
+            catch(Exception ignored) {try {java.text.SimpleDateFormat f=new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssX",java.util.Locale.US);f.setLenient(false);return f.parse(s).getTime();}catch(Exception ignoredAgain){return 0;}}
+        }
+        return 0;
+    }
+
+    static final class RefreshFailure extends Exception {
+        final String code;
+        RefreshFailure(String code,String message){super(message);this.code=code;}
+    }
+
     void getAvailableModels(Promise promise) {
         try {
             modelsExecutor.execute(() -> {
-                SiwcModels.TokenResponse tokens = memoryTokens;
-                if (tokens == null || tokens.accessToken == null || tokens.accessToken.trim().isEmpty()
-                        || tokens.expiresAt <= System.currentTimeMillis()) {
-                    promise.reject(SiwcModels.NOT_AUTHENTICATED,
-                            "Sign in before requesting the available models.");
-                    return;
-                }
+                long requestGeneration=sessionGeneration.get();
                 try {
-                    List<SiwcModels.AvailableModel> models = fetchAvailableModels(
-                            http, SiwcModels.MODELS_URL, tokens.accessToken);
+                    AccessSnapshot access=getUsableAccessToken("models");
+                    AtomicInteger apiAttempt=new AtomicInteger();
+                    List<SiwcModels.AvailableModel> models=runWithOneUnauthorizedRetry(access.accessToken,
+                            token -> {int n=apiAttempt.incrementAndGet();recordApiRequest("models",n==1?access.generation:credentialGeneration.get(),n);return fetchAvailableModels(http,SiwcModels.MODELS_URL,token);},
+                            () -> refreshAfterUnauthorized(access.credentials));
+                    if(sessionGeneration.get()!=requestGeneration)throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"The SIWC session changed during the request.");
                     WritableArray result = Arguments.createArray();
                     for (SiwcModels.AvailableModel model : models) {
                         WritableMap item = Arguments.createMap();
@@ -579,7 +866,9 @@ final class SiwcOAuthManager {
                         result.pushMap(item);
                     }
                     promise.resolve(result);
-                } catch (ModelListFailure failure) {
+                } catch(RefreshFailure failure) {
+                    promise.reject(failure.code,failure.getMessage());
+                } catch (ApiFailure failure) {
                     promise.reject(failure.code, failure.getMessage());
                 }
             });
@@ -603,7 +892,7 @@ final class SiwcOAuthManager {
                 String body = response.body() == null ? "" : response.body().string();
                 if (!response.isSuccessful()) {
                     throw new ModelListFailure(SiwcModels.API_ERROR,
-                            "Models API returned HTTP " + response.code() + ".");
+                            "Models API returned HTTP " + response.code() + ".",response.code());
                 }
                 final JSONObject root;
                 try {
@@ -641,30 +930,35 @@ final class SiwcOAuthManager {
         }
     }
 
-    static final class ModelListFailure extends Exception {
-        final String code;
-        ModelListFailure(String code, String message) {
-            super(message);
-            this.code = code;
+    static class ApiFailure extends Exception {
+        final String code; final int httpStatus;
+        ApiFailure(String code,String message,int httpStatus){super(message);this.code=code;this.httpStatus=httpStatus;}
+    }
+
+    static final class ModelListFailure extends ApiFailure {
+        ModelListFailure(String code, String message) {this(code,message,0);}
+        ModelListFailure(String code, String message,int httpStatus) {
+            super(code,message,httpStatus);
         }
     }
 
     void sendPrompt(String prompt, String model, Promise promise) {
         try {
             promptExecutor.execute(() -> {
-                SiwcModels.TokenResponse tokens = memoryTokens;
-                if (tokens == null || tokens.accessToken == null || tokens.accessToken.trim().isEmpty()
-                        || tokens.expiresAt <= System.currentTimeMillis()) {
-                    promise.reject(SiwcModels.NOT_AUTHENTICATED,
-                            "Sign in before sending a prompt; the access token is unavailable or expired.");
-                    return;
-                }
+                long requestGeneration=sessionGeneration.get();
                 try {
-                    String text = executePrompt(http, RESPONSES_URL, tokens.accessToken, model, prompt);
+                    AccessSnapshot access=getUsableAccessToken("responses");
+                    AtomicInteger apiAttempt=new AtomicInteger();
+                    String text=runWithOneUnauthorizedRetry(access.accessToken,
+                            token -> {int n=apiAttempt.incrementAndGet();recordApiRequest("responses",n==1?access.generation:credentialGeneration.get(),n);return executePrompt(http,RESPONSES_URL,token,model,prompt);},
+                            () -> refreshAfterUnauthorized(access.credentials));
+                    if(sessionGeneration.get()!=requestGeneration)throw new RefreshFailure(SiwcModels.NOT_AUTHENTICATED,"The SIWC session changed during the request.");
                     WritableMap result = Arguments.createMap();
                     result.putString("text", text);
                     promise.resolve(result);
-                } catch (PromptFailure failure) {
+                } catch(RefreshFailure failure) {
+                    promise.reject(failure.code,failure.getMessage());
+                } catch (ApiFailure failure) {
                     android.util.Log.w("SiwcOAuthManager", "Responses API request failed: "
                             + failure.code + " - " + failure.getMessage());
                     promise.reject(failure.code, failure.getMessage());
@@ -701,7 +995,7 @@ final class SiwcOAuthManager {
                 String responseBody = response.body() == null ? "" : response.body().string();
                 if (!response.isSuccessful()) {
                     throw new PromptFailure(SiwcModels.API_ERROR,
-                            extractApiError(responseBody, response.code()));
+                            extractApiError(responseBody, response.code()),response.code());
                 }
                 return extractResponseStream(responseBody);
             }
@@ -837,11 +1131,12 @@ final class SiwcOAuthManager {
         return message.length() > 500 ? message.substring(0, 500) : message;
     }
 
-    static final class PromptFailure extends Exception {
-        final String code;
+    static final class PromptFailure extends ApiFailure {
         PromptFailure(String code, String message) {
-            super(message);
-            this.code = code;
+            this(code,message,0);
+        }
+        PromptFailure(String code,String message,int httpStatus) {
+            super(code,message,httpStatus);
         }
     }
 
@@ -849,12 +1144,14 @@ final class SiwcOAuthManager {
         synchronized (attempts) {
             SiwcAttemptState.Attempt cancelled = attempts.cancelActive(SiwcModels.AUTH_CANCELLED, "Sign-in was cancelled.");
             if (cancelled != null && cancelled.callbackServer != null) cancelled.callbackServer.close();
-            memoryTokens = null;
-            memoryIdentity = null;
+            sessionGeneration.incrementAndGet();
+            synchronized(sessionStateLock) {memoryTokens=null;memoryIdentity=null;memoryCredentials=null;}
         }
         try { executor.execute(() -> {
-            try { credentialStore.clearCredentials(); }
-            catch(Exception e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the saved SIWC session."); return; }
+            synchronized(refreshLock) {
+                try { credentialStore.clearCredentials(); }
+                catch(Exception e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the saved SIWC session."); return; }
+            }
             if(clearPendingTransaction()) promise.resolve(null);
             else promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the pending sign-in.");
         }); } catch(RuntimeException e) { promise.reject(SiwcModels.STORAGE_ERROR,"Could not clear the saved SIWC session."); }
@@ -866,8 +1163,8 @@ final class SiwcOAuthManager {
                     "Sign-in was interrupted. Please try again.");
             if (cancelled != null && cancelled.callbackServer != null) cancelled.callbackServer.close();
             clearPendingTransaction();
-            memoryTokens = null;
-            memoryIdentity = null;
+            sessionGeneration.incrementAndGet();
+            synchronized(sessionStateLock) {memoryTokens=null;memoryIdentity=null;memoryCredentials=null;}
         }
         executor.shutdownNow();
         promptExecutor.shutdownNow();

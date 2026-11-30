@@ -178,6 +178,10 @@ export async function test(){
   //console.log(getAppSettingValue<LearnTask[]>('taskList'));
 }
 
+export async function testSiwcRefresh(bypassEarliestRefreshAt = false) {
+  await SiwcTest({ refreshScenario: true, bypassEarliestRefreshAt });
+}
+
 
 export function printObjectArray(objArray: any[]) {
   console.log("printObjectArray:");
