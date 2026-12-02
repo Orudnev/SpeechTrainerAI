@@ -72,6 +72,7 @@ export class SpeechCompareEngine {
 
   tolerantCompare(asrText: string, variants: Tvariant[], isTolerantCompare: boolean): boolean {
     let etalonWord = this.etalonWords[this.currIndex];
+    if (!etalonWord) return false;
     const casrrWords = normalizeText(asrText).split(' ').filter(Boolean);
     const foundIndex = casrrWords.findIndex(w => stemmer.stem(w) === stemmer.stem(etalonWord));
     if (foundIndex === -1) {

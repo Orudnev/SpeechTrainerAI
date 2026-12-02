@@ -80,6 +80,8 @@ export default function SpeechTrainerPhrase() {
   // Core trainer state
   // ============================================================
   const [items, setItems] = useState<SpItem[]>([]);
+  const itemsRef = useRef<SpItem[]>(items);
+  itemsRef.current = items;
   const [phraseIndex, setPhraseIndex] = useState(0);
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('speaking');
   const [ttsInitialized, setTtsInitialized] = useState(false);
@@ -179,12 +181,12 @@ export default function SpeechTrainerPhrase() {
   }, []);
 
   useEffect(() => {
-    if (ctx?.currPage !== 'main' || items.length === 0) {
+    if (ctx?.currPage !== 'main' || itemsRef.current.length === 0) {
       return;
     }
 
-    syncCurrentTaskItem(items);
-  }, [ctx?.currPage, items, reverseMode]);
+    syncCurrentTaskItem(itemsRef.current);
+  }, [ctx?.currPage, reverseMode]);
 
   // ============================================================
   // TTS ready
@@ -272,6 +274,16 @@ export default function SpeechTrainerPhrase() {
       reverseMode
     );
 
+    if (lastAsrResult?.text) {
+      console.log('[PhraseMatch] Compared ASR result', {
+        text: lastAsrResult.text,
+        type: lastAsrResult.type,
+        matched,
+        status: compareEngineRef.current.getSnapshot().status,
+        phase,
+      });
+    }
+
     setCompareSnapshot(compareEngineRef.current.getSnapshot());
     setCurrentWord(compareEngineRef.current.getCurrentWord());
 
@@ -333,11 +345,26 @@ export default function SpeechTrainerPhrase() {
   // Phrase matched callback
   // ============================================================
   async function handleMatched(resetStreakOnError: boolean = false) {
-    if (!rawItem || phase !== 'listening' || handlingMatchRef.current) return;
+    console.log('[PhraseMatch] handleMatched called', {
+      uid: rawItem?.uid,
+      phase,
+      alreadyHandling: handlingMatchRef.current,
+      resetStreakOnError,
+      listeningStartedAt,
+    });
+    if (!rawItem || phase !== 'listening' || handlingMatchRef.current) {
+      console.warn('[PhraseMatch] handleMatched skipped', {
+        hasRawItem: Boolean(rawItem),
+        phase,
+        alreadyHandling: handlingMatchRef.current,
+      });
+      return;
+    }
     handlingMatchRef.current = true;
 
     try {
       setPhase('speaking');
+      console.log('[PhraseMatch] Saving result', { uid: rawItem.uid });
 
       const { patch, resultToPersist } = buildResultUpdate(
         rawItem,
@@ -348,6 +375,7 @@ export default function SpeechTrainerPhrase() {
       );
 
       await saveResult(rawItem, resultToPersist);
+      console.log('[PhraseMatch] Result saved', { uid: rawItem.uid });
 
       const updatedItems = items.map(it =>
         it.uid === rawItem.uid ? { ...it, ...patch } : it,
@@ -356,8 +384,11 @@ export default function SpeechTrainerPhrase() {
       setItems(updatedItems);
       if (!resetStreakOnError) {
         console.log('✅ Phrase complete!');
+        console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
         const id = await TtsService.speak('Correct!');
+        console.log('[PhraseMatch] Confirmation TTS started', { utteranceId: id });
         await TtsService.waitFinish(id);
+        console.log('[PhraseMatch] Confirmation TTS finished', { utteranceId: id });
       } else {
         addItemToErrorTask(rawItem);
       }
@@ -374,20 +405,31 @@ export default function SpeechTrainerPhrase() {
 
       setListeningStartedAt(null);
       const currTask = getItemUid('next');
+      console.log('[PhraseMatch] Advanced task cursor', {
+        nextUid: GetLearnTaskUid(currTask, reverseMode),
+      });
       await saveAppSettingsToDb().catch(err => {
         console.warn('Failed to persist task progress', err);
       });
       updateCounterText(currTask);
       const nextIndex = getTaskItemIndex(updatedItems, currTask, reverseMode);
       if (nextIndex < 0) {
+        console.warn('[PhraseMatch] Next phrase not found in loaded items', {
+          nextUid: GetLearnTaskUid(currTask, reverseMode),
+        });
         setPhase('idle');
         return;
       }
 
+      console.log('[PhraseMatch] Moving to next phrase', { nextIndex });
       setPhraseIndex(nextIndex);
 
+    } catch (err) {
+      console.error('[PhraseMatch] Failed while completing phrase', err);
+      throw err;
     } finally {
       handlingMatchRef.current = false;
+      console.log('[PhraseMatch] handleMatched finished');
     }
   }
 
