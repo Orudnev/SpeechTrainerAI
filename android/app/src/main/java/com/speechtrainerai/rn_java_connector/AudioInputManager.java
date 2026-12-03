@@ -35,6 +35,7 @@ final class AudioInputManager {
     private volatile int selectedBluetoothInputId = -1;
     private volatile int selectedBluetoothInputType = -1;
     private volatile String selectedBluetoothInputName = "";
+    private volatile boolean selectedBluetoothInputRemoved;
     private int selectedCommunicationDeviceId = -1;
     private BroadcastReceiver scoReceiver;
     private AudioDeviceCallback deviceCallback;
@@ -47,13 +48,21 @@ final class AudioInputManager {
     }
 
     void watchBluetoothDisconnect(Runnable onDisconnect) {
+        watchBluetoothDisconnect(() -> { }, onDisconnect);
+    }
+
+    void watchBluetoothDisconnect(Runnable onBluetoothInputAdded, Runnable onDisconnect) {
         if (Build.VERSION.SDK_INT < 23 || deviceCallback != null) return;
         AudioDeviceCallback callback = new AudioDeviceCallback() {
             @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+                // A new headset should trigger recovery only when capture uses
+                // the built-in input, not when another Bluetooth input is active.
+                if (selectedBluetoothInputId >= 0 && !selectedBluetoothInputRemoved) return;
                 for (AudioDeviceInfo device : added) {
                     if (isBluetoothInput(device)) {
+                        selectedBluetoothInputRemoved = false;
                         Log.i(TAG, "Bluetooth microphone connected: " + describe(device));
-                        onDisconnect.run(); // Recovery re-evaluates the preferred route.
+                        onBluetoothInputAdded.run();
                         return;
                     }
                 }
@@ -76,6 +85,7 @@ final class AudioInputManager {
                         }
                     }
                     if (isBluetoothInput(device) && sameDevice) {
+                        selectedBluetoothInputRemoved = true;
                         Log.w(TAG, "Bluetooth input disconnected during recognition: " + describe(device));
                         onDisconnect.run();
                         return;
@@ -90,6 +100,10 @@ final class AudioInputManager {
             deviceCallback = null;
             throw e;
         }
+    }
+
+    boolean hasSelectedBluetoothInput() {
+        return selectedBluetoothInputId >= 0;
     }
 
     void stopWatchingBluetoothDisconnect() {
@@ -200,11 +214,11 @@ final class AudioInputManager {
             if (previousScoOn || audioManager.isBluetoothScoOn()) connected.countDown();
             boolean ready = connected.await(SCO_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             Log.i(TAG, "SCO ready=" + ready);
-            if (!ready) release();
+            if (!ready) releaseRoute();
             return ready;
         } catch (Exception e) {
             Log.w(TAG, "SCO setup failed; using built-in microphone", e);
-            release();
+            releaseRoute();
             return false;
         }
     }
@@ -235,6 +249,7 @@ final class AudioInputManager {
         selectedBluetoothInputType = bluetooth ? routed.getType() : -1;
         selectedBluetoothInputName = bluetooth ? String.valueOf(routed.getProductName()) : "";
         Log.i(TAG, "Bluetooth microphone actually selected=" + bluetooth);
+        selectedBluetoothInputRemoved = false;
         return bluetooth;
     }
 
@@ -249,7 +264,15 @@ final class AudioInputManager {
     }
 
     void release() {
-        stopWatchingBluetoothDisconnect();
+        releaseInternal(true);
+    }
+
+    void releaseRoute() {
+        releaseInternal(false);
+    }
+
+    private void releaseInternal(boolean releaseDeviceWatcher) {
+        if (releaseDeviceWatcher) stopWatchingBluetoothDisconnect();
         if (startedSco) {
             try { audioManager.stopBluetoothSco(); } catch (RuntimeException ignored) {}
             startedSco = false;
@@ -266,6 +289,7 @@ final class AudioInputManager {
         selectedBluetoothInputId = -1;
         selectedBluetoothInputType = -1;
         selectedBluetoothInputName = "";
+        selectedBluetoothInputRemoved = false;
         Log.i(TAG, "Audio route released; previous mode restored where changed");
     }
 

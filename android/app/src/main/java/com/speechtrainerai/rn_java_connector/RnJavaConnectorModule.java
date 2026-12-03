@@ -63,14 +63,14 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     // ============================================================
 
     private final AsrEngineManager asrManager = new AsrEngineManager();
-    private AsrEngine currentEngine = null;
+    private volatile AsrEngine currentEngine = null;
     private String currentModelPath = null;
 
     // Audio capture owns its own lifecycle and forwards PCM only when ASR is active.
     private AudioCaptureManager audioCaptureManager;
     private final Object audioLock = new Object();
     private volatile boolean moduleInvalidated = false;
-    private boolean asrRecognitionActive;
+    private volatile boolean asrRecognitionActive;
 
     // ============================================================
     // Permissions
@@ -99,7 +99,8 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         audioCaptureManager = new AudioCaptureManager(ctx, (data, frames) -> {
             AsrEngine engine = currentEngine;
             if (engine != null && asrRecognitionActive && engine.needsExternalAudio()) engine.pushAudio(data, frames);
-        }, () -> emitAudioCaptureError("AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"));
+        }, () -> emitAudioCaptureError("AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"),
+                () -> asrRecognitionActive && currentEngine != null && currentEngine.needsExternalAudio());
 
         Log.i("TTS", "Initializing TextToSpeech...");
 
@@ -116,11 +117,14 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
                             @Override
                             public void onStart(String utteranceId) {
-                                Log.i("TTS", "Speech started: " + utteranceId);
+                                Log.i("TTS", "Speech started elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
+                                        + " utterance=" + utteranceId);
                             }
 
                             @Override
                             public void onDone(String utteranceId) {
+                                Log.i("TTS", "Speech finished elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
+                                        + " utterance=" + utteranceId);
 
                                 WritableMap map = Arguments.createMap();
                                 map.putString("utteranceId", utteranceId);
@@ -139,6 +143,16 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                                 reactContext
                                         .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
                                         .emit("TtsError", map);
+                            }
+
+                            @Override
+                            public void onStop(String utteranceId, boolean interrupted) {
+                                WritableMap map = Arguments.createMap();
+                                map.putString("utteranceId", utteranceId);
+                                map.putBoolean("interrupted", interrupted);
+                                reactContext
+                                        .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                                        .emit("TtsStopped", map);
                             }
                         });
 
@@ -200,8 +214,11 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public void shutdown(Promise p) {
         Log.i("RnJavaConnector", "JS -> shutdown()");
         synchronized (audioLock) {
-            audioCaptureManager.stopAudioCapture();
             stopCurrentEngineOnce();
+            if (!audioCaptureManager.stopAudioCapture()) {
+                p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; shutdown was not completed");
+                return;
+            }
             if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
             nativeShutdown();
         }
@@ -353,18 +370,21 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     // AUDIO CAPTURE + ENGINE COORDINATION
     @ReactMethod public void startAudioCapture(Promise p) {
-        try {
+        synchronized (audioLock) { try {
             if (moduleInvalidated) throw new IllegalStateException("Module invalidated");
             if (currentEngine != null && !currentEngine.needsExternalAudio()) throw new IllegalStateException("Selected ASR owns microphone capture");
             audioCaptureManager.startAudioCapture();
             p.resolve(true);
-        } catch (Exception e) { p.reject("AUDIO_CAPTURE_START_FAILED", e); }
+        } catch (Exception e) { p.reject("AUDIO_CAPTURE_START_FAILED", e); } }
     }
 
     @ReactMethod public void stopAudioCapture(Promise p) {
         synchronized (audioLock) {
-            audioCaptureManager.stopAudioCapture();
             stopCurrentEngineOnce();
+            if (!audioCaptureManager.stopAudioCapture()) {
+                p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; capture remains allocated");
+                return;
+            }
         }
         p.resolve(null);
     }
@@ -376,9 +396,12 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
             if (currentEngine == next) { p.resolve(true); return; }
             try {
-                audioCaptureManager.disableAudioForwarding();
                 stopCurrentEngineOnce();
-                if (audioCaptureManager.isRunning() && !next.needsExternalAudio()) audioCaptureManager.stopAudioCapture();
+                if (!next.needsExternalAudio() && audioCaptureManager.hasResources()
+                        && !audioCaptureManager.stopAudioCapture()) {
+                    p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; engine switch was aborted");
+                    return;
+                }
                 if (currentEngine != null) currentEngine.shutdown();
                 currentEngine = next;
                 if (!currentEngine.init()) { currentEngine = null; p.reject("ENGINE_INIT_FAILED", "Init failed: " + engineId); return; }
@@ -399,15 +422,22 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             if (asrRecognitionActive) { p.resolve(true); return; }
             try {
                 AsrEngine engine = currentEngine;
+                if (!engine.needsExternalAudio() && audioCaptureManager.hasResources()
+                        && !audioCaptureManager.stopAudioCapture()) {
+                    p.reject("AUDIO_STOP_TIMEOUT", "AudioRecord is still active; SpeechRecognizer cannot start");
+                    return;
+                }
                 if (engine.needsExternalAudio()) audioCaptureManager.startAudioCapture();
                 boolean ok = engine.startRecognition();
-                asrRecognitionActive = ok;
-                if (ok && engine.needsExternalAudio()) audioCaptureManager.enableAudioForwarding();
-                else if (!ok && engine.needsExternalAudio()) audioCaptureManager.disableAudioForwarding();
-                Log.i("RnJavaConnector", "ASR started at " + System.currentTimeMillis() + " engine=" + engineId);
+                if (engine.needsExternalAudio()) {
+                    if (ok) audioCaptureManager.enableAudioForwarding(() -> asrRecognitionActive = true);
+                    else audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
+                } else asrRecognitionActive = ok;
+                Log.i("RnJavaConnector", "ASR started elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
+                        + " engine=" + engineId);
                 p.resolve(ok);
             } catch (Exception e) {
-                audioCaptureManager.disableAudioForwarding();
+                audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
                 p.reject("START_FAILED", e);
             }
         }
@@ -415,17 +445,17 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     @ReactMethod public void stopRecognition(String engineId, Promise p) {
         synchronized (audioLock) {
-            audioCaptureManager.disableAudioForwarding();
             stopCurrentEngineOnce();
-            Log.i("RnJavaConnector", "ASR stopped at " + System.currentTimeMillis());
+            Log.i("RnJavaConnector", "ASR stopped elapsedRealtime=" + android.os.SystemClock.elapsedRealtime());
         }
         p.resolve(null);
     }
 
     private void stopCurrentEngineOnce() {
         if (currentEngine == null || !asrRecognitionActive) return;
-        asrRecognitionActive = false;
-        try { currentEngine.stopRecognition(); }
+        AsrEngine engine = currentEngine;
+        audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
+        try { engine.stopRecognition(); }
         catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
     }
     private void emitAudioCaptureError(String code, String message) {
@@ -470,6 +500,13 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         p.resolve(utteranceId);
     }
 
+    @ReactMethod
+    public void stopTts(Promise p) {
+        Log.i("TTS", "Stopping TTS at elapsedRealtime=" + android.os.SystemClock.elapsedRealtime());
+        if (tts != null) tts.stop();
+        p.resolve(null);
+    }
+
     // ============================================================
     // Native callback → JS
     // ============================================================
@@ -487,10 +524,20 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public void invalidate() {
         moduleInvalidated = true;
         synchronized (audioLock) {
-            audioCaptureManager.disableAudioForwarding();
             stopCurrentEngineOnce();
-            audioCaptureManager.stopAudioCapture();
-            if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+            if (audioCaptureManager.stopAudioCapture()) {
+                if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+            } else {
+                Log.e("RnJavaConnector", "invalidate(): reader still active; deferring engine shutdown until capture cleanup");
+                new Thread(() -> {
+                    if (audioCaptureManager.awaitStopped()) {
+                        synchronized (audioLock) {
+                            if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+                            nativeShutdown();
+                        }
+                    }
+                }, "AudioCaptureInvalidateCleanup").start();
+            }
         }
         if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
         super.invalidate();

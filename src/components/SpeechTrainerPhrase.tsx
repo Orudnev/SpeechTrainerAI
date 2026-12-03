@@ -73,6 +73,8 @@ function getTaskItemIndex(
 
 export default function SpeechTrainerPhrase() {
   const ctx = useContext(AppContext);
+  const trainerActiveRef = useRef(ctx?.currPage === 'main');
+  trainerActiveRef.current = ctx?.currPage === 'main';
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   
@@ -181,17 +183,24 @@ export default function SpeechTrainerPhrase() {
   }, []);
 
   useEffect(() => () => {
+    trainerActiveRef.current = false;
+    void TtsService.stop().catch(err => console.warn('Failed to stop TTS on trainer exit', err));
     void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR on trainer exit', err));
     void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture on trainer exit', err));
   }, []);
 
   useEffect(() => {
     if (ctx?.currPage !== 'main' || itemsRef.current.length === 0) {
+      if (ctx?.currPage !== 'main') {
+        trainerActiveRef.current = false;
+        void TtsService.stop().catch(err => console.warn('Failed to stop TTS outside trainer', err));
+      }
       void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR outside trainer', err));
       void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture outside trainer', err));
       return;
     }
 
+    trainerActiveRef.current = true;
     syncCurrentTaskItem(itemsRef.current);
   }, [ctx?.currPage, reverseMode]);
 
@@ -305,6 +314,7 @@ export default function SpeechTrainerPhrase() {
   useEffect(() => {
     if (!ttsInitialized) return;
     if (!hasData) return;
+    if (ctx?.currPage !== 'main') return;
 
     let cancelled = false;
     const timerId = setTimeout(runStep, 300);
@@ -313,7 +323,7 @@ export default function SpeechTrainerPhrase() {
       if (cancelled) return;
       try {
         setPhase('speaking');
-        await speakAndListen(currentQuestion, getAsrEngineId());
+        await speakAndListen(currentQuestion, getAsrEngineId(), () => cancelled || !trainerActiveRef.current);
         if (cancelled) {
           setPhase('idle');
           return;
@@ -330,8 +340,9 @@ export default function SpeechTrainerPhrase() {
     return () => {
       cancelled = true;
       clearTimeout(timerId);
+      void TtsService.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
     };
-  }, [phraseIndex, ttsInitialized, hasData, currentQuestion]);
+  }, [phraseIndex, ttsInitialized, hasData, currentQuestion, ctx?.currPage]);
 
 
 
@@ -371,6 +382,7 @@ export default function SpeechTrainerPhrase() {
 
     try {
       setPhase('speaking');
+      await AsrService.stopSession();
       console.log('[PhraseMatch] Saving result', { uid: rawItem.uid });
 
       const { patch, resultToPersist } = buildResultUpdate(
@@ -396,6 +408,7 @@ export default function SpeechTrainerPhrase() {
         console.log('[PhraseMatch] Confirmation TTS started', { utteranceId: id });
         await TtsService.waitFinish(id);
         console.log('[PhraseMatch] Confirmation TTS finished', { utteranceId: id });
+        if (!trainerActiveRef.current) return;
       } else {
         addItemToErrorTask(rawItem);
       }
@@ -425,6 +438,7 @@ export default function SpeechTrainerPhrase() {
           nextUid: GetLearnTaskUid(currTask, reverseMode),
         });
         setPhase('idle');
+        await AsrService.stopAudioCapture();
         return;
       }
 
@@ -519,6 +533,7 @@ export default function SpeechTrainerPhrase() {
     if (nextIndex < 0) {
       setListeningStartedAt(null);
       setPhase('idle');
+      await AsrService.stopAudioCapture();
       return;
     }
 
@@ -593,7 +608,7 @@ export default function SpeechTrainerPhrase() {
           statusText={compareSnapshot.status}
           onPress={async () => { 
             if(currentItem){
-              await speakAndListen(currentItem?.a, getAsrEngineId());
+              await speakAndListen(currentItem?.a, getAsrEngineId(), () => !trainerActiveRef.current);
             }
           }}
           />
@@ -624,7 +639,7 @@ export default function SpeechTrainerPhrase() {
           setOpenWordCounter(prev => prev + 1); // Увеличиваем счетчик при открытии слова
         }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
-          await speakAndListen(currentWord, getAsrEngineId());
+          await speakAndListen(currentWord, getAsrEngineId(), () => !trainerActiveRef.current);
         }} width={isLandscape ? 120 : 150} />
       </View>
     </View>

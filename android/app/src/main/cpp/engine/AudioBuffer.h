@@ -45,8 +45,13 @@ public:
         buffer_.clear();
     }
 
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return buffer_.size();
+    }
+
 private:
     std::vector<int16_t> buffer_;
     size_t maxFrames_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 };

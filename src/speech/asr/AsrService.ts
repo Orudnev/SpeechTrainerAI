@@ -28,6 +28,8 @@ export function getAsrEngineId(): AsrEngineId {
  */
 class AsrServiceImpl {
   private activeEngine: AsrEngineId | null = null;
+  private selectedEngine: AsrEngineId | null = null;
+  private sessionGeneration = 0;
 
   /**
    * Инициализация всех движков при старте приложения.
@@ -54,53 +56,62 @@ class AsrServiceImpl {
     await this.stopAudioCapture();
     await RnJavaConnector.shutdown();
     this.activeEngine = null;
+    this.selectedEngine = null;
   }
 
   async startAudioCapture() {
+    if (this.selectedEngine?.startsWith("android-")) return;
     const ok = await ensureAudioPermission();
     if (!ok) throw new Error("Mic permission denied");
     await RnJavaConnector.startAudioCapture();
   }
 
   async stopAudioCapture() {
+    await this.stopSession();
     await RnJavaConnector.stopAudioCapture();
+  }
+
+  async prepareEngine(engineId: AsrEngineId) {
+    if (engineId === "openai-en" || engineId === "openai-ru") {
+      const apiKey = getAppSettingValue<string>("openAiApiKey").trim();
+      if (!apiKey) throw new Error("OpenAI API key is missing");
+      await RnJavaConnector.setOpenAiApiKey(apiKey);
+    }
+
+    if (engineId === "vosk-en" || engineId === "vosk-ru") {
+      const modelPath = await RnJavaConnector.prepareModel(engineId);
+      console.log("📦 Vosk model installed:", engineId, modelPath);
+      await RnJavaConnector.loadModel(modelPath);
+    }
+
+    await RnJavaConnector.setCurrentEngine(engineId);
+    this.selectedEngine = engineId;
   }
 
   /**
    * Запуск ASR сессии
    */
   async startSession(cfg: AsrSessionConfig) {
+    const generation = ++this.sessionGeneration;
     const ok = await ensureAudioPermission();
+    if (generation !== this.sessionGeneration) return;
     if (!ok) throw new Error("Mic permission denied");
-
-    if (cfg.engineId === "openai-en" || cfg.engineId === "openai-ru") {
-      const apiKey = getAppSettingValue<string>("openAiApiKey").trim();
-      if (!apiKey) {
-        throw new Error("OpenAI API key is missing");
-      }
-      await RnJavaConnector.setOpenAiApiKey(apiKey);
-    }
-
-    if (cfg.engineId === "vosk-en" || cfg.engineId === "vosk-ru") {
-      const modelPath = await RnJavaConnector.prepareModel(cfg.engineId);
-      console.log("📦 Vosk model installed:", cfg.engineId, modelPath);
-      console.log("📥 Loading session model into native layer:", cfg.engineId, modelPath);
-      await RnJavaConnector.loadModel(modelPath);
-    }
-
+    await this.prepareEngine(cfg.engineId);
+    if (generation !== this.sessionGeneration) return;
     this.activeEngine = cfg.engineId;
-
-    console.log("🔄 Setting current ASR engine:", cfg.engineId);
-    await RnJavaConnector.setCurrentEngine(cfg.engineId);
-
     console.log("🎤 Starting ASR session:", cfg.engineId);
     await RnJavaConnector.startRecognition(cfg.engineId);
+    if (generation !== this.sessionGeneration) {
+      await RnJavaConnector.stopRecognition(cfg.engineId);
+      if (this.activeEngine === cfg.engineId) this.activeEngine = null;
+    }
   }
 
   /**
    * Остановка текущей ASR сессии
    */
   async stopSession() {
+    this.sessionGeneration += 1;
     if (!this.activeEngine) return;
 
     console.log("🛑 Stopping ASR session:", this.activeEngine);

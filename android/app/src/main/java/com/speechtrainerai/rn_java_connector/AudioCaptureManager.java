@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.core.content.ContextCompat;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -13,39 +14,82 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Owns microphone capture and route for a training session, independently of ASR. */
 final class AudioCaptureManager {
+    interface ForwardingState { boolean shouldResume(); }
     private static final String TAG = "AudioCapture";
     private static final int SAMPLE_RATE = 16000;
     private final Context context;
     private final AudioInputManager input;
     private final AudioDataConsumer consumer;
     private final Runnable onCaptureFailure;
+    private final ForwardingState forwardingState;
     private final Object lifecycleLock = new Object();
     private final Object forwardingGate = new Object();
     private final AtomicBoolean forwarding = new AtomicBoolean(false);
     private final AtomicBoolean recoveryInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean reconnectObservedDuringRecovery = new AtomicBoolean(false);
     private final AtomicLong generation = new AtomicLong();
     private volatile boolean running;
     private AudioRecord record;
     private Thread reader;
     private boolean bluetoothRoute;
+    private long captureStartedAt;
+    private long forwardingStartedAt;
+    private boolean firstForwardedFrame;
 
-    AudioCaptureManager(Context context, AudioDataConsumer consumer, Runnable onCaptureFailure) {
+    AudioCaptureManager(Context context, AudioDataConsumer consumer, Runnable onCaptureFailure,
+                        ForwardingState forwardingState) {
         this.context = context.getApplicationContext();
         this.input = new AudioInputManager(this.context);
         this.consumer = consumer;
         this.onCaptureFailure = onCaptureFailure;
+        this.forwardingState = forwardingState;
     }
 
     boolean isRunning() { return running; }
+    boolean hasResources() { synchronized (lifecycleLock) { return record != null || reader != null || running; } }
+    boolean isForwardingEnabled() { return forwarding.get(); }
 
     void enableAudioForwarding() {
-        synchronized (forwardingGate) { forwarding.set(true); }
-        Log.i(TAG, "Audio forwarding enabled at " + System.currentTimeMillis());
+        synchronized (forwardingGate) {
+            forwardingStartedAt = SystemClock.elapsedRealtime();
+            firstForwardedFrame = true;
+            forwarding.set(true);
+        }
+        Log.i(TAG, "Audio forwarding enabled elapsedRealtime=" + forwardingStartedAt);
+    }
+
+    void enableAudioForwarding(Runnable stateTransition) {
+        synchronized (forwardingGate) {
+            stateTransition.run();
+            forwardingStartedAt = SystemClock.elapsedRealtime();
+            firstForwardedFrame = true;
+            forwarding.set(true);
+        }
+        Log.i(TAG, "Audio forwarding enabled elapsedRealtime=" + forwardingStartedAt);
+    }
+
+    boolean resumeAudioForwardingIfActive() {
+        synchronized (forwardingGate) {
+            if (!forwardingState.shouldResume()) return false;
+            forwardingStartedAt = SystemClock.elapsedRealtime();
+            firstForwardedFrame = true;
+            forwarding.set(true);
+            Log.i(TAG, "Audio forwarding restored at elapsedRealtime=" + SystemClock.elapsedRealtime());
+            return true;
+        }
     }
 
     void disableAudioForwarding() {
         synchronized (forwardingGate) { forwarding.set(false); }
-        Log.i(TAG, "Audio forwarding disabled at " + System.currentTimeMillis());
+        Log.i(TAG, "Audio forwarding disabled elapsedRealtime=" + SystemClock.elapsedRealtime());
+    }
+
+    void disableAudioForwarding(Runnable stateTransition) {
+        synchronized (forwardingGate) {
+            stateTransition.run();
+            forwarding.set(false);
+        }
+        Log.i(TAG, "Audio forwarding disabled elapsedRealtime=" + SystemClock.elapsedRealtime());
     }
 
     void startAudioCapture() {
@@ -57,31 +101,35 @@ final class AudioCaptureManager {
             }
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) throw new SecurityException("RECORD_AUDIO permission not granted");
-            Log.i(TAG, "AudioCapture start requested at " + System.currentTimeMillis());
+            captureStartedAt = SystemClock.elapsedRealtime();
+            Log.i(TAG, "AudioCapture start requested elapsedRealtime=" + captureStartedAt);
             long token = generation.incrementAndGet();
             try {
-                Log.i(TAG, "Bluetooth route preparation started at " + System.currentTimeMillis());
+                Log.i(TAG, "Bluetooth route preparation started elapsedRealtime=" + SystemClock.elapsedRealtime());
                 bluetoothRoute = input.prepare();
                 int size = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
                 if (size <= 0) throw new IllegalStateException("Invalid AudioRecord buffer size: " + size);
                 record = createRecord(size);
-                Log.i(TAG, "AudioRecord initialized at " + System.currentTimeMillis());
+                Log.i(TAG, "AudioRecord initialized elapsedRealtime=" + SystemClock.elapsedRealtime());
                 if (bluetoothRoute) input.selectPreferredInput(record);
                 record.startRecording();
                 if (bluetoothRoute && !input.awaitBluetoothInput(record, 2000)) {
                     Log.w(TAG, "Bluetooth route not confirmed; falling back to built-in microphone");
                     fallbackToBuiltInMic(size);
                 }
-                if (bluetoothRoute) Log.i(TAG, "Bluetooth route confirmed at " + System.currentTimeMillis());
+                if (bluetoothRoute) Log.i(TAG, "Bluetooth route confirmed elapsedRealtime=" + SystemClock.elapsedRealtime());
                 running = true;
                 AudioRecord activeRecord = record;
                 reader = new Thread(() -> readLoop(activeRecord, token), "AudioCaptureThread");
-                input.watchBluetoothDisconnect(() -> recoverAfterBluetoothDeviceChange(token));
+                input.watchBluetoothDisconnect(
+                        () -> recoverAfterBluetoothDeviceChange(token, true),
+                        () -> recoverAfterBluetoothDeviceChange(token, false));
                 reader.start();
-                Log.i(TAG, "AudioRecord started at " + System.currentTimeMillis());
+                Log.i(TAG, "AudioCapture ready elapsedRealtime=" + SystemClock.elapsedRealtime()
+                        + " setupMs=" + (SystemClock.elapsedRealtime() - captureStartedAt));
             } catch (RuntimeException e) {
                 running = false;
-                forwarding.set(false);
+                synchronized (forwardingGate) { forwarding.set(false); }
                 releaseRecord();
                 input.release();
                 throw e;
@@ -102,7 +150,7 @@ final class AudioCaptureManager {
     private void fallbackToBuiltInMic(int bufferBytes) {
         try { record.stop(); } catch (RuntimeException ignored) { }
         releaseRecord();
-        input.release();
+        input.releaseRoute();
         bluetoothRoute = false;
         record = createRecord(bufferBytes);
         record.startRecording();
@@ -110,16 +158,22 @@ final class AudioCaptureManager {
 
     private void readLoop(AudioRecord activeRecord, long token) {
         short[] buffer = new short[4000];
-        boolean firstFrame = true;
+        boolean firstCaptureFrame = true;
         try {
             while (running && token == generation.get()) {
                 int frames = activeRecord.read(buffer, 0, buffer.length);
                 if (frames > 0 && running && token == generation.get()) {
+                    if (firstCaptureFrame) {
+                        Log.i(TAG, "First captured PCM frame elapsedRealtime=" + SystemClock.elapsedRealtime());
+                        firstCaptureFrame = false;
+                    }
                     synchronized (forwardingGate) {
                         if (forwarding.get()) {
-                            if (firstFrame) {
-                                Log.i(TAG, "First audio frame received at " + System.currentTimeMillis());
-                                firstFrame = false;
+                            if (firstForwardedFrame) {
+                                long firstForwardedAt = SystemClock.elapsedRealtime();
+                                Log.i(TAG, "First PCM forwarded to ASR elapsedRealtime=" + firstForwardedAt
+                                        + " sinceForwardingEnabledMs=" + (firstForwardedAt - forwardingStartedAt));
+                                firstForwardedFrame = false;
                             }
                             consumer.onAudioData(buffer, frames);
                         }
@@ -132,7 +186,7 @@ final class AudioCaptureManager {
             if (running && token == generation.get()) {
                 Log.e(TAG, "Audio capture read failed", e);
                 running = false;
-                forwarding.set(false);
+                synchronized (forwardingGate) { forwarding.set(false); }
                 new Thread(() -> {
                     stopAudioCapture();
                     onCaptureFailure.run();
@@ -141,18 +195,28 @@ final class AudioCaptureManager {
         }
     }
 
-    private void recoverAfterBluetoothDeviceChange(long token) {
-        if (token != generation.get() || !running || !recoveryInProgress.compareAndSet(false, true)) return;
+    private void recoverAfterBluetoothDeviceChange(long token, boolean reconnectEvent) {
+        if (token != generation.get() || !running) return;
+        if (!recoveryInProgress.compareAndSet(false, true)) {
+            if (reconnectEvent) reconnectObservedDuringRecovery.set(true);
+            return;
+        }
         new Thread(() -> {
+            boolean recovered = false;
             try {
                 synchronized (lifecycleLock) {
                     if (token != generation.get() || !running) return;
-                    Log.w(TAG, "Bluetooth route changed; AudioCapture recovery started at " + System.currentTimeMillis());
+                    boolean restoreForwarding = isForwardingEnabled();
+                    long recoveryStartedAt = SystemClock.elapsedRealtime();
+                    Log.w(TAG, "Bluetooth route changed; AudioCapture recovery started elapsedRealtime=" + recoveryStartedAt);
                     disableAudioForwarding();
                     running = false; // read() is expected to unblock during route replacement
-                    if (!stopReaderAndRelease()) return;
+                    if (!stopReaderAndRelease()) {
+                        onCaptureFailure.run();
+                        return;
+                    }
                     try {
-                        input.release();
+                        input.releaseRoute();
                         bluetoothRoute = input.prepare();
                         int size = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
                         if (size <= 0) throw new IllegalStateException("Invalid recovery buffer size: " + size);
@@ -166,9 +230,14 @@ final class AudioCaptureManager {
                         running = true;
                         AudioRecord replacement = record;
                         reader = new Thread(() -> readLoop(replacement, token), "AudioCaptureThread");
-                        input.watchBluetoothDisconnect(() -> recoverAfterBluetoothDeviceChange(token));
+                        input.watchBluetoothDisconnect(
+                                () -> recoverAfterBluetoothDeviceChange(token, true),
+                                () -> recoverAfterBluetoothDeviceChange(token, false));
                         reader.start();
-                        Log.i(TAG, "AudioCapture recovery completed at " + System.currentTimeMillis());
+                        if (token == generation.get() && restoreForwarding) resumeAudioForwardingIfActive();
+                        recovered = true;
+                        Log.i(TAG, "AudioCapture recovery completed elapsedRealtime=" + SystemClock.elapsedRealtime()
+                                + " recoveryMs=" + (SystemClock.elapsedRealtime() - recoveryStartedAt));
                     } catch (RuntimeException e) {
                         running = false;
                         releaseRecord();
@@ -180,22 +249,57 @@ final class AudioCaptureManager {
             } finally {
                 recoveryInProgress.set(false);
             }
+            if (!recovered) reconnectObservedDuringRecovery.set(false);
+            else if (reconnectObservedDuringRecovery.getAndSet(false)
+                    && token == generation.get() && running && !input.hasSelectedBluetoothInput()) {
+                recoverAfterBluetoothDeviceChange(token, false);
+            }
         }, "AudioCaptureRecovery").start();
     }
 
-    void stopAudioCapture() {
+    boolean stopAudioCapture() {
         synchronized (lifecycleLock) {
             if (!running && record == null && reader == null) {
                 disableAudioForwarding();
-                return;
+                input.release();
+                return true;
             }
             generation.incrementAndGet();
+            reconnectObservedDuringRecovery.set(false);
             disableAudioForwarding();
             running = false;
-            if (!stopReaderAndRelease()) return;
+            if (!stopReaderAndRelease()) return false;
             input.release();
             bluetoothRoute = false;
-            Log.i(TAG, "AudioCapture stopped at " + System.currentTimeMillis());
+            Log.i(TAG, "AudioCapture stopped elapsedRealtime=" + SystemClock.elapsedRealtime());
+            return true;
+        }
+    }
+
+    boolean awaitStopped() {
+        Thread thread;
+        synchronized (lifecycleLock) {
+            thread = reader;
+            if (!running && thread == null && record == null) {
+                input.release();
+                return true;
+            }
+        }
+        if (thread != null && thread != Thread.currentThread()) {
+            try { thread.join(); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        }
+        synchronized (lifecycleLock) {
+            if (!running && reader == null && record == null) {
+                input.release();
+                return true;
+            }
+            if (reader != thread || running) return false;
+            releaseRecord();
+            reader = null;
+            input.release();
+            bluetoothRoute = false;
+            return true;
         }
     }
 
@@ -208,10 +312,14 @@ final class AudioCaptureManager {
         }
         if (thread != null && thread != Thread.currentThread()) {
             try { thread.join(2000); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                scheduleDeferredCleanup(thread, generation.get());
+                return false;
+            }
             if (thread.isAlive()) {
                 Log.e(TAG, "Reader still active; retaining AudioRecord to prevent overlapping capture");
-                scheduleDeferredCleanup(thread);
+                scheduleDeferredCleanup(thread, generation.get());
                 return false;
             }
         }
@@ -220,12 +328,12 @@ final class AudioCaptureManager {
         return true;
     }
 
-    private void scheduleDeferredCleanup(Thread thread) {
+    private void scheduleDeferredCleanup(Thread thread, long cleanupGeneration) {
         new Thread(() -> {
             try { thread.join(); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
             synchronized (lifecycleLock) {
-                if (reader == thread && !running) {
+                if (reader == thread && !running && generation.get() == cleanupGeneration) {
                     releaseRecord();
                     reader = null;
                     input.release();

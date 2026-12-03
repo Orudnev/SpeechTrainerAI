@@ -5,6 +5,10 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SpeechEngine", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "SpeechEngine", __VA_ARGS__)
 
+static long long monotonicMillis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 SpeechEngine::SpeechEngine()
         : state_(EngineState::UNINITIALIZED) {}
@@ -170,6 +174,7 @@ bool SpeechEngine::startRecognition() {
 
     audioBuffer_.clear();
     if (recognizer_) vosk_recognizer_reset(recognizer_);
+    recognition_.drainPending = false;
 
     recognition_.running = true;
     recognition_.worker = std::thread(&SpeechEngine::recognitionLoop, this);
@@ -182,17 +187,20 @@ void SpeechEngine::stopRecognition() {
 
     LOGI("stopRecognition() requested");
 
-    // 1) Stop recognition thread
-    if (recognition_.running) {
+    // Java closes forwarding before this call. Drain accepted PCM before finalizing.
+    const auto drainStarted = std::chrono::steady_clock::now();
+    if (recognition_.worker.joinable()) {
+        const size_t queuedFrames = audioBuffer_.size();
+        const long long drainBudgetMs = std::min<long long>(
+                30000, 2000 + (static_cast<long long>(queuedFrames) * 3000 / 16000));
+        recognition_.drainDeadlineMs = monotonicMillis() + drainBudgetMs;
+        recognition_.drainPending = true;
         recognition_.running = false;
-
-        if (recognition_.worker.joinable()) {
-            recognition_.worker.join();
-        }
+        recognition_.worker.join();
     }
 
-    // Java closes the forwarding gate before this call, so no producer can race
-    // the queue clear and insert PCM from the preceding answer.
+    const size_t framesLeft = audioBuffer_.size();
+    if (framesLeft > 0) LOGE("Recognition drain deadline reached; dropping %zu queued frames", framesLeft);
     audioBuffer_.clear();
 
     // 2) Flush final result from Vosk
@@ -236,6 +244,9 @@ void SpeechEngine::stopRecognition() {
         state_ = EngineState::MODEL_LOADED;
     }
 
+    const auto drainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - drainStarted).count();
+    LOGI("Recognition queue drain/finalization took %lld ms", static_cast<long long>(drainMs));
     LOGI("stopRecognition() done");
 }
 
@@ -253,7 +264,7 @@ void SpeechEngine::recognitionLoop() {
     int16_t tmp[4000]; // ~250ms audio
     std::string lastPartial;
 
-    while (recognition_.running) {
+    while (recognition_.running || recognition_.drainPending) {
 
         size_t frames = audioBuffer_.pop(tmp, 4000);
 
@@ -329,7 +340,18 @@ void SpeechEngine::recognitionLoop() {
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (!recognition_.running) {
+            if (audioBuffer_.size() == 0) {
+                recognition_.drainPending = false;
+                break;
+            }
+            if (monotonicMillis() >= recognition_.drainDeadlineMs) {
+                LOGE("Recognition queue drain timed out");
+                recognition_.drainPending = false;
+                break;
+            }
+        }
+        if (frames == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
     LOGI("Recognition thread stopped");
