@@ -185,14 +185,40 @@ final class AudioCaptureManager {
         } catch (RuntimeException e) {
             if (running && token == generation.get()) {
                 Log.e(TAG, "Audio capture read failed", e);
-                running = false;
-                synchronized (forwardingGate) { forwarding.set(false); }
-                new Thread(() -> {
-                    stopAudioCapture();
-                    onCaptureFailure.run();
-                }, "AudioCaptureFailureCleanup").start();
+                Thread failedReader = Thread.currentThread();
+                new Thread(() -> cleanupAfterReadFailure(activeRecord, token, failedReader),
+                        "AudioCaptureFailureCleanup").start();
             }
         }
+    }
+
+    private void cleanupAfterReadFailure(AudioRecord failedRecord, long failedGeneration,
+                                         Thread failedReader) {
+        try {
+            failedReader.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+
+        boolean cleanedUp = false;
+        synchronized (lifecycleLock) {
+            // A normal stop, a restart, or Bluetooth recovery may have superseded this reader.
+            // Stale failures must not change the newer capture or emit an error event.
+            if (generation.get() != failedGeneration || record != failedRecord || reader != failedReader) {
+                return;
+            }
+            running = false;
+            synchronized (forwardingGate) { forwarding.set(false); }
+            releaseRecord();
+            reader = null;
+            input.release();
+            bluetoothRoute = false;
+            cleanedUp = true;
+            Log.i(TAG, "AudioCapture failed generation cleaned up elapsedRealtime="
+                    + SystemClock.elapsedRealtime());
+        }
+        if (cleanedUp) onCaptureFailure.run();
     }
 
     private void recoverAfterBluetoothDeviceChange(long token, boolean reconnectEvent) {
