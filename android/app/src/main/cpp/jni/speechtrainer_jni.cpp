@@ -27,7 +27,7 @@ void emitResultToJava(const char* text) {
 JNIEXPORT void JNICALL
 Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativePushAudio(
         JNIEnv* env, jclass, jshortArray data, jint frames) {
-LOGI("nativePushAudio frames=%d", frames);
+if (frames <= 0) return;
 jshort* pcm = env->GetShortArrayElements(data, nullptr);
 SpeechEngine::instance().pushAudio(
 reinterpret_cast<int16_t*>(pcm),

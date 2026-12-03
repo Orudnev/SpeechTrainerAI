@@ -49,6 +49,16 @@ final class AudioInputManager {
     void watchBluetoothDisconnect(Runnable onDisconnect) {
         if (Build.VERSION.SDK_INT < 23 || deviceCallback != null) return;
         AudioDeviceCallback callback = new AudioDeviceCallback() {
+            @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+                for (AudioDeviceInfo device : added) {
+                    if (isBluetoothInput(device)) {
+                        Log.i(TAG, "Bluetooth microphone connected: " + describe(device));
+                        onDisconnect.run(); // Recovery re-evaluates the preferred route.
+                        return;
+                    }
+                }
+            }
+
             @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
                 for (AudioDeviceInfo device : removed) {
                     boolean sameDevice = selectedBluetoothInputId >= 0

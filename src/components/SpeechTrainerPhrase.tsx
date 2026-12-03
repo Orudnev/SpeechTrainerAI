@@ -180,8 +180,15 @@ export default function SpeechTrainerPhrase() {
     load();
   }, []);
 
+  useEffect(() => () => {
+    void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR on trainer exit', err));
+    void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture on trainer exit', err));
+  }, []);
+
   useEffect(() => {
     if (ctx?.currPage !== 'main' || itemsRef.current.length === 0) {
+      void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR outside trainer', err));
+      void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture outside trainer', err));
       return;
     }
 

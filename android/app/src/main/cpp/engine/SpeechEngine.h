@@ -17,6 +17,7 @@ public:
     bool loadModel(const std::string& path);
     bool startRecognition();
     void stopRecognition();
+    void resetRecognitionState();
 
     void pushAudio(const int16_t* data, size_t frames);
 

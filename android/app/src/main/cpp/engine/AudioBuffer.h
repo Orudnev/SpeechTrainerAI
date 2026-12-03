@@ -9,7 +9,13 @@ public:
             : maxFrames_(maxFrames) {}
 
     void push(const int16_t* data, size_t frames) {
+        if (data == nullptr || frames == 0) return;
         std::lock_guard<std::mutex> lock(mutex_);
+
+        if (frames >= maxFrames_) {
+            buffer_.assign(data + frames - maxFrames_, data + frames);
+            return;
+        }
 
         if (buffer_.size() + frames > maxFrames_) {
             size_t overflow = (buffer_.size() + frames) - maxFrames_;

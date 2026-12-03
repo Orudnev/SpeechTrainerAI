@@ -168,6 +168,9 @@ bool SpeechEngine::startRecognition() {
         return false;
     }
 
+    audioBuffer_.clear();
+    if (recognizer_) vosk_recognizer_reset(recognizer_);
+
     recognition_.running = true;
     recognition_.worker = std::thread(&SpeechEngine::recognitionLoop, this);
 
@@ -187,6 +190,10 @@ void SpeechEngine::stopRecognition() {
             recognition_.worker.join();
         }
     }
+
+    // Java closes the forwarding gate before this call, so no producer can race
+    // the queue clear and insert PCM from the preceding answer.
+    audioBuffer_.clear();
 
     // 2) Flush final result from Vosk
     if (recognizer_) {
@@ -230,6 +237,13 @@ void SpeechEngine::stopRecognition() {
     }
 
     LOGI("stopRecognition() done");
+}
+
+void SpeechEngine::resetRecognitionState() {
+    stopRecognition();
+    audioBuffer_.clear();
+    if (recognizer_) vosk_recognizer_reset(recognizer_);
+    if (model_) state_ = EngineState::MODEL_LOADED;
 }
 
 void SpeechEngine::recognitionLoop() {

@@ -50,7 +50,20 @@ class AsrServiceImpl {
 
   async shutdownAllEngines() {
     console.log("🚀 shutdown ASR engines...");
+    await this.stopSession();
+    await this.stopAudioCapture();
     await RnJavaConnector.shutdown();
+    this.activeEngine = null;
+  }
+
+  async startAudioCapture() {
+    const ok = await ensureAudioPermission();
+    if (!ok) throw new Error("Mic permission denied");
+    await RnJavaConnector.startAudioCapture();
+  }
+
+  async stopAudioCapture() {
+    await RnJavaConnector.stopAudioCapture();
   }
 
   /**
@@ -112,10 +125,7 @@ class AsrServiceImpl {
     // 1) Stop current session
     await RnJavaConnector.stopRecognition(engineId);
 
-    // 2) Full reset engine (AudioRecord + ASR)
-    await RnJavaConnector.setCurrentEngine(engineId);
-
-    // 3) Restart recognition
+    // Keep the selected engine and ongoing AudioCapture.
     await RnJavaConnector.startRecognition(engineId);
 
     console.log("✅ ASR reloaded successfully");
@@ -145,7 +155,14 @@ class AsrServiceImpl {
       }
     );
 
-    return () => sub.remove();
+    const captureErrorSub = DeviceEventEmitter.addListener("AudioCaptureError", () => {
+      cb({ engine: this.activeEngine ?? "vosk-en", type: "final", text: "", isError: true });
+    });
+
+    return () => {
+      sub.remove();
+      captureErrorSub.remove();
+    };
   }
 }
 

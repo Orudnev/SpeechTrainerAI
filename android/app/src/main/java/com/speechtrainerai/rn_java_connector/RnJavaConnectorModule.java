@@ -7,9 +7,6 @@ import com.facebook.react.modules.core.DeviceEventManagerModule;
 import com.facebook.react.bridge.ReactApplicationContext;
 
 import android.util.Log;
-import android.media.AudioRecord;
-import android.media.AudioFormat;
-import android.media.MediaRecorder;
 import android.os.Build;
 
 import android.Manifest;
@@ -26,8 +23,6 @@ import android.speech.tts.UtteranceProgressListener;
 
 import java.util.Locale;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.WritableMap;
@@ -71,24 +66,11 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private AsrEngine currentEngine = null;
     private String currentModelPath = null;
 
-    // ============================================================
-    // AudioRecord
-    // ============================================================
-
-    private AudioRecord audioRecord;
-    private Thread audioThread;
-    private volatile boolean audioRunning = false;
+    // Audio capture owns its own lifecycle and forwards PCM only when ASR is active.
+    private AudioCaptureManager audioCaptureManager;
     private final Object audioLock = new Object();
-    private final AudioInputManager audioInputManager;
-    private final AtomicBoolean routeRecoveryInProgress = new AtomicBoolean(false);
-    private final AtomicLong audioGeneration = new AtomicLong(0);
     private volatile boolean moduleInvalidated = false;
-    private boolean deferredEngineStop;
-    private boolean deferredEngineShutdown;
     private boolean asrRecognitionActive;
-
-    private static final int SAMPLE_RATE = 16000;
-    private int audioBufferSize = 0;
 
     // ============================================================
     // Permissions
@@ -114,7 +96,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public RnJavaConnectorModule(ReactApplicationContext ctx) {
         super(ctx);
         reactContext = ctx;
-        audioInputManager = new AudioInputManager(ctx);
+        audioCaptureManager = new AudioCaptureManager(ctx, (data, frames) -> {
+            AsrEngine engine = currentEngine;
+            if (engine != null && asrRecognitionActive && engine.needsExternalAudio()) engine.pushAudio(data, frames);
+        }, () -> emitAudioCaptureError("AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"));
 
         Log.i("TTS", "Initializing TextToSpeech...");
 
@@ -214,7 +199,12 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void shutdown(Promise p) {
         Log.i("RnJavaConnector", "JS -> shutdown()");
-        nativeShutdown();
+        synchronized (audioLock) {
+            audioCaptureManager.stopAudioCapture();
+            stopCurrentEngineOnce();
+            if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+            nativeShutdown();
+        }
         p.resolve(null);
     }
 
@@ -361,425 +351,83 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         );
     }
 
-    // ============================================================
-    // ENGINE SWITCH (FULL RESET)
-    // ============================================================
-
-    @ReactMethod
-    public void setCurrentEngine(String engineId, Promise p) {
-
-        AsrEngine next = asrManager.getEngine(engineId);
-
-        if (next == null) {
-            p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId);
-            return;
-        }
-
-        Log.i("RnJavaConnector", "🔄 Switching engine to: " + engineId);
-        audioGeneration.incrementAndGet();
-
-        synchronized (audioLock) {
-        if (moduleInvalidated) {
-            p.reject("MODULE_INVALIDATED", "Native module is no longer active");
-            return;
-        }
+    // AUDIO CAPTURE + ENGINE COORDINATION
+    @ReactMethod public void startAudioCapture(Promise p) {
         try {
-
-            // ============================================================
-            // 1) Полностью остановить AudioRecord + thread
-            // ============================================================
-            if (!fullStopAndRelease()) {
-                p.reject("AUDIO_STOP_TIMEOUT", "Audio thread has not stopped; engine switch aborted");
-                return;
-            }
-
-            // ============================================================
-            // 2) Полностью остановить и уничтожить старый движок
-            // ============================================================
-            if (currentEngine != null) {
-                Log.i("RnJavaConnector", "Shutting down previous engine: "
-                        + currentEngine.getId());
-                shutdownCurrentEngineOnce();
-            }
-
-            // ============================================================
-            // 3) Активируем новый движок
-            // ============================================================
-            currentEngine = next;
-
-            // ============================================================
-            // 4) Полная инициализация движка заново
-            // ============================================================
-            Log.i("RnJavaConnector", "Init engine: " + engineId);
-
-            boolean ok = currentEngine.init();
-
-            if (!ok) {
-                p.reject("ENGINE_INIT_FAILED", "Init failed: " + engineId);
-                return;
-            }
-
-            // ============================================================
-            // 5) Если модель уже установлена → загружаем заново
-            // ============================================================
-            if (currentModelPath != null && !"openai-en".equals(engineId) && !"openai-ru".equals(engineId)) {
-
-                Log.i("RnJavaConnector", "Reloading model: " + currentModelPath);
-
-                boolean modelOk = currentEngine.loadModel(currentModelPath);
-
-                if (!modelOk) {
-                    p.reject("MODEL_LOAD_FAILED",
-                            "Model load failed: " + currentModelPath);
-                    return;
-                }
-            }
-
-            // ============================================================
-            // ✅ 6) ВАЖНО: Полный reset состояния Vosk (C++ layer)
-            // ============================================================
-            Log.i("RnJavaConnector", "Performing native FULL RESET");
-
-            nativeFullReset();
-
-            // ============================================================
-            // 7) Готово
-            // ============================================================
-            Log.i("RnJavaConnector", "✅ Engine switched successfully: " + engineId);
-
+            if (moduleInvalidated) throw new IllegalStateException("Module invalidated");
+            if (currentEngine != null && !currentEngine.needsExternalAudio()) throw new IllegalStateException("Selected ASR owns microphone capture");
+            audioCaptureManager.startAudioCapture();
             p.resolve(true);
-
-        } catch (Exception ex) {
-
-            Log.e("RnJavaConnector", "ENGINE_SWITCH_FAILED", ex);
-
-            p.reject("ENGINE_SWITCH_FAILED", ex.toString());
-        }
-        }
+        } catch (Exception e) { p.reject("AUDIO_CAPTURE_START_FAILED", e); }
     }
 
-
-    // ============================================================
-    // START / STOP RECOGNITION
-    // ============================================================
-
-    @ReactMethod
-    public void startRecognition(String engineId, Promise p) {
-
-        Log.i("RnJavaConnector", "🎤 startRecognition() requested engineId=" + engineId
-                + ", currentEngine=" + (currentEngine != null ? currentEngine.getId() : "null")
-                + ", currentModelPath=" + currentModelPath);
-
-        if (currentEngine == null) {
-            p.reject("NO_ENGINE", "Call setCurrentEngine() first");
-            return;
-        }
-
-        if (!currentEngine.getId().equals(engineId)) {
-            p.reject("ENGINE_MISMATCH", "Engine not active");
-            return;
-        }
-
+    @ReactMethod public void stopAudioCapture(Promise p) {
         synchronized (audioLock) {
-        if (moduleInvalidated) {
-            p.reject("MODULE_INVALIDATED", "Native module is no longer active");
-            return;
+            audioCaptureManager.stopAudioCapture();
+            stopCurrentEngineOnce();
         }
-        if (currentEngine == null) {
-            p.reject("NO_ENGINE", "Call setCurrentEngine() first");
-            return;
-        }
-        if (!currentEngine.getId().equals(engineId)) {
-            p.reject("ENGINE_MISMATCH", "Engine not active");
-            return;
-        }
-        if (audioRunning) {
-            p.resolve(true);
-            return;
-        }
-        long generation = audioGeneration.incrementAndGet();
-        try {
-
-            if (audioRecord != null && !fullStopAndRelease()) {
-                p.reject("AUDIO_STOP_TIMEOUT", "Previous audio thread is still stopping");
-                return;
-            }
-
-            if (currentEngine.needsExternalAudio()) {
-                initAudioRecord();
-            }
-            if (generation != audioGeneration.get()) {
-                fullStopAndRelease();
-                p.reject("START_CANCELLED", "Recognition start was superseded");
-                return;
-            }
-
-            AsrEngine engine = currentEngine;
-            boolean ok = engine.startRecognition();
-            asrRecognitionActive = ok;
-            if (generation != audioGeneration.get()) {
-                stopCurrentEngineOnce();
-                fullStopAndRelease();
-                p.reject("START_CANCELLED", "Recognition start was superseded");
-                return;
-            }
-            if (ok && currentEngine.needsExternalAudio()) {
-                startAudioThread(generation);
-                if (generation != audioGeneration.get() || !audioRunning) {
-                    stopCurrentEngineOnce();
-                    fullStopAndRelease();
-                    p.reject("START_CANCELLED", "Recognition start was superseded");
-                    return;
-                }
-            }
-            if (!ok) fullStopAndRelease();
-            p.resolve(ok);
-
-        } catch (Exception ex) {
-            if (fullStopAndRelease()) stopCurrentEngineOnce();
-            else deferredEngineStop = true;
-            p.reject("START_FAILED", ex.toString());
-        }
-        }
-    }
-
-    @ReactMethod
-    public void stopRecognition(String engineId, Promise p) {
-        audioGeneration.incrementAndGet();
-        synchronized (audioLock) {
-        boolean stopped = fullStopAndRelease();
-        if (stopped) stopCurrentEngineOnce();
-        else deferredEngineStop = true;
-        if (!stopped) Log.e("RnJavaConnector", "Audio thread still stopping; capture remains blocked until it exits");
         p.resolve(null);
-        }
     }
 
-    // ============================================================
-    // AudioRecord init with permission check
-    // ============================================================
-
-    private void initAudioRecord() {
-        if (ContextCompat.checkSelfPermission(getReactApplicationContext(), Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            throw new SecurityException("RECORD_AUDIO permission not granted");
-        }
-        audioBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT);
-        if (audioBufferSize <= 0) throw new IllegalStateException("Invalid buffer size");
-
-        boolean bluetoothCandidate = audioInputManager.prepare();
-        audioRecord = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, audioBufferSize);
-        if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-            audioRecord.release();
-            audioRecord = null;
-            audioInputManager.release();
-            throw new IllegalStateException("AudioRecord not initialized");
-        }
-        if (bluetoothCandidate) {
-            audioInputManager.selectPreferredInput(audioRecord);
-        }
-        audioRecord.startRecording();
-        if (bluetoothCandidate) {
-            if (!audioInputManager.awaitBluetoothInput(audioRecord, 2000)) {
-                Log.w("RnJavaConnector", "Bluetooth route not confirmed; falling back to built-in microphone");
-                try { audioRecord.stop(); } catch (RuntimeException ignored) {}
-                audioRecord.release();
-                audioRecord = null;
-                audioInputManager.release();
-                audioRecord = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, audioBufferSize);
-                if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED)
-                    throw new IllegalStateException("Fallback AudioRecord not initialized");
-                audioRecord.startRecording();
-            }
-        } else {
-            Log.i("RnJavaConnector", "Using built-in microphone (Bluetooth input unavailable)");
-        }
-    }
-
-    private void startAudioThread(long generation) {
+    @ReactMethod public void setCurrentEngine(String engineId, Promise p) {
+        AsrEngine next = asrManager.getEngine(engineId);
+        if (next == null) { p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId); return; }
         synchronized (audioLock) {
-            if (audioRunning || audioRecord == null || generation != audioGeneration.get() || moduleInvalidated) return;
-            final AudioRecord record = audioRecord;
-            audioRunning = true;
-            audioThread = new Thread(() -> {
-                short[] buffer = new short[4000];
-                boolean unexpectedExit = false;
-                try {
-                    while (audioRunning && record == audioRecord && generation == audioGeneration.get()) {
-                        int read = record.read(buffer, 0, buffer.length);
-                        if (read > 0 && audioRunning) {
-                            AsrEngine engine = currentEngine;
-                            if (engine != null) engine.pushAudio(buffer, read);
-                        } else if (read < 0 && audioRunning) {
-                            Log.e("RnJavaConnector", "AudioRecord.read failed: " + read);
-                            audioRunning = false;
-                            unexpectedExit = true;
-                            break;
-                        }
-                    }
-                } catch (RuntimeException e) {
-                    Log.e("RnJavaConnector", "Audio capture thread failed", e);
-                    if (audioRunning && generation == audioGeneration.get()) {
-                        audioRunning = false;
-                        unexpectedExit = true;
-                    }
-                } finally {
-                    if (unexpectedExit || !audioRunning) {
-                        cleanupCaptureAfterThreadExit(record, Thread.currentThread(), generation, unexpectedExit);
-                    }
-                }
-            }, "AudioRecordThread");
+            if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
+            if (currentEngine == next) { p.resolve(true); return; }
             try {
-                audioInputManager.watchBluetoothDisconnect(() -> recoverAfterBluetoothDisconnect(generation));
-                audioThread.start();
-            } catch (RuntimeException e) {
-                audioRunning = false;
-                audioInputManager.stopWatchingBluetoothDisconnect();
-                audioThread = null;
-                throw e;
-            }
+                audioCaptureManager.disableAudioForwarding();
+                stopCurrentEngineOnce();
+                if (audioCaptureManager.isRunning() && !next.needsExternalAudio()) audioCaptureManager.stopAudioCapture();
+                if (currentEngine != null) currentEngine.shutdown();
+                currentEngine = next;
+                if (!currentEngine.init()) { currentEngine = null; p.reject("ENGINE_INIT_FAILED", "Init failed: " + engineId); return; }
+                if (currentModelPath != null && !engineId.startsWith("openai-") && !engineId.startsWith("android-")
+                        && !currentEngine.loadModel(currentModelPath)) {
+                    p.reject("MODEL_LOAD_FAILED", "Model load failed: " + currentModelPath); return;
+                }
+                nativeFullReset();
+                p.resolve(true);
+            } catch (Exception e) { p.reject("ENGINE_SWITCH_FAILED", e); }
         }
     }
 
-    private void cleanupCaptureAfterThreadExit(AudioRecord record, Thread exitedThread,
-                                               long generation, boolean unexpectedExit) {
-        new Thread(() -> {
-            try { exitedThread.join(); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
-            boolean reportUnexpected = false;
-            synchronized (audioLock) {
-                if (audioRecord == record && audioThread == exitedThread && !audioRunning) {
-                    try { record.release(); } catch (RuntimeException ignored) {}
-                    audioRecord = null;
-                    audioThread = null;
-                    audioInputManager.release();
-                    Log.i("RnJavaConnector", "Released AudioRecord after capture thread exit");
-                }
-                if (unexpectedExit && generation == audioGeneration.get()) {
-                    // Invalidate recovery work from the failed capture before stopping ASR.
-                    audioGeneration.incrementAndGet();
-                    deferredEngineStop = true;
-                    reportUnexpected = true;
-                }
-                finishDeferredEngineLifecycleLocked();
-            }
-            if (reportUnexpected) emitAudioCaptureError("AUDIO_READ_FAILED", "Audio capture stopped unexpectedly");
-        }, "AudioCaptureCleanup").start();
-    }
-
-    private void recoverAfterBluetoothDisconnect(long generation) {
-        if (!audioRunning || generation != audioGeneration.get()
-                || !routeRecoveryInProgress.compareAndSet(false, true)) return;
-        new Thread(() -> {
-            boolean oldCaptureStopped = false;
+    @ReactMethod public void startRecognition(String engineId, Promise p) {
+        synchronized (audioLock) {
+            if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
+            if (currentEngine == null || !currentEngine.getId().equals(engineId)) { p.reject("ENGINE_MISMATCH", "Engine not active"); return; }
+            if (asrRecognitionActive) { p.resolve(true); return; }
             try {
-                synchronized (audioLock) {
-                if (moduleInvalidated || generation != audioGeneration.get() || !audioRunning) return;
-                Log.w("RnJavaConnector", "Recreating AudioRecord after Bluetooth input disconnect");
-                if (!fullStopAndRelease()) {
-                    deferredEngineStop = true;
-                    return;
-                }
-                oldCaptureStopped = true;
-                if (moduleInvalidated || generation != audioGeneration.get()) return;
-                if (currentEngine != null && currentEngine.needsExternalAudio()) {
-                    initAudioRecord();
-                    if (moduleInvalidated || generation != audioGeneration.get()) {
-                        fullStopAndRelease();
-                        return;
-                    }
-                    startAudioThread(generation);
-                    if (!audioRunning) throw new IllegalStateException("Replacement audio thread did not start");
-                    oldCaptureStopped = false;
-                    Log.i("RnJavaConnector", "Audio capture resumed with fallback input");
-                }
-                }
+                AsrEngine engine = currentEngine;
+                if (engine.needsExternalAudio()) audioCaptureManager.startAudioCapture();
+                boolean ok = engine.startRecognition();
+                asrRecognitionActive = ok;
+                if (ok && engine.needsExternalAudio()) audioCaptureManager.enableAudioForwarding();
+                else if (!ok && engine.needsExternalAudio()) audioCaptureManager.disableAudioForwarding();
+                Log.i("RnJavaConnector", "ASR started at " + System.currentTimeMillis() + " engine=" + engineId);
+                p.resolve(ok);
             } catch (Exception e) {
-                Log.e("RnJavaConnector", "Could not recover audio after Bluetooth disconnect", e);
-                if (oldCaptureStopped) {
-                    synchronized (audioLock) {
-                        fullStopAndRelease();
-                        deferredEngineStop = true;
-                        finishDeferredEngineLifecycleLocked();
-                    }
-                }
-            } finally {
-                routeRecoveryInProgress.set(false);
-            }
-        }, "AudioRouteRecovery").start();
-    }
-
-    private boolean fullStopAndRelease() {
-        // Callers serialize transitions with audioLock. Keep references until read()
-        // has exited; a timed-out thread must never overlap a new AudioRecord.
-        audioRunning = false;
-        final Thread thread = audioThread;
-        final AudioRecord record = audioRecord;
-        // stop() unblocks a pending blocking read, so it must happen before join().
-        if (record != null) {
-            try { if (record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) record.stop(); }
-            catch (RuntimeException ignored) {}
-        }
-        if (thread != null) {
-            try {
-                thread.join(2000);
-                if (thread.isAlive()) {
-                    Log.e("RnJavaConnector", "Audio thread did not exit within 2 seconds; retaining AudioRecord and blocking restart");
-                    return false;
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                Log.e("RnJavaConnector", "Interrupted while waiting for audio thread; retaining AudioRecord", e);
-                return false;
+                audioCaptureManager.disableAudioForwarding();
+                p.reject("START_FAILED", e);
             }
         }
-        if (record != null) {
-            try { record.release(); } catch (RuntimeException ignored) {}
-        }
-        audioRecord = null;
-        audioThread = null;
-        audioInputManager.release();
-        finishDeferredEngineLifecycleLocked();
-        return true;
     }
 
-    private void finishDeferredEngineLifecycleLocked() {
-        if (currentEngine == null) {
-            deferredEngineStop = false;
-            deferredEngineShutdown = false;
-            return;
+    @ReactMethod public void stopRecognition(String engineId, Promise p) {
+        synchronized (audioLock) {
+            audioCaptureManager.disableAudioForwarding();
+            stopCurrentEngineOnce();
+            Log.i("RnJavaConnector", "ASR stopped at " + System.currentTimeMillis());
         }
-        if (deferredEngineStop || deferredEngineShutdown) {
-            try { stopCurrentEngineOnce(); }
-            catch (RuntimeException e) { Log.w("RnJavaConnector", "Deferred ASR stop failed", e); }
-            deferredEngineStop = false;
-        }
-        if (deferredEngineShutdown) {
-            shutdownCurrentEngineOnce();
-            deferredEngineShutdown = false;
-        }
+        p.resolve(null);
     }
 
     private void stopCurrentEngineOnce() {
         if (currentEngine == null || !asrRecognitionActive) return;
-        AsrEngine engine = currentEngine;
         asrRecognitionActive = false;
-        try { engine.stopRecognition(); }
+        try { currentEngine.stopRecognition(); }
         catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
     }
-
-    private void shutdownCurrentEngineOnce() {
-        if (currentEngine == null) return;
-        stopCurrentEngineOnce();
-        AsrEngine engine = currentEngine;
-        currentEngine = null;
-        try { engine.shutdown(); }
-        catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR shutdown failed", e); }
-    }
-
     private void emitAudioCaptureError(String code, String message) {
         ReactApplicationContext context = getReactApplicationContext();
         if (context == null) return;
@@ -838,22 +486,13 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @Override
     public void invalidate() {
         moduleInvalidated = true;
-        audioGeneration.incrementAndGet();
         synchronized (audioLock) {
-            if (!fullStopAndRelease()) {
-                Log.e("RnJavaConnector", "invalidate(): audio thread did not stop; AudioRecord retained until it exits");
-                deferredEngineStop = true;
-                deferredEngineShutdown = true;
-            } else if (currentEngine != null) {
-                shutdownCurrentEngineOnce();
-            }
+            audioCaptureManager.disableAudioForwarding();
+            stopCurrentEngineOnce();
+            audioCaptureManager.stopAudioCapture();
+            if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
         }
-
-        if (tts != null) {
-            tts.stop();
-            tts.shutdown();
-            tts = null;
-        }
+        if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
         super.invalidate();
     }
 }
