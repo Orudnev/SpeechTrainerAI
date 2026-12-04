@@ -1,6 +1,6 @@
 import { NativeModules, DeviceEventEmitter } from "react-native";
 import { SupportedEngines } from "./engines";
-import { AsrEngineId, AsrResultEvent, AsrSessionConfig } from "./types";
+import { AsrEngineId, AsrResultEvent, AsrSessionConfig, SessionRole } from "./types";
 import { ensureAudioPermission } from "../permissions/audioPermission";
 import { getAppSettingValue } from "../../db/settings";
 import { AsrSessionRegistry } from "./AsrSessionRegistry";
@@ -37,10 +37,10 @@ export function getAsrEngineId(): AsrEngineId {
 export class AsrServiceImpl {
   private readonly sessions = new AsrSessionRegistry();
   private selectedEngine: AsrEngineId | null = null;
-  private sessionGeneration = 0;
+  private readonly sessionGeneration: Record<SessionRole, number> = { training: 0, command: 0 };
 
-  isActiveSession(engineId: AsrEngineId, sessionId: string) {
-    return this.sessions.isActive(engineId, sessionId);
+  isActiveSession(engineId: AsrEngineId, sessionId: string, sessionRole?: SessionRole) {
+    return this.sessions.isActive(engineId, sessionId, sessionRole);
   }
 
   /**
@@ -64,8 +64,8 @@ export class AsrServiceImpl {
 
   async shutdownAllEngines() {
     console.log("🚀 shutdown ASR engines...");
-    await this.stopSession();
-    await this.stopAudioCapture();
+    await Promise.all((["training", "command"] as SessionRole[]).map(role => this.stopSession(role)));
+    await RnJavaConnector.stopAudioCapture();
     await RnJavaConnector.shutdown();
     this.selectedEngine = null;
   }
@@ -78,8 +78,8 @@ export class AsrServiceImpl {
     await RnJavaConnector.startAudioCapture();
   }
 
-  async stopAudioCapture() {
-    await this.stopSession();
+  async stopAudioCapture(sessionRole: SessionRole = "training") {
+    await this.stopSession(sessionRole);
     await RnJavaConnector.stopAudioCapture();
   }
 
@@ -94,7 +94,7 @@ export class AsrServiceImpl {
     if (engineId === "vosk-en" || engineId === "vosk-ru") {
       const modelPath = await RnJavaConnector.prepareModel(engineId);
       console.log("📦 Vosk model installed:", engineId, modelPath);
-      await RnJavaConnector.loadModel(modelPath);
+      await RnJavaConnector.loadModelForEngine(engineId, modelPath);
     }
 
     await RnJavaConnector.setCurrentEngine(engineId);
@@ -106,20 +106,24 @@ export class AsrServiceImpl {
    */
   // AIR01: Entry point for an ASR session; AIR02 checks microphone permission below.
   async startSession(cfg: AsrSessionConfig) {
-    const previous = this.sessions.getActive();
-    if (previous) await this.stopSession(previous.engineId, previous.sessionId);
-    const generation = ++this.sessionGeneration;
+    const sessionRole = cfg.sessionRole ?? "training";
+    const previous = this.sessions.getActive(sessionRole);
+    if (previous) await this.stopSession(previous.engineId, previous.sessionId, previous.sessionRole);
+    const generation = ++this.sessionGeneration[sessionRole];
     const ok = await ensureAudioPermission();
-    if (generation !== this.sessionGeneration) return;
+    if (generation !== this.sessionGeneration[sessionRole]) return;
     if (!ok) throw new Error("Mic permission denied");
     await this.prepareEngine(cfg.engineId);
-    if (generation !== this.sessionGeneration) return;
-    const sessionId: string | null = await RnJavaConnector.createRecognitionSession(cfg.engineId);
+    if (generation !== this.sessionGeneration[sessionRole]) return;
+    const sessionId: string | null = await RnJavaConnector.createRecognitionSession(cfg.engineId, sessionRole);
     if (!sessionId) throw new Error(`ASR session allocation failed: ${cfg.engineId}`);
-    this.sessions.register(cfg.engineId, sessionId);
-    if (generation !== this.sessionGeneration) { this.sessions.markStopped(cfg.engineId, sessionId); return; }
-    if (!await RnJavaConnector.startRecognition(cfg.engineId, sessionId)) {
-      this.sessions.markStopped(cfg.engineId, sessionId);
+    this.sessions.register(cfg.engineId, sessionId, sessionRole);
+    if (generation !== this.sessionGeneration[sessionRole]) {
+      this.sessions.markStopped(cfg.engineId, sessionId, sessionRole);
+      return;
+    }
+    if (!await RnJavaConnector.startRecognition(cfg.engineId, sessionId, sessionRole)) {
+      this.sessions.markStopped(cfg.engineId, sessionId, sessionRole);
       throw new Error(`ASR engine failed to start: ${cfg.engineId}`);
     }
   }
@@ -127,27 +131,39 @@ export class AsrServiceImpl {
   /**
    * Остановка текущей ASR сессии
    */
-  async stopSession(engineId?: AsrEngineId, sessionId?: string) {
-    this.sessionGeneration += 1;
-    const session = engineId && sessionId ? this.sessions.get(engineId, sessionId) : this.sessions.getActive();
-    if (!session || session.state === "stopped") return;
-    if (!this.sessions.beginDraining(session.engineId, session.sessionId, 2500)) return;
-    await RnJavaConnector.stopRecognitionSession(session.engineId, session.sessionId);
+  async stopSession(sessionRole?: SessionRole): Promise<void>;
+  async stopSession(engineId: AsrEngineId, sessionId: string, sessionRole?: SessionRole): Promise<void>;
+  async stopSession(
+    engineIdOrRole: AsrEngineId | SessionRole = "training",
+    sessionId?: string,
+    requestedRole?: SessionRole,
+  ) {
+    const exactSession = typeof sessionId === "string";
+    const sessionRole = exactSession
+      ? requestedRole ?? this.sessions.get(engineIdOrRole as AsrEngineId, sessionId)?.sessionRole ?? "training"
+      : engineIdOrRole as SessionRole;
+    this.sessionGeneration[sessionRole] += 1;
+    const session = exactSession
+      ? this.sessions.get(engineIdOrRole as AsrEngineId, sessionId as string, sessionRole)
+      : this.sessions.getActive(sessionRole);
+    if (!session || session.state === "stopped" || session.state === "draining") return;
+    if (!this.sessions.beginDraining(session.engineId, session.sessionId, 2500, session.sessionRole)) return;
+    await RnJavaConnector.stopRecognitionSession(session.engineId, session.sessionId, session.sessionRole);
   }
 
   /**
    * ✅ NEW: Полная перезагрузка ASR движка
    */
-  async reloadCurrentEngine() {
-    const current = this.sessions.getActive();
+  async reloadCurrentEngine(sessionRole: SessionRole = "training") {
+    const current = this.sessions.getActive(sessionRole);
     if (!current) return;
     const engineId = current.engineId;
-    await this.stopSession(engineId, current.sessionId);
-    const sessionId: string | null = await RnJavaConnector.createRecognitionSession(engineId);
+    await this.stopSession(engineId, current.sessionId, sessionRole);
+    const sessionId: string | null = await RnJavaConnector.createRecognitionSession(engineId, sessionRole);
     if (!sessionId) throw new Error(`ASR session allocation failed: ${engineId}`);
-    this.sessions.register(engineId, sessionId);
-    if (!await RnJavaConnector.startRecognition(engineId, sessionId)) {
-      this.sessions.markStopped(engineId, sessionId);
+    this.sessions.register(engineId, sessionId, sessionRole);
+    if (!await RnJavaConnector.startRecognition(engineId, sessionId, sessionRole)) {
+      this.sessions.markStopped(engineId, sessionId, sessionRole);
       throw new Error(`ASR engine failed to restart: ${engineId}`);
     }
   }
@@ -163,13 +179,16 @@ export class AsrServiceImpl {
         const parsed = JSON.parse(msg);
 
         const engineId = parsed.engineId;
-        if (!isAsrEngineId(engineId) || typeof parsed.sessionId !== "string"
+        const sessionRole = parsed.sessionRole;
+        if (!isAsrEngineId(engineId) || (sessionRole !== "training" && sessionRole !== "command")
+            || typeof parsed.sessionId !== "string"
             || (parsed.type !== "partial" && parsed.type !== "final")
             || typeof parsed.text !== "string") return;
 
         const evt: AsrResultEvent = {
           engineId,
           sessionId: parsed.sessionId,
+          sessionRole,
           type: parsed.type,
           text: parsed.text,
           isError: parsed.isError === true,
@@ -184,10 +203,12 @@ export class AsrServiceImpl {
     );
 
     const captureErrorSub = DeviceEventEmitter.addListener("AudioCaptureError", (msg: any) => {
-      if (!isAsrEngineId(msg?.engineId) || typeof msg?.sessionId !== "string") return;
+      if (!isAsrEngineId(msg?.engineId) || typeof msg?.sessionId !== "string"
+          || (msg?.sessionRole !== "training" && msg?.sessionRole !== "command")) return;
       const evt: AsrResultEvent = {
         engineId: msg.engineId,
         sessionId: msg.sessionId,
+        sessionRole: msg.sessionRole,
         type: "final",
         text: "",
         isError: true,
@@ -197,7 +218,10 @@ export class AsrServiceImpl {
     });
 
     const endedSub = DeviceEventEmitter.addListener("AsrSessionEnded", (msg: any) => {
-      if (isAsrEngineId(msg?.engineId) && typeof msg?.sessionId === "string") this.sessions.markStopped(msg.engineId, msg.sessionId);
+      if (isAsrEngineId(msg?.engineId) && typeof msg?.sessionId === "string"
+          && (msg?.sessionRole === "training" || msg?.sessionRole === "command")) {
+        this.sessions.markStopped(msg.engineId, msg.sessionId, msg.sessionRole);
+      }
     });
 
     return () => {

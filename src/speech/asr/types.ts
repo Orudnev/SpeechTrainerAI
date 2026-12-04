@@ -6,9 +6,12 @@ export type AsrEngineId =
   | "openai-en"
   | "openai-ru";
 
+export type SessionRole = "training" | "command";
+
 export type AsrResultEvent = {
   engineId: AsrEngineId;
   sessionId: string;
+  sessionRole: SessionRole;
   type: "partial" | "final";
   text: string;
   isError?: boolean;
@@ -17,5 +20,7 @@ export type AsrResultEvent = {
 
 export type AsrSessionConfig = {
   engineId: AsrEngineId;
+  /** Existing callers default to the training lifecycle. */
+  sessionRole?: SessionRole;
 };
 

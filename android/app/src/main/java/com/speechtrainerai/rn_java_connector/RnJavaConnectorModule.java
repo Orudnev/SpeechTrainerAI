@@ -8,6 +8,8 @@ import com.facebook.react.bridge.ReactApplicationContext;
 
 import android.util.Log;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
@@ -22,6 +24,10 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 
 import java.util.Locale;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -67,14 +73,16 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     private final AsrEngineManager asrManager = new AsrEngineManager();
     private volatile AsrEngine currentEngine = null;
-    private String currentModelPath = null;
+    private final Set<String> initializedEngineIds = new HashSet<>();
+    private final Map<String, String> modelPathsByEngine = new HashMap<>();
+    private final AsrSessionRuntimeRegistry sessionRuntimes = new AsrSessionRuntimeRegistry();
+    private final Handler sessionLifecycleHandler = new Handler(Looper.getMainLooper());
 
     // Audio capture owns its own lifecycle and forwards PCM only when ASR is active.
     private AudioCaptureManager audioCaptureManager;
     private final Object audioLock = new Object();
     private volatile boolean moduleInvalidated = false;
-    private volatile boolean asrRecognitionActive;
-    private String activeSessionId;
+    private volatile String forwardingSessionId;
     private final AsrEventDispatcher asrEventDispatcher = new AsrEventDispatcher();
 
     // ============================================================
@@ -102,14 +110,16 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         super(ctx);
         reactContext = ctx;
         moduleInstance = this;
-        // AIR11: Forward captured PCM only to the selected external-audio engine while ASR is active.
+        // The capture manager has one route; each frame resolves to its exact session runtime.
         audioCaptureManager = new AudioCaptureManager(ctx, (data, frames, engineId, sessionId) -> {
-            AsrEngine engine = currentEngine;
-            if (engine != null && engine.getId().equals(engineId) && asrRecognitionActive
-                    && engine.needsExternalAudio()) engine.pushAudio(data, frames, sessionId);
+            AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.get(engineId, sessionId);
+            if (runtime != null && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                    && runtime.engine.needsExternalAudio()) {
+                runtime.engine.pushAudio(data, frames, sessionId);
+            }
         }, (engineId, sessionId) -> emitAudioCaptureError(engineId, sessionId,
                         "AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"),
-                () -> asrRecognitionActive && currentEngine != null && currentEngine.needsExternalAudio());
+                this::hasActiveForwardingRuntime);
 
         Log.i("TTS", "Initializing TextToSpeech...");
 
@@ -224,12 +234,12 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public void shutdown(Promise p) {
         Log.i("RnJavaConnector", "JS -> shutdown()");
         synchronized (audioLock) {
-            stopCurrentEngineOnce();
+            stopAllSessionsLocked();
             if (!audioCaptureManager.stopAudioCapture()) {
                 p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; shutdown was not completed");
                 return;
             }
-            if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+            shutdownAllEnginesLocked();
             nativeShutdown();
         }
         asrEventDispatcher.shutdownAndAwait(2000);
@@ -270,23 +280,54 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void loadModel(String path, Promise p) {
-
-        Log.i("RnJavaConnector", "📥 loadModel() requested path=" + path
-                + ", currentModelPath(before)=" + currentModelPath
-                + ", currentEngine=" + (currentEngine != null ? currentEngine.getId() : "null"));
-
-        currentModelPath = path;
-
-        if (currentEngine != null) {
-            currentEngine.loadModel(path);
-        } else {
-            nativeLoadModel(path);
+        synchronized (audioLock) {
+            if (currentEngine == null) {
+                p.reject("ENGINE_NOT_FOUND", "Select an engine before loading its model");
+                return;
+            }
+            loadModelForSelectedEngineLocked(currentEngine, path, p);
         }
+    }
 
-        Log.i("RnJavaConnector", "✅ loadModel() finished path=" + path
-                + ", currentModelPath(after)=" + currentModelPath);
+    @ReactMethod
+    public void loadModelForEngine(String engineId, String path, Promise p) {
+        synchronized (audioLock) {
+            AsrEngine engine = asrManager.getEngine(engineId);
+            if (engine == null) {
+                p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId);
+                return;
+            }
+            loadModelForSelectedEngineLocked(engine, path, p);
+        }
+    }
 
+    private void loadModelForSelectedEngineLocked(AsrEngine engine, String path, Promise p) {
+        String previousPath = modelPathsByEngine.get(engine.getId());
+        if (path.equals(previousPath)) {
+            p.resolve(true);
+            return;
+        }
+        if (engine.getId().startsWith("vosk-") && hasLiveVoskRuntime()) {
+            p.reject("VOSK_MODEL_BUSY", "Cannot replace the shared Vosk model while a Vosk session is active or draining");
+            return;
+        }
+        if (!ensureEngineInitializedLocked(engine)) {
+            p.reject("ENGINE_INIT_FAILED", "Init failed: " + engine.getId());
+            return;
+        }
+        if (!engine.loadModel(path)) {
+            p.reject("MODEL_LOAD_FAILED", "Model load failed: " + path);
+            return;
+        }
+        modelPathsByEngine.put(engine.getId(), path);
         p.resolve(true);
+    }
+
+    private boolean ensureEngineInitializedLocked(AsrEngine engine) {
+        if (initializedEngineIds.contains(engine.getId())) return true;
+        if (!engine.init()) return false;
+        initializedEngineIds.add(engine.getId());
+        return true;
     }
 
     @ReactMethod
@@ -380,23 +421,29 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     // AUDIO CAPTURE + ENGINE COORDINATION
-    // AIR06: Native bridge entry point for explicit external audio capture.
+
     @ReactMethod public void startAudioCapture(Promise p) {
-        synchronized (audioLock) { try {
-            if (moduleInvalidated) throw new IllegalStateException("Module invalidated");
-            if (currentEngine != null && !currentEngine.needsExternalAudio()) throw new IllegalStateException("Selected ASR owns microphone capture");
-            audioCaptureManager.startAudioCapture();
-            p.resolve(true);
-        } catch (Exception e) { p.reject("AUDIO_CAPTURE_START_FAILED", e); } }
+        synchronized (audioLock) {
+            try {
+                if (moduleInvalidated) throw new IllegalStateException("Module invalidated");
+                if (hasLiveAndroidRecognizerRuntime()) {
+                    throw new IllegalStateException("Android SpeechRecognizer owns the microphone");
+                }
+                audioCaptureManager.startAudioCapture();
+                p.resolve(true);
+            } catch (Exception e) {
+                p.reject("AUDIO_CAPTURE_START_FAILED", e);
+            }
+        }
     }
 
     @ReactMethod public void stopAudioCapture(Promise p) {
         synchronized (audioLock) {
-            stopCurrentEngineOnce();
             if (!audioCaptureManager.stopAudioCapture()) {
                 p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; capture remains allocated");
                 return;
             }
+            forwardingSessionId = null;
         }
         p.resolve(null);
     }
@@ -407,72 +454,116 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         synchronized (audioLock) {
             if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
             if (currentEngine == next) { p.resolve(true); return; }
+            if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
+                p.reject("VOSK_SINGLETON_BUSY", "The native Vosk singleton is already used by another session");
+                return;
+            }
             try {
-                stopCurrentEngineOnce();
-                if (!next.needsExternalAudio() && audioCaptureManager.hasResources()
-                        && !audioCaptureManager.stopAudioCapture()) {
-                    p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; engine switch was aborted");
+                if (currentEngine != null && !hasLiveRuntimeForEngine(currentEngine.getId())
+                        && !(currentEngine.getId().startsWith("vosk-") && hasLiveVoskRuntime())) {
+                    currentEngine.shutdown();
+                    initializedEngineIds.remove(currentEngine.getId());
+                }
+                if (!ensureEngineInitializedLocked(next)) {
+                    p.reject("ENGINE_INIT_FAILED", "Init failed: " + engineId);
                     return;
                 }
-                if (currentEngine != null) currentEngine.shutdown();
+                // nativeFullReset owns the singleton Vosk state; never reset it under a live Vosk runtime.
+                if (!hasLiveVoskRuntime()) nativeFullReset();
                 currentEngine = next;
-                if (!currentEngine.init()) { currentEngine = null; p.reject("ENGINE_INIT_FAILED", "Init failed: " + engineId); return; }
-                if (currentModelPath != null && !engineId.startsWith("openai-") && !engineId.startsWith("android-")
-                        && !currentEngine.loadModel(currentModelPath)) {
-                    p.reject("MODEL_LOAD_FAILED", "Model load failed: " + currentModelPath); return;
-                }
-                nativeFullReset();
                 p.resolve(true);
             } catch (Exception e) { p.reject("ENGINE_SWITCH_FAILED", e); }
         }
     }
 
-    // AIR04/AIR12: Coordinate engine-owned mic capture vs AudioRecord external PCM.
-    @ReactMethod public void createRecognitionSession(String engineId, Promise p) {
+    @ReactMethod public void loadModelForEngine(String engineId, String path, Promise p) {
         synchronized (audioLock) {
-            if (moduleInvalidated || currentEngine == null || !currentEngine.getId().equals(engineId)) {
-                p.reject("ENGINE_MISMATCH", "Engine not active");
-                return;
-            }
-            p.resolve(UUID.randomUUID().toString());
+            AsrEngine engine = asrManager.getEngine(engineId);
+            if (engine == null) { p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId); return; }
+            loadModelForSelectedEngineLocked(engine, path, p);
         }
     }
 
-    @ReactMethod public void startRecognition(String engineId, String sessionId, Promise p) {
+    @ReactMethod public void createRecognitionSession(String engineId, String sessionRole, Promise p) {
+        synchronized (audioLock) {
+            AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
+            AsrEngine engine = asrManager.getEngine(engineId);
+            if (moduleInvalidated || role == null || engine == null || !initializedEngineIds.contains(engineId)) {
+                p.reject("SESSION_CREATE_FAILED", "Engine must be prepared and sessionRole must be training or command");
+                return;
+            }
+            String sessionId = UUID.randomUUID().toString();
+            if (sessionRuntimes.create(engineId, sessionId, role, engine) == null) {
+                p.reject("SESSION_ID_COLLISION", "Could not allocate a unique ASR session");
+                return;
+            }
+            p.resolve(sessionId);
+        }
+    }
+
+    @ReactMethod public void startRecognition(String engineId, String sessionId, String sessionRole, Promise p) {
         synchronized (audioLock) {
             if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
-            if (currentEngine == null || !currentEngine.getId().equals(engineId)) { p.reject("ENGINE_MISMATCH", "Engine not active"); return; }
-            if (asrRecognitionActive) { p.reject("SESSION_ACTIVE", "An ASR session is already active"); return; }
+            AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
+            AsrSessionRuntimeRegistry.Runtime runtime = role == null
+                    ? null : sessionRuntimes.get(engineId, sessionId, role);
+            if (runtime == null || runtime.engine != asrManager.getEngine(engineId)) {
+                p.reject("ENGINE_SESSION_MISMATCH", "No matching prepared engine session");
+                return;
+            }
+            if (runtime.state != AsrSessionRuntimeRegistry.State.CREATED) {
+                p.reject("SESSION_NOT_CREATED", "ASR session has already been started or stopped");
+                return;
+            }
+            if (sessionRuntimes.getActive(role) != null) {
+                p.reject("ROLE_SESSION_ACTIVE", "The role already has an active ASR session");
+                return;
+            }
+            if (hasActiveRuntimeForEngine(engineId)) {
+                p.reject("ENGINE_SESSION_ACTIVE", "This engine instance already has an active session");
+                return;
+            }
+            if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
+                p.reject("VOSK_SINGLETON_BUSY", "The native Vosk singleton cannot serve two engine models");
+                return;
+            }
+            if (!runtime.engine.needsExternalAudio() && hasOtherLiveRuntime(runtime)) {
+                p.reject("CAPTURE_MODE_BUSY", "Android SpeechRecognizer retains its exclusive microphone mode");
+                return;
+            }
+            if (runtime.engine.needsExternalAudio() && hasLiveAndroidRecognizerRuntime()) {
+                p.reject("CAPTURE_MODE_BUSY", "Android SpeechRecognizer retains its exclusive microphone mode");
+                return;
+            }
+
             try {
-                AsrEngine engine = currentEngine;
-                if (!engine.needsExternalAudio() && audioCaptureManager.hasResources()
+                if (!runtime.engine.needsExternalAudio() && audioCaptureManager.hasResources()
                         && !audioCaptureManager.stopAudioCapture()) {
                     p.reject("AUDIO_STOP_TIMEOUT", "AudioRecord is still active; SpeechRecognizer cannot start");
                     return;
                 }
-                if (engine.needsExternalAudio()) audioCaptureManager.startAudioCapture();
-                boolean ok = engine.startRecognition(sessionId);
-                if (engine.needsExternalAudio()) {
-                    if (ok) {
-                        activeSessionId = sessionId;
-                        audioCaptureManager.enableAudioForwarding(engineId, sessionId,
-                                () -> asrRecognitionActive = true);
-                    }
-                    else {
-                        activeSessionId = null;
-                        audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
-                    }
-                } else {
-                    activeSessionId = ok ? sessionId : null;
-                    asrRecognitionActive = ok;
+                if (runtime.engine.needsExternalAudio()) audioCaptureManager.startAudioCapture();
+                if (!sessionRuntimes.activate(runtime)) {
+                    p.reject("ROLE_SESSION_ACTIVE", "The role already has an active ASR session");
+                    return;
+                }
+
+                boolean ok = runtime.engine.startRecognition(sessionId);
+                if (ok && runtime.engine.needsExternalAudio()) {
+                    forwardingSessionId = sessionId;
+                    audioCaptureManager.enableAudioForwarding(engineId, sessionId, () -> { });
+                }
+                if (!ok) {
+                    sessionRuntimes.beginDraining(runtime);
+                    onAsrSessionEnded(engineId, sessionId, "start-failed");
                 }
                 Log.i("RnJavaConnector", "ASR started elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
-                        + " engine=" + engineId + " session=" + sessionId);
-                if (!ok) onAsrSessionEnded(engineId, sessionId, "start-failed");
+                        + " engine=" + engineId + " role=" + sessionRole + " session=" + sessionId);
                 p.resolve(ok);
             } catch (Exception e) {
-                audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
-                activeSessionId = null;
+                stopForwardingForSessionLocked(sessionId);
+                if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE) sessionRuntimes.beginDraining(runtime);
+                onAsrSessionEnded(engineId, sessionId, "start-failed");
                 p.reject("START_FAILED", e);
             }
         }
@@ -480,42 +571,135 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     @ReactMethod public void stopRecognition(String engineId, Promise p) {
         synchronized (audioLock) {
-            stopCurrentEngineOnce();
-            Log.i("RnJavaConnector", "ASR stopped elapsedRealtime=" + android.os.SystemClock.elapsedRealtime());
+            AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.getActive(
+                    AsrSessionRuntimeRegistry.Role.TRAINING);
+            if (runtime == null || !runtime.engineId.equals(engineId)) {
+                runtime = findActiveRuntimeForEngine(engineId);
+            }
+            if (runtime != null) stopRuntimeLocked(runtime);
         }
         p.resolve(null);
     }
 
-    @ReactMethod public void stopRecognitionSession(String engineId, String sessionId, Promise p) {
+    @ReactMethod public void stopRecognitionSession(String engineId, String sessionId, String sessionRole, Promise p) {
         synchronized (audioLock) {
-            if (currentEngine != null && currentEngine.getId().equals(engineId)) {
-                stopCurrentEngineOnce(sessionId);
+            AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
+            AsrSessionRuntimeRegistry.Runtime runtime = role == null
+                    ? null : sessionRuntimes.get(engineId, sessionId, role);
+            if (runtime != null) stopRuntimeLocked(runtime);
+        }
+        p.resolve(null);
+    }
+
+    private void stopRuntimeLocked(AsrSessionRuntimeRegistry.Runtime runtime) {
+        if (runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
+            onAsrSessionEnded(runtime.engineId, runtime.sessionId, "stopped-before-start");
+            return;
+        }
+        if (!sessionRuntimes.beginDraining(runtime)) return;
+        stopForwardingForSessionLocked(runtime.sessionId);
+        runtime.terminalTimeout = () -> onAsrSessionEnded(runtime.engineId, runtime.sessionId, "terminal-timeout");
+        sessionLifecycleHandler.postDelayed(runtime.terminalTimeout, 3000L);
+        try { runtime.engine.stopRecognition(runtime.sessionId); }
+        catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
+    }
+
+    private void stopForwardingForSessionLocked(String sessionId) {
+        if (!sessionId.equals(forwardingSessionId)) return;
+        audioCaptureManager.disableAudioForwarding(() -> forwardingSessionId = null);
+    }
+
+    private AsrSessionRuntimeRegistry.Runtime findActiveRuntimeForEngine(String engineId) {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime.engineId.equals(engineId) && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE) return runtime;
+        }
+        return null;
+    }
+
+    private boolean hasActiveRuntimeForEngine(String engineId) {
+        return findActiveRuntimeForEngine(engineId) != null;
+    }
+
+    private boolean hasLiveRuntimeForEngine(String engineId) {
+        return sessionRuntimes.hasLiveRuntimeForEngine(engineId);
+    }
+
+    private boolean hasOtherLiveRuntime(AsrSessionRuntimeRegistry.Runtime except) {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime != except && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED) return true;
+        }
+        return false;
+    }
+
+    private boolean hasLiveVoskRuntime() {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime.engineId.startsWith("vosk-") && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED) return true;
+        }
+        return false;
+    }
+
+    private boolean hasLiveVoskRuntimeForOtherEngine(String engineId) {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime.engineId.startsWith("vosk-") && !runtime.engineId.equals(engineId)
+                    && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED) return true;
+        }
+        return false;
+    }
+
+    private boolean hasLiveAndroidRecognizerRuntime() {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (!runtime.engine.needsExternalAudio() && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED) return true;
+        }
+        return false;
+    }
+
+    private boolean hasActiveForwardingRuntime() {
+        String sessionId = forwardingSessionId;
+        if (sessionId == null) return false;
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime.sessionId.equals(sessionId) && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                    && runtime.engine.needsExternalAudio()) return true;
+        }
+        return false;
+    }
+
+    private void stopAllSessionsLocked() {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                    || runtime.state == AsrSessionRuntimeRegistry.State.CREATED) stopRuntimeLocked(runtime);
+        }
+    }
+
+    private void shutdownAllEnginesLocked() {
+        boolean voskShutdown = false;
+        for (String engineId : new String[]{"vosk-en", "vosk-ru", "openai-en", "openai-ru", "android-en", "android-ru"}) {
+            AsrEngine engine = asrManager.getEngine(engineId);
+            if (engine == null) continue;
+            if (engineId.startsWith("vosk-")) {
+                if (!voskShutdown) engine.shutdown();
+                voskShutdown = true;
+            } else {
+                engine.shutdown();
             }
         }
-        p.resolve(null);
+        initializedEngineIds.clear();
+        modelPathsByEngine.clear();
+        currentEngine = null;
+        forwardingSessionId = null;
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            sessionLifecycleHandler.removeCallbacks(runtime.terminalTimeout);
+            sessionRuntimes.markStopped(runtime);
+        }
     }
 
-    // AIR18: Disable PCM forwarding before stopping the selected recognition engine.
-    private void stopCurrentEngineOnce() {
-        stopCurrentEngineOnce(null);
-    }
-
-    private void stopCurrentEngineOnce(String expectedSessionId) {
-        if (currentEngine == null || !asrRecognitionActive) return;
-        if (expectedSessionId != null && !expectedSessionId.equals(activeSessionId)) return;
-        AsrEngine engine = currentEngine;
-        String sessionId = activeSessionId;
-        audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
-        try { engine.stopRecognition(sessionId); }
-        catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
-        activeSessionId = null;
-    }
     private void emitAudioCaptureError(String engineId, String sessionId, String code, String message) {
         ReactApplicationContext context = getReactApplicationContext();
         if (context == null) return;
+        AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.get(engineId, sessionId);
         WritableMap payload = Arguments.createMap();
         if (engineId != null) payload.putString("engineId", engineId);
         if (sessionId != null) payload.putString("sessionId", sessionId);
+        if (runtime != null) payload.putString("sessionRole", runtime.role.wireValue);
         payload.putString("code", code);
         payload.putString("message", message);
         context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
