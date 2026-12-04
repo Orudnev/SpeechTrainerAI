@@ -96,7 +96,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     }
 
     public void setApiKey(@Nullable String apiKey) {
-        this.apiKey = apiKey != null: apiKey.trim() : null;
+        this.apiKey = apiKey != null ? apiKey.trim() : null;
     }
 
     @Override
@@ -154,7 +154,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     @Override
     // AIR15: Buffer PCM until ready, then encode/append it to the Realtime WebSocket.
     public void pushAudio(short[] data, int frames) {
-        int safeFrames = Math.min(frames, data != null: data.length : 0);
+        int safeFrames = Math.min(frames, data != null ? data.length : 0);
         if (safeFrames <= 0) return;
         synchronized (socketLock) {
             WebSocket socket = webSocket;
@@ -393,7 +393,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 Log.w(TAG, "OpenAI server error event: " + text);
                 JSONObject error = event.optJSONObject("error");
                 emitError(500, error != null
-                       : error.optString("message", "OpenAI realtime error")
+                        ? error.optString("message", "OpenAI realtime error")
                         : "OpenAI realtime error");
                 resetSegmentState();
                 if (awaitingFinalAfterStop.get()) {
@@ -490,7 +490,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     }
 
     private short[] upsample16kTo24k(short[] source, int frames) {
-        int safeFrames = Math.min(frames, source != null: source.length : 0);
+        int safeFrames = Math.min(frames, source != null ? source.length : 0);
         if (safeFrames <= 0) {
             return new short[0];
         }
@@ -560,7 +560,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 mainHandler.removeCallbacks(stopCloseRunnable);
                 resetSegmentState();
                 sessionReady.set(false);
-                if (isListening.get()) emitError(response != null: response.code() : 500, "OpenAI realtime connection failed");
+                if (isListening.get()) emitError(response != null ? response.code() : 500, "OpenAI realtime connection failed");
             }
         }
     }

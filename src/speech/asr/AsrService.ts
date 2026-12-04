@@ -13,14 +13,14 @@ export function getAsrEngineId(): AsrEngineId {
   const reverseMode = getAppSettingValue<boolean>('reverseMode');
 
   if (asrModelType === 'vosk') {
-    return reverseMode: 'vosk-ru' : 'vosk-en';
+    return reverseMode ? 'vosk-ru' : 'vosk-en';
   }
 
   if (asrModelType === 'openai') {
-    return reverseMode: 'openai-ru' : 'openai-en';
+    return reverseMode ? 'openai-ru' : 'openai-en';
   }
 
-  return reverseMode: 'android-ru' : 'android-en';
+  return reverseMode ? 'android-ru' : 'android-en';
 }
 
 /**
@@ -162,7 +162,7 @@ class AsrServiceImpl {
           isError: Boolean(parsed.isError),
           errorCode:
             typeof parsed.errorCode === "number"
-             : parsed.errorCode
+              ? parsed.errorCode
               : undefined,
         };
 

@@ -263,7 +263,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
         Log.i("RnJavaConnector", "📥 loadModel() requested path=" + path
                 + ", currentModelPath(before)=" + currentModelPath
-                + ", currentEngine=" + (currentEngine != null: currentEngine.getId() : "null"));
+                + ", currentEngine=" + (currentEngine != null ? currentEngine.getId() : "null"));
 
         currentModelPath = path;
 
@@ -362,7 +362,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
         ((PermissionAwareActivity) activity).requestPermissions(
                 Build.VERSION.SDK_INT >= 31
-                       : new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT}
+                        ? new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT}
                         : new String[]{Manifest.permission.RECORD_AUDIO},
                 12345,
                 permissionListener

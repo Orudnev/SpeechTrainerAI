@@ -2,9 +2,9 @@ import { getRecencyFactor, pickNextPhraseIndex } from "../src/components/phraseS
 import { MSS, SpItem } from "../src/db/speechDb";
 
 
-const testItems:Partial<SpItem> = [
-  {cntf:,tsf:correctf:10,dwf:,streakf}
-]
+const testItems: Partial<SpItem>[] = [
+  { cntf: 0, tsf: 0, correctf: 10, dwf: 0, streakf: 0 },
+];
 
 function wt(
   allItems: SpItem[],

@@ -72,7 +72,7 @@ final class AudioInputManager {
             @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
                 for (AudioDeviceInfo device : removed) {
                     boolean sameDevice = selectedBluetoothInputId >= 0
-                           : device.getId() == selectedBluetoothInputId
+                            ? device.getId() == selectedBluetoothInputId
                             : isBluetoothInput(device) && device.getType() == selectedBluetoothInputType
                                     && selectedBluetoothInputName.equals(String.valueOf(device.getProductName()));
                     if (sameDevice && selectedBluetoothInputId < 0) {
@@ -245,11 +245,11 @@ final class AudioInputManager {
     boolean verifyBluetoothInput(AudioRecord record) {
         if (record == null || Build.VERSION.SDK_INT < 23) return false;
         AudioDeviceInfo routed = record.getRoutedDevice();
-        logDevices("current AudioRecord route", routed == null: new AudioDeviceInfo[0] : new AudioDeviceInfo[]{routed});
+        logDevices("current AudioRecord route", routed == null ? new AudioDeviceInfo[0] : new AudioDeviceInfo[]{routed});
         boolean bluetooth = isBluetoothInput(routed);
-        selectedBluetoothInputId = bluetooth && routed.getId() >= 0: routed.getId() : -1;
-        selectedBluetoothInputType = bluetooth: routed.getType() : -1;
-        selectedBluetoothInputName = bluetooth: String.valueOf(routed.getProductName()) : "";
+        selectedBluetoothInputId = bluetooth && routed.getId() >= 0 ? routed.getId() : -1;
+        selectedBluetoothInputType = bluetooth ? routed.getType() : -1;
+        selectedBluetoothInputName = bluetooth ? String.valueOf(routed.getProductName()) : "";
         Log.i(TAG, "Bluetooth microphone actually selected=" + bluetooth);
         selectedBluetoothInputRemoved = false;
         return bluetooth;
