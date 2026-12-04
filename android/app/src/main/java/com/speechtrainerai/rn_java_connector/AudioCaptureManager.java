@@ -92,6 +92,7 @@ final class AudioCaptureManager {
         Log.i(TAG, "Audio forwarding disabled elapsedRealtime=" + SystemClock.elapsedRealtime());
     }
 
+    // AIR08: Prepare AudioRecord as 16 kHz mono PCM16 and start its reader thread.
     void startAudioCapture() {
         synchronized (lifecycleLock) {
             if (running) return;
@@ -156,6 +157,7 @@ final class AudioCaptureManager {
         record.startRecording();
     }
 
+    // AIR09/AIR10: Read PCM continuously; forwardingGate gates chunks on active ASR.
     private void readLoop(AudioRecord activeRecord, long token) {
         short[] buffer = new short[4000];
         boolean firstCaptureFrame = true;
@@ -192,6 +194,7 @@ final class AudioCaptureManager {
         }
     }
 
+    // AIR21: Release only the failed capture generation, then notify JS via callback.
     private void cleanupAfterReadFailure(AudioRecord failedRecord, long failedGeneration,
                                          Thread failedReader) {
         try {
@@ -221,6 +224,7 @@ final class AudioCaptureManager {
         if (cleanedUp) onCaptureFailure.run();
     }
 
+    // AIR20: Recreate capture route/AudioRecord and restore forwarding if ASR is active.
     private void recoverAfterBluetoothDeviceChange(long token, boolean reconnectEvent) {
         if (token != generation.get() || !running) return;
         if (!recoveryInProgress.compareAndSet(false, true)) {
@@ -283,6 +287,7 @@ final class AudioCaptureManager {
         }, "AudioCaptureRecovery").start();
     }
 
+    // AIR19: Stop reader, release AudioRecord and clear the selected audio route.
     boolean stopAudioCapture() {
         synchronized (lifecycleLock) {
             if (!running && record == null && reader == null) {

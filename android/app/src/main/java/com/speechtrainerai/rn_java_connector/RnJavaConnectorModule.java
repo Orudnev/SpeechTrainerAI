@@ -96,6 +96,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public RnJavaConnectorModule(ReactApplicationContext ctx) {
         super(ctx);
         reactContext = ctx;
+        // AIR11: Forward captured PCM only to the selected external-audio engine while ASR is active.
         audioCaptureManager = new AudioCaptureManager(ctx, (data, frames) -> {
             AsrEngine engine = currentEngine;
             if (engine != null && asrRecognitionActive && engine.needsExternalAudio()) engine.pushAudio(data, frames);
@@ -262,7 +263,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
         Log.i("RnJavaConnector", "📥 loadModel() requested path=" + path
                 + ", currentModelPath(before)=" + currentModelPath
-                + ", currentEngine=" + (currentEngine != null ? currentEngine.getId() : "null"));
+                + ", currentEngine=" + (currentEngine != null: currentEngine.getId() : "null"));
 
         currentModelPath = path;
 
@@ -361,7 +362,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
         ((PermissionAwareActivity) activity).requestPermissions(
                 Build.VERSION.SDK_INT >= 31
-                        ? new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT}
+                       : new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT}
                         : new String[]{Manifest.permission.RECORD_AUDIO},
                 12345,
                 permissionListener
@@ -369,6 +370,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     // AUDIO CAPTURE + ENGINE COORDINATION
+    // AIR06: Native bridge entry point for explicit external audio capture.
     @ReactMethod public void startAudioCapture(Promise p) {
         synchronized (audioLock) { try {
             if (moduleInvalidated) throw new IllegalStateException("Module invalidated");
@@ -415,6 +417,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
+    // AIR04/AIR12: Coordinate engine-owned mic capture vs AudioRecord external PCM.
     @ReactMethod public void startRecognition(String engineId, Promise p) {
         synchronized (audioLock) {
             if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
@@ -451,6 +454,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         p.resolve(null);
     }
 
+    // AIR18: Disable PCM forwarding before stopping the selected recognition engine.
     private void stopCurrentEngineOnce() {
         if (currentEngine == null || !asrRecognitionActive) return;
         AsrEngine engine = currentEngine;
@@ -511,6 +515,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     // Native callback → JS
     // ============================================================
 
+    // AIR16: Deliver serialized native ASR results to React Native as SpeechResult.
     public static void onNativeResult(String text) {
 
         if (reactContext == null) return;

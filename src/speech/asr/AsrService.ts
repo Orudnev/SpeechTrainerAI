@@ -13,14 +13,14 @@ export function getAsrEngineId(): AsrEngineId {
   const reverseMode = getAppSettingValue<boolean>('reverseMode');
 
   if (asrModelType === 'vosk') {
-    return reverseMode ? 'vosk-ru' : 'vosk-en';
+    return reverseMode: 'vosk-ru' : 'vosk-en';
   }
 
   if (asrModelType === 'openai') {
-    return reverseMode ? 'openai-ru' : 'openai-en';
+    return reverseMode: 'openai-ru' : 'openai-en';
   }
 
-  return reverseMode ? 'android-ru' : 'android-en';
+  return reverseMode: 'android-ru' : 'android-en';
 }
 
 /**
@@ -59,6 +59,7 @@ class AsrServiceImpl {
     this.selectedEngine = null;
   }
 
+  // AIR06: JS checks permission and requests native capture for external-audio engines.
   async startAudioCapture() {
     if (this.selectedEngine?.startsWith("android-")) return;
     const ok = await ensureAudioPermission();
@@ -71,6 +72,7 @@ class AsrServiceImpl {
     await RnJavaConnector.stopAudioCapture();
   }
 
+  // AIR03: Configure credentials/model and select the native ASR engine.
   async prepareEngine(engineId: AsrEngineId) {
     if (engineId === "openai-en" || engineId === "openai-ru") {
       const apiKey = getAppSettingValue<string>("openAiApiKey").trim();
@@ -91,6 +93,7 @@ class AsrServiceImpl {
   /**
    * Запуск ASR сессии
    */
+  // AIR01: Entry point for an ASR session; AIR02 checks microphone permission below.
   async startSession(cfg: AsrSessionConfig) {
     const generation = ++this.sessionGeneration;
     const ok = await ensureAudioPermission();
@@ -145,6 +148,7 @@ class AsrServiceImpl {
   /**
    * Подписка на события распознавания
    */
+  // AIR17: Parse native result/error events and fan them out to JS subscribers.
   subscribeResults(cb: (evt: AsrResultEvent) => void) {
     const sub = DeviceEventEmitter.addListener(
       "SpeechResult",
@@ -158,7 +162,7 @@ class AsrServiceImpl {
           isError: Boolean(parsed.isError),
           errorCode:
             typeof parsed.errorCode === "number"
-              ? parsed.errorCode
+             : parsed.errorCode
               : undefined,
         };
 

@@ -118,6 +118,7 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
                 }
 
                 @Override
+                // AIR13: Convert final recognition callback into the common native result event.
                 public void onResults(Bundle results) {
                     emitResults(results, "final");
                     consecutiveNoMatchErrors.set(0);
@@ -125,6 +126,7 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
                 }
 
                 @Override
+                // AIR13: Forward interim hypotheses through the same result channel.
                 public void onPartialResults(Bundle partialResults) {
                     emitResults(partialResults, "partial");
                 }
@@ -147,6 +149,7 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
     }
 
     @Override
+    // AIR05: Android SpeechRecognizer owns microphone capture; no AudioRecord PCM is supplied.
     public boolean startRecognition() {
         AtomicBoolean started = new AtomicBoolean(false);
 

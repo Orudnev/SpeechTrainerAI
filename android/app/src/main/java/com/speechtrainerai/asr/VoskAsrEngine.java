@@ -45,6 +45,7 @@ public class VoskAsrEngine implements AsrEngine {
     }
 
     @Override
+    // AIR14: Pass PCM frames from AudioRecord through JNI into native Vosk.
     public void pushAudio(short[] data, int frames) {
         RnJavaConnectorModule.nativePushAudio(data, frames);
     }
