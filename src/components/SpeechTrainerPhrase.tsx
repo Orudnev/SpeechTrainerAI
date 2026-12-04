@@ -223,9 +223,10 @@ export default function SpeechTrainerPhrase() {
   useEffect(() => {
     return AsrService.subscribeResults(evt => {
       if (evt.isError) {
+        if (!AsrService.isActiveSession(evt.engineId, evt.sessionId)) return;
         if (!stoppingAfterErrorRef.current) {
           stoppingAfterErrorRef.current = true;
-          AsrService.stopSession()
+          AsrService.stopSession(evt.engineId, evt.sessionId)
             .catch(err => {
               console.warn('Failed to stop ASR session after error', err);
             })

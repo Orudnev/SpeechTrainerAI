@@ -119,6 +119,8 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
                 emitError(sessionId, error);
                 if (sessionId.equals(activeSessionId.get())) {
                     restartIfNeeded(getRestartDelayForError(error), sessionId);
+                } else {
+                    RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "recognizer-error");
                 }
             }
 
@@ -128,6 +130,8 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
                 if (sessionId.equals(activeSessionId.get())) {
                     consecutiveNoMatchErrors.set(0);
                     restartIfNeeded(DEFAULT_RESTART_DELAY_MS, sessionId);
+                } else {
+                    RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "recognizer-final");
                 }
             }
 

@@ -54,6 +54,7 @@ public class VoskAsrEngine implements AsrEngine {
     public void stopRecognition(String sessionId) {
         Log.i("VoskAsrEngine", "stopRecognition() sessionId=" + sessionId);
         RnJavaConnectorModule.nativeStopRecognition(sessionId);
+        RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "stopped");
     }
 
     @Override

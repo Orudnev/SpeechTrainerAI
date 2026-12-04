@@ -59,6 +59,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     // ============================================================
 
     private static ReactApplicationContext reactContext;
+    private static RnJavaConnectorModule moduleInstance;
 
     // ============================================================
     // Engines
@@ -99,6 +100,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public RnJavaConnectorModule(ReactApplicationContext ctx) {
         super(ctx);
         reactContext = ctx;
+        moduleInstance = this;
         // AIR11: Forward captured PCM only to the selected external-audio engine while ASR is active.
         audioCaptureManager = new AudioCaptureManager(ctx, (data, frames, engineId, sessionId) -> {
             AsrEngine engine = currentEngine;
@@ -423,11 +425,21 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     // AIR04/AIR12: Coordinate engine-owned mic capture vs AudioRecord external PCM.
-    @ReactMethod public void startRecognition(String engineId, Promise p) {
+    @ReactMethod public void createRecognitionSession(String engineId, Promise p) {
+        synchronized (audioLock) {
+            if (moduleInvalidated || currentEngine == null || !currentEngine.getId().equals(engineId)) {
+                p.reject("ENGINE_MISMATCH", "Engine not active");
+                return;
+            }
+            p.resolve(UUID.randomUUID().toString());
+        }
+    }
+
+    @ReactMethod public void startRecognition(String engineId, String sessionId, Promise p) {
         synchronized (audioLock) {
             if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
             if (currentEngine == null || !currentEngine.getId().equals(engineId)) { p.reject("ENGINE_MISMATCH", "Engine not active"); return; }
-            if (asrRecognitionActive) { p.resolve(activeSessionId); return; }
+            if (asrRecognitionActive) { p.reject("SESSION_ACTIVE", "An ASR session is already active"); return; }
             try {
                 AsrEngine engine = currentEngine;
                 if (!engine.needsExternalAudio() && audioCaptureManager.hasResources()
@@ -436,7 +448,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     return;
                 }
                 if (engine.needsExternalAudio()) audioCaptureManager.startAudioCapture();
-                String sessionId = UUID.randomUUID().toString();
                 boolean ok = engine.startRecognition(sessionId);
                 if (engine.needsExternalAudio()) {
                     if (ok) {
@@ -454,7 +465,8 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 }
                 Log.i("RnJavaConnector", "ASR started elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
                         + " engine=" + engineId + " session=" + sessionId);
-                p.resolve(ok ? sessionId : null);
+                if (!ok) onAsrSessionEnded(engineId, sessionId, "start-failed");
+                p.resolve(ok);
             } catch (Exception e) {
                 audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
                 activeSessionId = null;
@@ -569,6 +581,27 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         } catch (JSONException e) {
             Log.e("RnJavaConnector", "Failed to serialize ASR result", e);
         }
+    }
+
+    public static void onAsrSessionEnded(String engineId, String sessionId, String reason) {
+        RnJavaConnectorModule module = moduleInstance;
+        if (module != null) {
+            synchronized (module.audioLock) {
+                if (sessionId.equals(module.activeSessionId) && module.currentEngine != null
+                        && engineId.equals(module.currentEngine.getId())) {
+                    module.audioCaptureManager.disableAudioForwarding(() -> module.asrRecognitionActive = false);
+                    module.asrRecognitionActive = false;
+                    module.activeSessionId = null;
+                }
+            }
+        }
+        if (reactContext == null) return;
+        WritableMap payload = Arguments.createMap();
+        payload.putString("engineId", engineId);
+        payload.putString("sessionId", sessionId);
+        payload.putString("reason", reason);
+        reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                .emit("AsrSessionEnded", payload);
     }
 
     @Override

@@ -3,6 +3,7 @@ import { SupportedEngines } from "./engines";
 import { AsrEngineId, AsrResultEvent, AsrSessionConfig } from "./types";
 import { ensureAudioPermission } from "../permissions/audioPermission";
 import { getAppSettingValue } from "../../db/settings";
+import { AsrSessionRegistry } from "./AsrSessionRegistry";
 
 const { RnJavaConnector } = NativeModules;
 const ASR_ENGINE_IDS: AsrEngineId[] = [
@@ -34,10 +35,13 @@ export function getAsrEngineId(): AsrEngineId {
  * Центральный сервис управления ASR.
  */
 class AsrServiceImpl {
-  private activeEngine: AsrEngineId | null = null;
-  private activeSessionId: string | null = null;
+  private readonly sessions = new AsrSessionRegistry();
   private selectedEngine: AsrEngineId | null = null;
   private sessionGeneration = 0;
+
+  isActiveSession(engineId: AsrEngineId, sessionId: string) {
+    return this.sessions.isActive(engineId, sessionId);
+  }
 
   /**
    * Инициализация всех движков при старте приложения.
@@ -63,8 +67,6 @@ class AsrServiceImpl {
     await this.stopSession();
     await this.stopAudioCapture();
     await RnJavaConnector.shutdown();
-    this.activeEngine = null;
-    this.activeSessionId = null;
     this.selectedEngine = null;
   }
 
@@ -104,74 +106,50 @@ class AsrServiceImpl {
    */
   // AIR01: Entry point for an ASR session; AIR02 checks microphone permission below.
   async startSession(cfg: AsrSessionConfig) {
+    const previous = this.sessions.getActive();
+    if (previous) await this.stopSession(previous.engineId, previous.sessionId);
     const generation = ++this.sessionGeneration;
     const ok = await ensureAudioPermission();
     if (generation !== this.sessionGeneration) return;
     if (!ok) throw new Error("Mic permission denied");
     await this.prepareEngine(cfg.engineId);
     if (generation !== this.sessionGeneration) return;
-    this.activeEngine = cfg.engineId;
-    this.activeSessionId = null;
-    console.log("🎤 Starting ASR session:", cfg.engineId);
-    const sessionId: string | null = await RnJavaConnector.startRecognition(cfg.engineId);
-    if (!sessionId) {
-      if (generation === this.sessionGeneration) {
-        this.activeEngine = null;
-        this.activeSessionId = null;
-      }
+    const sessionId: string | null = await RnJavaConnector.createRecognitionSession(cfg.engineId);
+    if (!sessionId) throw new Error(`ASR session allocation failed: ${cfg.engineId}`);
+    this.sessions.register(cfg.engineId, sessionId);
+    if (generation !== this.sessionGeneration) { this.sessions.markStopped(cfg.engineId, sessionId); return; }
+    if (!await RnJavaConnector.startRecognition(cfg.engineId, sessionId)) {
+      this.sessions.markStopped(cfg.engineId, sessionId);
       throw new Error(`ASR engine failed to start: ${cfg.engineId}`);
-    }
-    if (generation !== this.sessionGeneration) {
-      await RnJavaConnector.stopRecognitionSession(cfg.engineId, sessionId);
-    } else {
-      this.activeSessionId = sessionId;
     }
   }
 
   /**
    * Остановка текущей ASR сессии
    */
-  async stopSession() {
+  async stopSession(engineId?: AsrEngineId, sessionId?: string) {
     this.sessionGeneration += 1;
-    if (!this.activeEngine) return;
-
-    console.log("🛑 Stopping ASR session:", this.activeEngine);
-    if (this.activeSessionId) {
-      await RnJavaConnector.stopRecognitionSession(this.activeEngine, this.activeSessionId);
-    } else {
-      await RnJavaConnector.stopRecognition(this.activeEngine);
-    }
-
-    this.activeEngine = null;
-    this.activeSessionId = null;
+    const session = engineId && sessionId ? this.sessions.get(engineId, sessionId) : this.sessions.getActive();
+    if (!session || session.state === "stopped") return;
+    if (!this.sessions.beginDraining(session.engineId, session.sessionId, 2500)) return;
+    await RnJavaConnector.stopRecognitionSession(session.engineId, session.sessionId);
   }
 
   /**
    * ✅ NEW: Полная перезагрузка ASR движка
    */
   async reloadCurrentEngine() {
-    if (!this.activeEngine) {
-      console.log("⚠️ No active engine to reload");
-      return;
+    const current = this.sessions.getActive();
+    if (!current) return;
+    const engineId = current.engineId;
+    await this.stopSession(engineId, current.sessionId);
+    const sessionId: string | null = await RnJavaConnector.createRecognitionSession(engineId);
+    if (!sessionId) throw new Error(`ASR session allocation failed: ${engineId}`);
+    this.sessions.register(engineId, sessionId);
+    if (!await RnJavaConnector.startRecognition(engineId, sessionId)) {
+      this.sessions.markStopped(engineId, sessionId);
+      throw new Error(`ASR engine failed to restart: ${engineId}`);
     }
-
-    const engineId = this.activeEngine;
-
-    console.log("🔁 Reloading ASR engine:", engineId);
-
-    // 1) Stop current session
-    if (this.activeSessionId) {
-      await RnJavaConnector.stopRecognitionSession(engineId, this.activeSessionId);
-    } else {
-      await RnJavaConnector.stopRecognition(engineId);
-    }
-
-    // Keep the selected engine and ongoing AudioCapture.
-    const sessionId: string | null = await RnJavaConnector.startRecognition(engineId);
-    if (!sessionId) throw new Error(`ASR engine failed to restart: ${engineId}`);
-    this.activeSessionId = sessionId;
-
-    console.log("✅ ASR reloaded successfully");
   }
 
   /**
@@ -201,25 +179,31 @@ class AsrServiceImpl {
               : undefined,
         };
 
-        cb(evt);
+        if (this.sessions.accepts(evt)) cb(evt);
       }
     );
 
     const captureErrorSub = DeviceEventEmitter.addListener("AudioCaptureError", (msg: any) => {
       if (!isAsrEngineId(msg?.engineId) || typeof msg?.sessionId !== "string") return;
-      cb({
+      const evt: AsrResultEvent = {
         engineId: msg.engineId,
         sessionId: msg.sessionId,
         type: "final",
         text: "",
         isError: true,
         errorCode: typeof msg.code === "string" ? msg.code : undefined,
-      });
+      };
+      if (this.sessions.accepts(evt)) cb(evt);
+    });
+
+    const endedSub = DeviceEventEmitter.addListener("AsrSessionEnded", (msg: any) => {
+      if (isAsrEngineId(msg?.engineId) && typeof msg?.sessionId === "string") this.sessions.markStopped(msg.engineId, msg.sessionId);
     });
 
     return () => {
       sub.remove();
       captureErrorSub.remove();
+      endedSub.remove();
     };
   }
 }
