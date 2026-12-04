@@ -1,59 +1,49 @@
-﻿# ASR session lifecycle and stale event filtering
+# ASR session lifecycle: training and command roles
 
-## Scope
+## Scope and baseline
 
-Baseline for this correction: branch `master`, commit `8f91c23219c62d4a29582b6ebeb6d738df63e798` (clean working tree before edits). The implementation still permits one active ASR session, while retaining multiple draining sessions until their own terminal event or timeout. It does not add PCM fan-out, parallel PCM processing, a Vosk registry, or change comparison, TTS, `speakAndListen()`, or microphone ownership.
+This change is based on `master` at `3bd44c43075739b2204da8fef8b3df392b6c9990`. The working tree was clean before edits. It adds role-aware lifecycle bookkeeping and event identity; it does not implement concurrent PCM processing or PCM fan-out.
 
-## Session states and transitions
+## Session model
 
-`AsrSessionRegistry` stores each `(engineId, sessionId)` as `active`, `draining`, or `stopped`.
+TypeScript and Java keep sessions by `sessionId`, with one active-session slot per role (`training`, `command`). A session stores its engine ID and immutable role. Draining sessions remain addressable until their own terminal event or timeout, independent of active sessions in either role. Results and terminal notifications are accepted only when both engine and session IDs match; result roles must also match the registered session. Partial events are accepted only while active, final/error events while active or draining, and events for stopped or mismatched sessions are discarded.
 
-- Start allocates a UUID in Java with `createRecognitionSession()`. TypeScript registers the pair before calling `startRecognition(engineId, sessionId)`, preventing early native callbacks from racing registration.
-- `active` accepts partials, finals, and errors.
-- `stopSession(engineId, sessionId)` addresses that exact session and enters `draining`. Partial results are rejected; final results and errors can be delivered until terminal notification.
-- `AsrSessionEnded` or the bounded 2.5 second JS fallback marks only that pair `stopped`. No final transcript is fabricated on timeout.
-- New registration leaves existing draining entries and their timers intact. The registry prunes stopped entries above its retention limit; unfinished entries are bounded by their drain timeout.
-- The trainer component only reacts to errors for its currently active pair and stops that pair, so an old error cannot stop a new session.
+Java `AsrSessionRuntimeRegistry` stores the exact engine instance, IDs, role and runtime state. A second active runtime for one role is rejected, as is concurrent use of the same engine instance. A terminal callback captures its originating runtime and can remove only that exact object. `SpeechResult`, `AudioCaptureError` and `AsrSessionEnded` include `sessionRole` sourced from that exact runtime. Results and terminal events still enter the single-thread `AsrEventDispatcher`, preserving FIFO ordering and non-blocking callback submission.
 
-## Engine stop behavior
+`AsrService.startSession()` and `stopSession()` accept a role; omitted roles continue to mean `training`. Stopping a role advances only that role's generation. `stopAudioCapture(role)` also leaves the capture stream running when another active external-audio role still needs it.
 
-- **Vosk:** `nativeStopRecognition(sessionId)` drains and emits any final callback synchronously; Java emits the terminal event after JNI returns.
-- **Android SpeechRecognizer:** the exact listener session is stopped/cancelled. A final/error callback ends that exact session; if cancellation produces no callback, the JS drain timeout closes it. Partial and late events after timeout are rejected.
-- **OpenAI Realtime:** stop disables new audio and commits the buffer. A final transcript is emitted before the session-ended event. If the WebSocket closes/fails, the stop wait expires, or the engine shuts down, the exact session is ended. The stop timeout closes the socket without a synthetic final. The timeout runnable captures both session ID and WebSocket and checks them before touching shared engine state; late callbacks from an earlier socket cannot clear a later session.
-- **AudioCaptureError:** it retains the captured engine/session pair and passes through the same registry filter.
+## Shutdown and invalidation
 
-## Deadlock prevention and event order
+`shutdown()` and `invalidate()` request stop for all active/created runtimes, stop capture, then release engines and native state after capture has stopped. If invalidation cannot stop the reader immediately, engine/native cleanup remains deferred until `awaitStopped()` succeeds. The dispatcher is then drained and shut down. Runtime timeouts are removed while runtimes are cleared. Duplicate terminal callbacks are harmless because stopped or removed runtime objects are ignored.
 
-`AsrEventDispatcher` is a module-owned single-thread executor. Both `SpeechResult` and `AsrSessionEnded` are submitted to it, so result and terminal events preserve enqueue order. Engine callbacks only enqueue immutable values; they never acquire `audioLock` or wait for the dispatcher. OpenAI posts terminal delivery to the main handler after callback lock scopes have returned; that handler only enqueues to the serial dispatcher. Terminal delivery acquires `audioLock` only on the dispatcher thread, then clears bridge state only if the engine/session pair still matches. A late terminal event for A therefore cannot clear B.
+## Deliberately retained limits
 
-This removes the lock cycle where a bridge call held `audioLock` while waiting on `socketLock` or the Android main thread, and an engine callback held `socketLock` or ran on the main thread while synchronously waiting on `audioLock`. The Android listener callbacks now enqueue both final/error results and terminal notifications. Because both use the same FIFO dispatcher, a final/error submitted first is emitted before its terminal event.
-
-The dispatcher drains queued work during normal shutdown and invalidation, uses a bounded wait, and can be reopened if the bridge is initialized again after a regular shutdown. Deferred audio cleanup shuts it down after the reader and engine cleanup finish.
-
-## Verification
-
-Commands run:
-
-- `npx jest __tests__/AsrSessionRegistry.test.ts __tests__/AsrServiceLifecycle.test.ts --runInBand --detectOpenHandles` — passed, 14 tests.
-- `\.\gradlew.bat :app:testDebugUnitTest --tests com.speechtrainerai.rn_java_connector.AsrEventDispatcherTest` — passed, 3 tests covering non-blocking enqueue under a held lock, final-before-terminal order, and shutdown/reopen.
-- `npx react-native bundle --platform android --dev false --entry-file index.js --bundle-output android/app/build/generated/assets/react/release/index.android.bundle --assets-dest android/app/build/generated/res/react/release` — passed after creating the generated output directories. An earlier run raced with Gradle cleaning the output directory.
-- `.\gradlew.bat :app:assembleDebug` — passed after final Java changes. Java compilation and CMake builds for `arm64-v8a` and `armeabi-v7a` completed.
-- `npx tsc --noEmit` — does not pass because the project lacks Jest globals/types and has existing unrelated missing module/export and component typing errors. It reported no errors in `AsrService.ts`, `AsrSessionRegistry.ts`, or `SpeechTrainerPhrase.tsx`.
-- `git diff --check` — passed.
-
-Metro reported the existing `react-native-sqlite-storage` configuration warning. Gradle reported deprecated API and Gradle 9 compatibility warnings.
+- Vosk still uses one JNI/C++ singleton and one loaded model. A different live Vosk model is rejected; there are no per-session native handles.
+- Android SpeechRecognizer remains microphone-exclusive. It cannot run with another live capture-mode runtime.
+- OpenAI engine objects are not per-session. The same engine instance cannot host two simultaneous sessions.
+- AudioCaptureManager and PCM forwarding remain a single capture route and a single forwarding target. There is no PCM fan-out, buffering queue, or guarantee of simultaneous recognition from one microphone stream.
+- The role bookkeeping does not mean every pair of engines can run concurrently. Engine, capture-mode, and singleton restrictions continue to reject unsupported combinations.
 
 ## Changed files
 
-- `src/speech/asr/AsrSessionRegistry.ts` — session state and event acceptance rules.
-- `src/speech/asr/AsrService.ts` — exported implementation class for direct lifecycle tests; existing register-before-start and terminal handling are exercised through the service.
-- `android/app/src/main/java/com/speechtrainerai/rn_java_connector/RnJavaConnectorModule.java` — asynchronous ordered result/terminal dispatch and dispatcher shutdown/reopen integration.
-- `android/app/src/main/java/com/speechtrainerai/rn_java_connector/AsrEventDispatcher.java` — non-blocking serial event delivery and lifecycle.
-- `android/app/src/main/java/com/speechtrainerai/asr/OpenAiRealtimeAsrEngine.java` — defers terminal bridge calls until outside `socketLock` scopes.
-- `__tests__/AsrSessionRegistry.test.ts` — draining retention, event filtering, timeout isolation, idempotent terminal delivery, and multiple draining records.
-- `__tests__/AsrServiceLifecycle.test.ts` — register-before-start, draining final/partial behavior, and stale terminal isolation through the service API.
-- `android/app/src/test/java/com/speechtrainerai/rn_java_connector/AsrEventDispatcherTest.java` — dispatcher concurrency, FIFO ordering, and shutdown/reopen tests.
+- `src/speech/asr/types.ts` — role type and event/config role.
+- `src/speech/asr/AsrSessionRegistry.ts` — role-keyed active sessions and independent draining entries.
+- `src/speech/asr/AsrService.ts` — role-aware start/stop and capture stop behavior.
+- `android/app/src/main/java/com/speechtrainerai/rn_java_connector/AsrSessionRuntimeRegistry.java` — Java runtime map and role slots.
+- `android/app/src/main/java/com/speechtrainerai/rn_java_connector/RnJavaConnectorModule.java` — exact-runtime event delivery and lifecycle cleanup.
+- `__tests__/AsrSessionRegistry.test.ts` and `__tests__/AsrServiceLifecycle.test.ts` — role isolation and legacy training behavior.
+- `android/app/src/test/java/com/speechtrainerai/rn_java_connector/AsrSessionRuntimeRegistryTest.java` — Java runtime registry tests.
+- `docs/ParallelASRSessionLifecycle.md` — lifecycle and verification record.
 
-## Diff and remaining limitations
+No changes were made to `AudioCaptureManager`, JNI/C++, `SpeechCompareEngine`, `speakAndListen()`, TTS, wake word, or command parsing.
 
-The complete source changes are represented by the tracked hunks from `git diff` plus new files listed above. Use `git diff` for tracked hunks; untracked files are directly reviewable in the working tree. Real-device WebSocket and Android SpeechRecognizer callback timing was not exercised; automated tests cover the registry, service sequencing, and dispatcher mechanics. Baseline TypeScript errors remain outside this change.
+## Verification
+
+- `npx jest __tests__/AsrSessionRegistry.test.ts __tests__/AsrServiceLifecycle.test.ts --runInBand --detectOpenHandles` — passed (2 suites, 21 tests).
+- `android/gradlew.bat :app:testDebugUnitTest --tests com.speechtrainerai.rn_java_connector.AsrEventDispatcherTest --tests com.speechtrainerai.rn_java_connector.AsrSessionRuntimeRegistryTest` — passed. This compiled Java and ran both dispatcher and session runtime suites.
+- `android/gradlew.bat :app:assembleDebug` — passed, including CMake C++ builds for `arm64-v8a` and `armeabi-v7a`, JNI library linking/merge, Java compilation, and APK assembly. Gradle reported existing deprecation warnings.
+- `npx react-native bundle --platform android --dev false --entry-file index.js --bundle-output android/app/build/generated/assets/react/debug/index.android.bundle --assets-dest android/app/build/generated/res/react/debug` — passed. Metro reported an existing `react-native-sqlite-storage` configuration warning.
+- `npx tsc --noEmit` — failed on pre-existing repository diagnostics: Jest globals are absent from TypeScript compilation for tests; several tests import missing exports from `getNextItemUid`; `phraseSelection.test.ts` imports a missing module; `BarChart.tsx` accesses a missing `value` property; and `useSpeechResults.ts` is treated as a global script under `isolatedModules`. No diagnostics were reported for the modified ASR production TypeScript files.
+- `git diff --check` — passed.
+
+No dependencies were changed. No PCM fan-out work was started.

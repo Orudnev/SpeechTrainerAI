@@ -1,0 +1,73 @@
+package com.speechtrainerai.rn_java_connector;
+
+import com.speechtrainerai.asr.AsrEngine;
+
+import org.junit.Test;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+
+public class AsrSessionRuntimeRegistryTest {
+    private static final class TestEngine implements AsrEngine {
+        private final String id;
+        TestEngine(String id) { this.id = id; }
+        public String getId() { return id; }
+        public boolean needsExternalAudio() { return true; }
+        public boolean init() { return true; }
+        public boolean loadModel(String path) { return true; }
+        public boolean startRecognition(String sessionId) { return true; }
+        public void pushAudio(short[] data, int frames, String sessionId) { }
+        public void stopRecognition(String sessionId) { }
+        public void shutdown() { }
+    }
+
+    @Test
+    public void trainingAndCommandCanBeActiveAtOnce() {
+        AsrSessionRuntimeRegistry registry = new AsrSessionRuntimeRegistry();
+        AsrSessionRuntimeRegistry.Runtime training = registry.create("openai-en", "t1",
+                AsrSessionRuntimeRegistry.Role.TRAINING, new TestEngine("openai-en"));
+        AsrSessionRuntimeRegistry.Runtime command = registry.create("vosk-en", "c1",
+                AsrSessionRuntimeRegistry.Role.COMMAND, new TestEngine("vosk-en"));
+
+        assertTrue(registry.activate(training));
+        assertTrue(registry.activate(command));
+        assertSame(training, registry.getActive(AsrSessionRuntimeRegistry.Role.TRAINING));
+        assertSame(command, registry.getActive(AsrSessionRuntimeRegistry.Role.COMMAND));
+    }
+
+    @Test
+    public void secondActiveRuntimeForRoleIsRejected() {
+        AsrSessionRuntimeRegistry registry = new AsrSessionRuntimeRegistry();
+        AsrSessionRuntimeRegistry.Runtime first = registry.create("openai-en", "t1",
+                AsrSessionRuntimeRegistry.Role.TRAINING, new TestEngine("openai-en"));
+        AsrSessionRuntimeRegistry.Runtime second = registry.create("vosk-en", "t2",
+                AsrSessionRuntimeRegistry.Role.TRAINING, new TestEngine("vosk-en"));
+        assertTrue(registry.activate(first));
+        assertFalse(registry.activate(second));
+    }
+
+    @Test
+    public void terminalRemovesOnlyExactRuntimeAndIsIdempotent() {
+        AsrSessionRuntimeRegistry registry = new AsrSessionRuntimeRegistry();
+        AsrSessionRuntimeRegistry.Runtime oldTraining = registry.create("openai-en", "old",
+                AsrSessionRuntimeRegistry.Role.TRAINING, new TestEngine("openai-en"));
+        AsrSessionRuntimeRegistry.Runtime command = registry.create("vosk-en", "command",
+                AsrSessionRuntimeRegistry.Role.COMMAND, new TestEngine("vosk-en"));
+        assertTrue(registry.activate(oldTraining));
+        assertTrue(registry.activate(command));
+        assertTrue(registry.beginDraining(oldTraining));
+        assertTrue(registry.markStopped(oldTraining));
+
+        AsrSessionRuntimeRegistry.Runtime newTraining = registry.create("android-en", "new",
+                AsrSessionRuntimeRegistry.Role.TRAINING, new TestEngine("android-en"));
+        assertTrue(registry.activate(newTraining));
+        assertFalse(registry.markStopped(oldTraining));
+        assertSame(newTraining, registry.getActive(AsrSessionRuntimeRegistry.Role.TRAINING));
+        assertSame(command, registry.getActive(AsrSessionRuntimeRegistry.Role.COMMAND));
+        assertNull(registry.get("openai-en", "old"));
+        assertEquals(2, registry.snapshot().size());
+    }
+}

@@ -80,6 +80,11 @@ export class AsrServiceImpl {
 
   async stopAudioCapture(sessionRole: SessionRole = "training") {
     await this.stopSession(sessionRole);
+    const anotherExternalSessionIsActive = this.sessions.getActiveSessions().some(session =>
+      session.sessionRole !== sessionRole
+        && (session.engineId.startsWith("vosk-") || session.engineId.startsWith("openai-")),
+    );
+    if (anotherExternalSessionIsActive) return;
     await RnJavaConnector.stopAudioCapture();
   }
 

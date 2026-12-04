@@ -2,6 +2,7 @@
   const listeners = new Map<string, Set<(payload: any) => void>>();
   const bridge = {
     init: jest.fn(async () => true),
+    setOpenAiApiKey: jest.fn(async () => true),
     setCurrentEngine: jest.fn(async () => true),
     createRecognitionSession: jest.fn(),
     startRecognition: jest.fn(),
@@ -26,7 +27,7 @@
 jest.mock("../src/speech/permissions/audioPermission", () => ({
   ensureAudioPermission: jest.fn(async () => true),
 }));
-jest.mock("../src/db/settings", () => ({ getAppSettingValue: jest.fn(() => "") }));
+jest.mock("../src/db/settings", () => ({ getAppSettingValue: jest.fn((key: string) => key === "openAiApiKey" ? "test-key" : "") }));
 
 import { DeviceEventEmitter, NativeModules } from "react-native";
 import { AsrServiceImpl } from "../src/speech/asr/AsrService";
@@ -50,7 +51,7 @@ describe("AsrService session lifecycle", () => {
     const received: string[] = [];
     service.subscribeResults(event => received.push(event.text));
     bridge.startRecognition.mockImplementationOnce(async (engineId: string, sessionId: string) => {
-      emitter.emit("SpeechResult", JSON.stringify({ engineId, sessionId, type: "partial", text: "early" }));
+      emitter.emit("SpeechResult", JSON.stringify({ engineId, sessionId, sessionRole: "training", type: "partial", text: "early" }));
       return true;
     });
     await service.startSession({ engineId: "android-en" });
@@ -62,10 +63,10 @@ describe("AsrService session lifecycle", () => {
     service.subscribeResults(event => received.push(`${event.type}:${event.text}`));
     await service.startSession({ engineId: "android-en" });
     await service.stopSession("android-en", "A");
-    emitter.emit("SpeechResult", JSON.stringify({ engineId: "android-en", sessionId: "A", type: "partial", text: "partial" }));
-    emitter.emit("SpeechResult", JSON.stringify({ engineId: "android-en", sessionId: "A", type: "final", text: "final" }));
+    emitter.emit("SpeechResult", JSON.stringify({ engineId: "android-en", sessionId: "A", sessionRole: "training", type: "partial", text: "partial" }));
+    emitter.emit("SpeechResult", JSON.stringify({ engineId: "android-en", sessionId: "A", sessionRole: "training", type: "final", text: "final" }));
     expect(received).toEqual(["final:final"]);
-    emitter.emit("AsrSessionEnded", { engineId: "android-en", sessionId: "A", reason: "complete" });
+    emitter.emit("AsrSessionEnded", { engineId: "android-en", sessionId: "A", sessionRole: "training", reason: "complete" });
   });
 
   test("terminal event for A cannot stop B or reject A final while draining", async () => {
@@ -74,9 +75,34 @@ describe("AsrService session lifecycle", () => {
     await service.startSession({ engineId: "android-en" });
     await service.stopSession("android-en", "A");
     await service.startSession({ engineId: "android-en" });
-    emitter.emit("SpeechResult", JSON.stringify({ engineId: "android-en", sessionId: "A", type: "final", text: "late-final" }));
+    emitter.emit("SpeechResult", JSON.stringify({ engineId: "android-en", sessionId: "A", sessionRole: "training", type: "final", text: "late-final" }));
     expect(received).toContain("A:late-final");
-    emitter.emit("AsrSessionEnded", { engineId: "android-en", sessionId: "A", reason: "complete" });
+    emitter.emit("AsrSessionEnded", { engineId: "android-en", sessionId: "A", sessionRole: "training", reason: "complete" });
     expect(service.isActiveSession("android-en", "B")).toBe(true);
+  });
+
+  test("stopping one role leaves the other role active", async () => {
+    bridge.createRecognitionSession.mockReset();
+    bridge.createRecognitionSession.mockResolvedValueOnce("TRAINING").mockResolvedValueOnce("COMMAND");
+    await service.startSession({ engineId: "android-en", sessionRole: "training" });
+    await service.startSession({ engineId: "android-ru", sessionRole: "command" });
+
+    await service.stopSession("training");
+
+    expect(service.isActiveSession("android-en", "TRAINING", "training")).toBe(false);
+    expect(service.isActiveSession("android-ru", "COMMAND", "command")).toBe(true);
+    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith("android-en", "TRAINING", "training");
+  });
+
+  test("stopping training capture does not stop an active command audio stream", async () => {
+    bridge.createRecognitionSession.mockReset();
+    bridge.createRecognitionSession.mockResolvedValueOnce("TRAINING").mockResolvedValueOnce("COMMAND");
+    await service.startSession({ engineId: "android-en", sessionRole: "training" });
+    await service.startSession({ engineId: "openai-en", sessionRole: "command" });
+
+    await service.stopAudioCapture("training");
+
+    expect(service.isActiveSession("openai-en", "COMMAND", "command")).toBe(true);
+    expect(bridge.stopAudioCapture).not.toHaveBeenCalled();
   });
 });

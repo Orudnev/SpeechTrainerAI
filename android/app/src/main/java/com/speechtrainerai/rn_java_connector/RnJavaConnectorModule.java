@@ -476,14 +476,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
-    @ReactMethod public void loadModelForEngine(String engineId, String path, Promise p) {
-        synchronized (audioLock) {
-            AsrEngine engine = asrManager.getEngine(engineId);
-            if (engine == null) { p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId); return; }
-            loadModelForSelectedEngineLocked(engine, path, p);
-        }
-    }
-
     @ReactMethod public void createRecognitionSession(String engineId, String sessionRole, Promise p) {
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
@@ -746,25 +738,31 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     // ============================================================
-    // Native callback → JS
+    // Native callback â†’ JS
     // ============================================================
 
-    // Deliver results with identity captured by the originating engine session.
+    // Deliver result and terminal events through one FIFO dispatcher. Role is read
+    // from the immutable runtime identified by the exact engine/session pair.
     public static void onNativeResult(String engineId, String sessionId, String type,
                                       String text, boolean isError, int errorCode) {
         RnJavaConnectorModule module = moduleInstance;
         if (module == null) return;
+        AsrSessionRuntimeRegistry.Runtime runtime = module.sessionRuntimes.get(engineId, sessionId);
+        if (runtime == null) return;
+        String role = runtime.role.wireValue;
         module.asrEventDispatcher.dispatch(() -> module.emitNativeResult(
-                engineId, sessionId, type, text, isError, errorCode));
+                engineId, sessionId, role, type, text, isError, errorCode));
     }
 
     public static void onAsrSessionEnded(String engineId, String sessionId, String reason) {
         RnJavaConnectorModule module = moduleInstance;
         if (module == null) return;
-        module.asrEventDispatcher.dispatch(() -> module.deliverSessionEnded(engineId, sessionId, reason));
+        AsrSessionRuntimeRegistry.Runtime runtime = module.sessionRuntimes.get(engineId, sessionId);
+        if (runtime == null) return;
+        module.asrEventDispatcher.dispatch(() -> module.deliverSessionEnded(runtime, reason));
     }
 
-    private void emitNativeResult(String engineId, String sessionId, String type,
+    private void emitNativeResult(String engineId, String sessionId, String sessionRole, String type,
                                   String text, boolean isError, int errorCode) {
         ReactApplicationContext context = getReactApplicationContext();
         if (context == null) return;
@@ -772,6 +770,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             JSONObject payload = new JSONObject();
             payload.put("engineId", engineId);
             payload.put("sessionId", sessionId);
+            payload.put("sessionRole", sessionRole);
             payload.put("type", type);
             payload.put("text", text);
             payload.put("isError", isError);
@@ -783,20 +782,24 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
-    private void deliverSessionEnded(String engineId, String sessionId, String reason) {
+    private void deliverSessionEnded(AsrSessionRuntimeRegistry.Runtime runtime, String reason) {
+        AsrSessionRuntimeRegistry.Runtime exact = sessionRuntimes.get(runtime.engineId, runtime.sessionId);
+        if (exact != runtime || runtime.state == AsrSessionRuntimeRegistry.State.STOPPED) return;
         synchronized (audioLock) {
-            if (sessionId.equals(activeSessionId) && currentEngine != null
-                    && engineId.equals(currentEngine.getId())) {
-                audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
-                asrRecognitionActive = false;
-                activeSessionId = null;
+            if (forwardingSessionId != null && forwardingSessionId.equals(runtime.sessionId)) {
+                audioCaptureManager.disableAudioForwarding(() -> {
+                    if (runtime.sessionId.equals(forwardingSessionId)) forwardingSessionId = null;
+                });
             }
+            sessionLifecycleHandler.removeCallbacks(runtime.terminalTimeout);
+            sessionRuntimes.markStopped(runtime);
         }
         ReactApplicationContext context = getReactApplicationContext();
         if (context == null) return;
         WritableMap payload = Arguments.createMap();
-        payload.putString("engineId", engineId);
-        payload.putString("sessionId", sessionId);
+        payload.putString("engineId", runtime.engineId);
+        payload.putString("sessionId", runtime.sessionId);
+        payload.putString("sessionRole", runtime.role.wireValue);
         payload.putString("reason", reason);
         context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
                 .emit("AsrSessionEnded", payload);
@@ -807,16 +810,17 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         moduleInvalidated = true;
         boolean deferDispatcherCleanup = false;
         synchronized (audioLock) {
-            stopCurrentEngineOnce();
+            stopAllSessionsLocked();
             if (audioCaptureManager.stopAudioCapture()) {
-                if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+                shutdownAllEnginesLocked();
+                nativeShutdown();
             } else {
                 deferDispatcherCleanup = true;
                 Log.e("RnJavaConnector", "invalidate(): reader still active; deferring engine shutdown until capture cleanup");
                 new Thread(() -> {
                     if (audioCaptureManager.awaitStopped()) {
                         synchronized (audioLock) {
-                            if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
+                            shutdownAllEnginesLocked();
                             nativeShutdown();
                         }
                         asrEventDispatcher.shutdownAndAwait(2000);
@@ -832,7 +836,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
         super.invalidate();
     }
-
     private void clearModuleInstance() {
         if (moduleInstance == this) moduleInstance = null;
         if (reactContext == getReactApplicationContext()) reactContext = null;
