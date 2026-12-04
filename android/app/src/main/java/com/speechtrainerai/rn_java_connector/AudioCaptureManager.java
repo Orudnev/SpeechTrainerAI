@@ -15,12 +15,13 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Owns microphone capture and route for a training session, independently of ASR. */
 final class AudioCaptureManager {
     interface ForwardingState { boolean shouldResume(); }
+    interface CaptureFailureListener { void onFailure(String engineId, String sessionId); }
     private static final String TAG = "AudioCapture";
     private static final int SAMPLE_RATE = 16000;
     private final Context context;
     private final AudioInputManager input;
     private final AudioDataConsumer consumer;
-    private final Runnable onCaptureFailure;
+    private final CaptureFailureListener onCaptureFailure;
     private final ForwardingState forwardingState;
     private final Object lifecycleLock = new Object();
     private final Object forwardingGate = new Object();
@@ -35,8 +36,10 @@ final class AudioCaptureManager {
     private long captureStartedAt;
     private long forwardingStartedAt;
     private boolean firstForwardedFrame;
+    private String forwardingEngineId;
+    private String forwardingSessionId;
 
-    AudioCaptureManager(Context context, AudioDataConsumer consumer, Runnable onCaptureFailure,
+    AudioCaptureManager(Context context, AudioDataConsumer consumer, CaptureFailureListener onCaptureFailure,
                         ForwardingState forwardingState) {
         this.context = context.getApplicationContext();
         this.input = new AudioInputManager(this.context);
@@ -49,18 +52,11 @@ final class AudioCaptureManager {
     boolean hasResources() { synchronized (lifecycleLock) { return record != null || reader != null || running; } }
     boolean isForwardingEnabled() { return forwarding.get(); }
 
-    void enableAudioForwarding() {
-        synchronized (forwardingGate) {
-            forwardingStartedAt = SystemClock.elapsedRealtime();
-            firstForwardedFrame = true;
-            forwarding.set(true);
-        }
-        Log.i(TAG, "Audio forwarding enabled elapsedRealtime=" + forwardingStartedAt);
-    }
-
-    void enableAudioForwarding(Runnable stateTransition) {
+    void enableAudioForwarding(String engineId, String sessionId, Runnable stateTransition) {
         synchronized (forwardingGate) {
             stateTransition.run();
+            forwardingEngineId = engineId;
+            forwardingSessionId = sessionId;
             forwardingStartedAt = SystemClock.elapsedRealtime();
             firstForwardedFrame = true;
             forwarding.set(true);
@@ -71,6 +67,7 @@ final class AudioCaptureManager {
     boolean resumeAudioForwardingIfActive() {
         synchronized (forwardingGate) {
             if (!forwardingState.shouldResume()) return false;
+            if (forwardingEngineId == null || forwardingSessionId == null) return false;
             forwardingStartedAt = SystemClock.elapsedRealtime();
             firstForwardedFrame = true;
             forwarding.set(true);
@@ -88,6 +85,8 @@ final class AudioCaptureManager {
         synchronized (forwardingGate) {
             stateTransition.run();
             forwarding.set(false);
+            forwardingEngineId = null;
+            forwardingSessionId = null;
         }
         Log.i(TAG, "Audio forwarding disabled elapsedRealtime=" + SystemClock.elapsedRealtime());
     }
@@ -177,7 +176,7 @@ final class AudioCaptureManager {
                                         + " sinceForwardingEnabledMs=" + (firstForwardedAt - forwardingStartedAt));
                                 firstForwardedFrame = false;
                             }
-                            consumer.onAudioData(buffer, frames);
+                            consumer.onAudioData(buffer, frames, forwardingEngineId, forwardingSessionId);
                         }
                     }
                 } else if (frames < 0) {
@@ -187,8 +186,15 @@ final class AudioCaptureManager {
         } catch (RuntimeException e) {
             if (running && token == generation.get()) {
                 Log.e(TAG, "Audio capture read failed", e);
+                String failedEngineId;
+                String failedSessionId;
+                synchronized (forwardingGate) {
+                    failedEngineId = forwardingEngineId;
+                    failedSessionId = forwardingSessionId;
+                }
                 Thread failedReader = Thread.currentThread();
-                new Thread(() -> cleanupAfterReadFailure(activeRecord, token, failedReader),
+                new Thread(() -> cleanupAfterReadFailure(activeRecord, token, failedReader,
+                                failedEngineId, failedSessionId),
                         "AudioCaptureFailureCleanup").start();
             }
         }
@@ -196,7 +202,7 @@ final class AudioCaptureManager {
 
     // AIR21: Release only the failed capture generation, then notify JS via callback.
     private void cleanupAfterReadFailure(AudioRecord failedRecord, long failedGeneration,
-                                         Thread failedReader) {
+                                         Thread failedReader, String failedEngineId, String failedSessionId) {
         try {
             failedReader.join();
         } catch (InterruptedException e) {
@@ -221,7 +227,7 @@ final class AudioCaptureManager {
             Log.i(TAG, "AudioCapture failed generation cleaned up elapsedRealtime="
                     + SystemClock.elapsedRealtime());
         }
-        if (cleanedUp) onCaptureFailure.run();
+        if (cleanedUp) onCaptureFailure.onFailure(failedEngineId, failedSessionId);
     }
 
     // AIR20: Recreate capture route/AudioRecord and restore forwarding if ASR is active.
@@ -237,12 +243,18 @@ final class AudioCaptureManager {
                 synchronized (lifecycleLock) {
                     if (token != generation.get() || !running) return;
                     boolean restoreForwarding = isForwardingEnabled();
+                    String failedEngineId;
+                    String failedSessionId;
+                    synchronized (forwardingGate) {
+                        failedEngineId = forwardingEngineId;
+                        failedSessionId = forwardingSessionId;
+                    }
                     long recoveryStartedAt = SystemClock.elapsedRealtime();
                     Log.w(TAG, "Bluetooth route changed; AudioCapture recovery started elapsedRealtime=" + recoveryStartedAt);
                     disableAudioForwarding();
                     running = false; // read() is expected to unblock during route replacement
                     if (!stopReaderAndRelease()) {
-                        onCaptureFailure.run();
+                        onCaptureFailure.onFailure(failedEngineId, failedSessionId);
                         return;
                     }
                     try {
@@ -273,7 +285,7 @@ final class AudioCaptureManager {
                         releaseRecord();
                         input.release();
                         Log.e(TAG, "AudioCapture recovery failed", e);
-                        onCaptureFailure.run();
+                        onCaptureFailure.onFailure(failedEngineId, failedSessionId);
                     }
                 }
             } finally {
@@ -292,6 +304,10 @@ final class AudioCaptureManager {
         synchronized (lifecycleLock) {
             if (!running && record == null && reader == null) {
                 disableAudioForwarding();
+                synchronized (forwardingGate) {
+                    forwardingEngineId = null;
+                    forwardingSessionId = null;
+                }
                 input.release();
                 return true;
             }
@@ -302,6 +318,10 @@ final class AudioCaptureManager {
             if (!stopReaderAndRelease()) return false;
             input.release();
             bluetoothRoute = false;
+            synchronized (forwardingGate) {
+                forwardingEngineId = null;
+                forwardingSessionId = null;
+            }
             Log.i(TAG, "AudioCapture stopped elapsedRealtime=" + SystemClock.elapsedRealtime());
             return true;
         }

@@ -39,21 +39,21 @@ public class VoskAsrEngine implements AsrEngine {
     }
 
     @Override
-    public boolean startRecognition() {
-        Log.i("VoskAsrEngine", "startRecognition()");
-        return RnJavaConnectorModule.nativeStartRecognition();
+    public boolean startRecognition(String sessionId) {
+        Log.i("VoskAsrEngine", "startRecognition() sessionId=" + sessionId);
+        return RnJavaConnectorModule.nativeStartRecognition(id, sessionId);
     }
 
     @Override
     // AIR14: Pass PCM frames from AudioRecord through JNI into native Vosk.
-    public void pushAudio(short[] data, int frames) {
-        RnJavaConnectorModule.nativePushAudio(data, frames);
+    public void pushAudio(short[] data, int frames, String sessionId) {
+        RnJavaConnectorModule.nativePushAudio(id, sessionId, data, frames);
     }
 
     @Override
-    public void stopRecognition() {
-        Log.i("VoskAsrEngine", "stopRecognition()");
-        RnJavaConnectorModule.nativeStopRecognition();
+    public void stopRecognition(String sessionId) {
+        Log.i("VoskAsrEngine", "stopRecognition() sessionId=" + sessionId);
+        RnJavaConnectorModule.nativeStopRecognition(sessionId);
     }
 
     @Override

@@ -5,6 +5,13 @@ import { ensureAudioPermission } from "../permissions/audioPermission";
 import { getAppSettingValue } from "../../db/settings";
 
 const { RnJavaConnector } = NativeModules;
+const ASR_ENGINE_IDS: AsrEngineId[] = [
+  "vosk-en", "vosk-ru", "android-en", "android-ru", "openai-en", "openai-ru",
+];
+
+function isAsrEngineId(value: unknown): value is AsrEngineId {
+  return typeof value === "string" && ASR_ENGINE_IDS.includes(value as AsrEngineId);
+}
 
 
 
@@ -28,6 +35,7 @@ export function getAsrEngineId(): AsrEngineId {
  */
 class AsrServiceImpl {
   private activeEngine: AsrEngineId | null = null;
+  private activeSessionId: string | null = null;
   private selectedEngine: AsrEngineId | null = null;
   private sessionGeneration = 0;
 
@@ -56,6 +64,7 @@ class AsrServiceImpl {
     await this.stopAudioCapture();
     await RnJavaConnector.shutdown();
     this.activeEngine = null;
+    this.activeSessionId = null;
     this.selectedEngine = null;
   }
 
@@ -102,11 +111,20 @@ class AsrServiceImpl {
     await this.prepareEngine(cfg.engineId);
     if (generation !== this.sessionGeneration) return;
     this.activeEngine = cfg.engineId;
+    this.activeSessionId = null;
     console.log("🎤 Starting ASR session:", cfg.engineId);
-    await RnJavaConnector.startRecognition(cfg.engineId);
+    const sessionId: string | null = await RnJavaConnector.startRecognition(cfg.engineId);
+    if (!sessionId) {
+      if (generation === this.sessionGeneration) {
+        this.activeEngine = null;
+        this.activeSessionId = null;
+      }
+      throw new Error(`ASR engine failed to start: ${cfg.engineId}`);
+    }
     if (generation !== this.sessionGeneration) {
-      await RnJavaConnector.stopRecognition(cfg.engineId);
-      if (this.activeEngine === cfg.engineId) this.activeEngine = null;
+      await RnJavaConnector.stopRecognitionSession(cfg.engineId, sessionId);
+    } else {
+      this.activeSessionId = sessionId;
     }
   }
 
@@ -118,9 +136,14 @@ class AsrServiceImpl {
     if (!this.activeEngine) return;
 
     console.log("🛑 Stopping ASR session:", this.activeEngine);
-    await RnJavaConnector.stopRecognition(this.activeEngine);
+    if (this.activeSessionId) {
+      await RnJavaConnector.stopRecognitionSession(this.activeEngine, this.activeSessionId);
+    } else {
+      await RnJavaConnector.stopRecognition(this.activeEngine);
+    }
 
     this.activeEngine = null;
+    this.activeSessionId = null;
   }
 
   /**
@@ -137,10 +160,16 @@ class AsrServiceImpl {
     console.log("🔁 Reloading ASR engine:", engineId);
 
     // 1) Stop current session
-    await RnJavaConnector.stopRecognition(engineId);
+    if (this.activeSessionId) {
+      await RnJavaConnector.stopRecognitionSession(engineId, this.activeSessionId);
+    } else {
+      await RnJavaConnector.stopRecognition(engineId);
+    }
 
     // Keep the selected engine and ongoing AudioCapture.
-    await RnJavaConnector.startRecognition(engineId);
+    const sessionId: string | null = await RnJavaConnector.startRecognition(engineId);
+    if (!sessionId) throw new Error(`ASR engine failed to restart: ${engineId}`);
+    this.activeSessionId = sessionId;
 
     console.log("✅ ASR reloaded successfully");
   }
@@ -155,13 +184,19 @@ class AsrServiceImpl {
       (msg: string) => {
         const parsed = JSON.parse(msg);
 
+        const engineId = parsed.engineId;
+        if (!isAsrEngineId(engineId) || typeof parsed.sessionId !== "string"
+            || (parsed.type !== "partial" && parsed.type !== "final")
+            || typeof parsed.text !== "string") return;
+
         const evt: AsrResultEvent = {
-          engine: this.activeEngine ?? "vosk-en",
+          engineId,
+          sessionId: parsed.sessionId,
           type: parsed.type,
           text: parsed.text,
-          isError: Boolean(parsed.isError),
+          isError: parsed.isError === true,
           errorCode:
-            typeof parsed.errorCode === "number"
+            typeof parsed.errorCode === "number" || typeof parsed.errorCode === "string"
               ? parsed.errorCode
               : undefined,
         };
@@ -170,8 +205,16 @@ class AsrServiceImpl {
       }
     );
 
-    const captureErrorSub = DeviceEventEmitter.addListener("AudioCaptureError", () => {
-      cb({ engine: this.activeEngine ?? "vosk-en", type: "final", text: "", isError: true });
+    const captureErrorSub = DeviceEventEmitter.addListener("AudioCaptureError", (msg: any) => {
+      if (!isAsrEngineId(msg?.engineId) || typeof msg?.sessionId !== "string") return;
+      cb({
+        engineId: msg.engineId,
+        sessionId: msg.sessionId,
+        type: "final",
+        text: "",
+        isError: true,
+        errorCode: typeof msg.code === "string" ? msg.code : undefined,
+      });
     });
 
     return () => {

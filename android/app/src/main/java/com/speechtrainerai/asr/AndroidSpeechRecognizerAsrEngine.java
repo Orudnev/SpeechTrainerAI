@@ -14,9 +14,6 @@ import androidx.annotation.Nullable;
 
 import com.speechtrainerai.rn_java_connector.RnJavaConnectorModule;
 
-import org.json.JSONException;
-import org.json.JSONObject;
-
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -50,7 +47,8 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
     private final AtomicInteger consecutiveNoMatchErrors = new AtomicInteger(0);
     private final AtomicLong lastListenStartAtMs = new AtomicLong(0L);
     private final AtomicReference<Intent> currentIntent = new AtomicReference<>();
-    private final Runnable restartRunnable = this::restartNowIfNeeded;
+    private final AtomicReference<String> activeSessionId = new AtomicReference<>();
+    private final AtomicReference<Runnable> pendingRestart = new AtomicReference<>();
 
     public AndroidSpeechRecognizerAsrEngine(String id, Locale locale) {
         this.id = id;
@@ -85,61 +83,61 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
             }
 
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context);
-            speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                @Override
-                public void onReadyForSpeech(Bundle params) {
-                    cancelPendingRestart();
-                    consecutiveNoMatchErrors.set(0);
-                    Log.i(TAG, "onReadyForSpeech()");
-                }
-
-                @Override
-                public void onBeginningOfSpeech() {
-                    cancelPendingRestart();
-                    Log.i(TAG, "onBeginningOfSpeech()");
-                }
-
-                @Override
-                public void onRmsChanged(float rmsdB) { }
-
-                @Override
-                public void onBufferReceived(byte[] buffer) { }
-
-                @Override
-                public void onEndOfSpeech() {
-                    Log.i(TAG, "onEndOfSpeech()");
-                }
-
-                @Override
-                public void onError(int error) {
-                    Log.w(TAG, "onError(): " + error);
-                    emitError(error);
-                    restartIfNeeded(getRestartDelayForError(error));
-                }
-
-                @Override
-                // AIR13: Convert final recognition callback into the common native result event.
-                public void onResults(Bundle results) {
-                    emitResults(results, "final");
-                    consecutiveNoMatchErrors.set(0);
-                    restartIfNeeded(DEFAULT_RESTART_DELAY_MS);
-                }
-
-                @Override
-                // AIR13: Forward interim hypotheses through the same result channel.
-                public void onPartialResults(Bundle partialResults) {
-                    emitResults(partialResults, "partial");
-                }
-
-                @Override
-                public void onEvent(int eventType, Bundle params) { }
-            });
-
             Log.i(TAG, "init() ok: " + id + " locale=" + locale);
             initResult.set(true);
         });
 
         return initResult.get();
+    }
+
+    private RecognitionListener createRecognitionListener(String sessionId) {
+        return new RecognitionListener() {
+            @Override
+            public void onReadyForSpeech(Bundle params) {
+                cancelPendingRestart(sessionId);
+                if (sessionId.equals(activeSessionId.get())) consecutiveNoMatchErrors.set(0);
+                Log.i(TAG, "onReadyForSpeech() sessionId=" + sessionId);
+            }
+
+            @Override
+            public void onBeginningOfSpeech() {
+                cancelPendingRestart(sessionId);
+                Log.i(TAG, "onBeginningOfSpeech() sessionId=" + sessionId);
+            }
+
+            @Override public void onRmsChanged(float rmsdB) { }
+            @Override public void onBufferReceived(byte[] buffer) { }
+
+            @Override
+            public void onEndOfSpeech() {
+                Log.i(TAG, "onEndOfSpeech() sessionId=" + sessionId);
+            }
+
+            @Override
+            public void onError(int error) {
+                Log.w(TAG, "onError(): " + error + " sessionId=" + sessionId);
+                emitError(sessionId, error);
+                if (sessionId.equals(activeSessionId.get())) {
+                    restartIfNeeded(getRestartDelayForError(error), sessionId);
+                }
+            }
+
+            @Override
+            public void onResults(Bundle results) {
+                emitResults(sessionId, results, "final");
+                if (sessionId.equals(activeSessionId.get())) {
+                    consecutiveNoMatchErrors.set(0);
+                    restartIfNeeded(DEFAULT_RESTART_DELAY_MS, sessionId);
+                }
+            }
+
+            @Override
+            public void onPartialResults(Bundle partialResults) {
+                emitResults(sessionId, partialResults, "partial");
+            }
+
+            @Override public void onEvent(int eventType, Bundle params) { }
+        };
     }
 
     @Override
@@ -150,7 +148,7 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
 
     @Override
     // AIR05: Android SpeechRecognizer owns microphone capture; no AudioRecord PCM is supplied.
-    public boolean startRecognition() {
+    public boolean startRecognition(String sessionId) {
         AtomicBoolean started = new AtomicBoolean(false);
 
         runOnMainThreadBlocking(() -> {
@@ -169,11 +167,13 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200);
 
             shouldBeListening.set(true);
+            activeSessionId.set(sessionId);
             restartGeneration.incrementAndGet();
             consecutiveNoMatchErrors.set(0);
             cancelPendingRestart();
             currentIntent.set(intent);
 
+            speechRecognizer.setRecognitionListener(createRecognitionListener(sessionId));
             startListeningSafely(intent);
             started.set(true);
         });
@@ -182,12 +182,13 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
     }
 
     @Override
-    public void pushAudio(short[] data, int frames) {
+    public void pushAudio(short[] data, int frames, String sessionId) {
         // Android SpeechRecognizer reads the microphone on its own.
     }
 
     @Override
-    public void stopRecognition() {
+    public void stopRecognition(String sessionId) {
+        if (!sessionId.equals(activeSessionId.get())) return;
         shouldBeListening.set(false);
         restartGeneration.incrementAndGet();
         cancelPendingRestart();
@@ -202,11 +203,13 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
         });
 
         currentIntent.set(null);
+        activeSessionId.compareAndSet(sessionId, null);
     }
 
     @Override
     public void shutdown() {
         shouldBeListening.set(false);
+        activeSessionId.set(null);
         restartGeneration.incrementAndGet();
         cancelPendingRestart();
 
@@ -244,7 +247,7 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
         }
     }
 
-    private void emitResults(Bundle results, String type) {
+    private void emitResults(String sessionId, Bundle results, String type) {
         if (results == null) {
             return;
         }
@@ -258,43 +261,35 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
         String text = texts.get(0);
 
         try {
-            JSONObject payload = new JSONObject();
-            payload.put("type", type);
-            payload.put("text", text);
-            payload.put("isError", false);
-            RnJavaConnectorModule.onNativeResult(payload.toString());
-        } catch (JSONException e) {
+            RnJavaConnectorModule.onNativeResult(id, sessionId, type, text, false, 0);
+        } catch (RuntimeException e) {
             Log.e(TAG, "Failed to emit recognition result", e);
         }
     }
 
-    private void emitError(int errorCode) {
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("type", "final");
-            payload.put("text", "");
-            payload.put("isError", true);
-            payload.put("errorCode", errorCode);
-            RnJavaConnectorModule.onNativeResult(payload.toString());
-        } catch (JSONException e) {
-            Log.e(TAG, "Failed to emit recognition error", e);
-        }
+    private void emitError(String sessionId, int errorCode) {
+        RnJavaConnectorModule.onNativeResult(id, sessionId, "final", "", true, errorCode);
     }
 
-    private void restartIfNeeded(long delayMs) {
+    private void restartIfNeeded(long delayMs, String sessionId) {
         int generation = restartGeneration.get();
-
-        mainHandler.removeCallbacks(restartRunnable);
-        mainHandler.postDelayed(() -> {
-            if (generation != restartGeneration.get()) {
+        cancelPendingRestart();
+        AtomicReference<Runnable> task = new AtomicReference<>();
+        Runnable restart = () -> {
+            pendingRestart.compareAndSet(task.get(), null);
+            if (generation != restartGeneration.get()
+                    || !sessionId.equals(activeSessionId.get())) {
                 return;
             }
-            restartNowIfNeeded();
-        }, Math.max(0L, delayMs));
+            restartNowIfNeeded(sessionId);
+        };
+        task.set(restart);
+        pendingRestart.set(restart);
+        mainHandler.postDelayed(restart, Math.max(0L, delayMs));
     }
 
-    private void restartNowIfNeeded() {
-        if (!shouldBeListening.get()) {
+    private void restartNowIfNeeded(String sessionId) {
+        if (!shouldBeListening.get() || !sessionId.equals(activeSessionId.get())) {
             return;
         }
         if (speechRecognizer == null) {
@@ -310,7 +305,12 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
     }
 
     private void cancelPendingRestart() {
-        mainHandler.removeCallbacks(restartRunnable);
+        Runnable pending = pendingRestart.getAndSet(null);
+        if (pending != null) mainHandler.removeCallbacks(pending);
+    }
+
+    private void cancelPendingRestart(String sessionId) {
+        if (sessionId.equals(activeSessionId.get())) cancelPendingRestart();
     }
 
     private long getRestartDelayForError(int error) {
@@ -334,7 +334,8 @@ public class AndroidSpeechRecognizerAsrEngine implements AsrEngine {
         long now = System.currentTimeMillis();
         long elapsedSinceLastStart = now - lastListenStartAtMs.get();
         if (elapsedSinceLastStart < MIN_RESTART_GAP_MS) {
-            restartIfNeeded(MIN_RESTART_GAP_MS - elapsedSinceLastStart);
+            String sessionId = activeSessionId.get();
+            if (sessionId != null) restartIfNeeded(MIN_RESTART_GAP_MS - elapsedSinceLastStart, sessionId);
             return;
         }
 

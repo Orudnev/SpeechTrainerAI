@@ -111,7 +111,7 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   // ASR integration (SINGLE SOURCE)
   // ============================================================
-  const [lastAsrResult, setLastAsrResult] = useState<AsrResultEvent | null>(
+  const [lastAsrResult, setLastAsrResult] = useState<Pick<AsrResultEvent, "type" | "text"> | null>(
     null,
   );
   const [variantBuffer, setVariantBuffer] = useState<Map<string, VariantStat>>(
@@ -142,7 +142,6 @@ export default function SpeechTrainerPhrase() {
     if (!rawItem) return null;
     return reverseMode ? toReverse(rawItem) : rawItem;
   }, [rawItem, reverseMode]);
-  const currentAsrId = getAsrEngineId();
   const currentQuestion = currentItem?.q ?? '';
 
   const currentAnswer = currentItem?.a ?? '';
@@ -632,7 +631,6 @@ export default function SpeechTrainerPhrase() {
         <SvgButton title="Open Word" iconId='openWord' onPress={() => {
           if (!currentWord) return;
           setLastAsrResult({
-            engine: currentAsrId,
             type: 'final',
             text: currentWord,
           });

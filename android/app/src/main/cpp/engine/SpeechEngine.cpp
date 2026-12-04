@@ -13,7 +13,10 @@ static long long monotonicMillis() {
 SpeechEngine::SpeechEngine()
         : state_(EngineState::UNINITIALIZED) {}
 
-void SpeechEngine::pushAudio(const int16_t* data, size_t frames) {
+void SpeechEngine::pushAudio(const int16_t* data, size_t frames,
+                             const std::string& engineId, const std::string& sessionId) {
+    if (state_ != EngineState::RECOGNIZING || engineId != activeEngineId_
+            || sessionId != activeSessionId_) return;
     audioBuffer_.push(data, frames);
 }
 
@@ -154,17 +157,18 @@ EngineState SpeechEngine::getState() const {
 }
 #include <chrono>
 
-void SpeechEngine::setResultCallback(void (*cb)(const char*)) {
+void SpeechEngine::setResultCallback(void (*cb)(const char*, const char*, const char*, const char*, bool, int)) {
     resultCallback_ = cb;
 }
 
-bool SpeechEngine::startRecognition() {
+bool SpeechEngine::startRecognition(const std::string& engineId, const std::string& sessionId) {
     LOGI("startRecognition() with state=%s, modelPath_=%s, model ptr=%p, recognizer ptr=%p",
          toString(state_), modelPath_.c_str(), model_, recognizer_);
 
     if (state_ == EngineState::RECOGNIZING) {
-        LOGI("startRecognition() already running");
-        return true;
+        const bool sameSession = engineId == activeEngineId_ && sessionId == activeSessionId_;
+        LOGI("startRecognition() already running; sameSession=%d", sameSession);
+        return sameSession;
     }
 
     if (state_ != EngineState::MODEL_LOADED) {
@@ -176,16 +180,30 @@ bool SpeechEngine::startRecognition() {
     if (recognizer_) vosk_recognizer_reset(recognizer_);
     recognition_.drainPending = false;
 
+    activeEngineId_ = engineId;
+    activeSessionId_ = sessionId;
+    const std::string callbackEngineId = engineId;
+    const std::string callbackSessionId = sessionId;
+
     recognition_.running = true;
-    recognition_.worker = std::thread(&SpeechEngine::recognitionLoop, this);
+    recognition_.worker = std::thread([this, callbackEngineId, callbackSessionId]() {
+        recognitionLoop(callbackEngineId, callbackSessionId);
+    });
 
     state_ = EngineState::RECOGNIZING;
     return true;
 }
 
-void SpeechEngine::stopRecognition() {
+void SpeechEngine::stopRecognition(const std::string& sessionId) {
 
     LOGI("stopRecognition() requested");
+
+    if (!sessionId.empty() && !activeSessionId_.empty() && sessionId != activeSessionId_) {
+        LOGI("Ignoring stale stopRecognition() for sessionId=%s", sessionId.c_str());
+        return;
+    }
+    const std::string callbackEngineId = activeEngineId_;
+    const std::string callbackSessionId = activeSessionId_;
 
     // Java closes forwarding before this call. Drain accepted PCM before finalizing.
     const auto drainStarted = std::chrono::steady_clock::now();
@@ -226,11 +244,8 @@ void SpeechEngine::stopRecognition() {
 
                 if (!finalText.empty() && resultCallback_) {
 
-                    std::string evt =
-                            std::string("{\"type\":\"final\",\"text\":\"")
-                            + finalText + "\"}";
-
-                    resultCallback_(evt.c_str());
+                    resultCallback_(callbackEngineId.c_str(), callbackSessionId.c_str(),
+                                    "final", finalText.c_str(), false, 0);
                 }
             }
         }
@@ -257,7 +272,7 @@ void SpeechEngine::resetRecognitionState() {
     if (model_) state_ = EngineState::MODEL_LOADED;
 }
 
-void SpeechEngine::recognitionLoop() {
+void SpeechEngine::recognitionLoop(std::string engineId, std::string sessionId) {
 
     LOGI("Recognition thread started");
 
@@ -292,11 +307,8 @@ void SpeechEngine::recognitionLoop() {
 
                     if (!finalText.empty() && resultCallback_) {
 
-                        std::string evt =
-                                std::string("{\"type\":\"final\",\"text\":\"")
-                                + finalText + "\"}";
-
-                        resultCallback_(evt.c_str());
+                        resultCallback_(engineId.c_str(), sessionId.c_str(),
+                                        "final", finalText.c_str(), false, 0);
                     }
                 }
 
@@ -330,11 +342,8 @@ void SpeechEngine::recognitionLoop() {
 
                     if (resultCallback_) {
 
-                        std::string evt =
-                                std::string("{\"type\":\"partial\",\"text\":\"")
-                                + partialText + "\"}";
-
-                        resultCallback_(evt.c_str());
+                        resultCallback_(engineId.c_str(), sessionId.c_str(),
+                                        "partial", partialText.c_str(), false, 0);
                     }
                 }
             }

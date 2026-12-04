@@ -7,11 +7,12 @@ export type AsrEngineId =
   | "openai-ru";
 
 export type AsrResultEvent = {
-  engine: AsrEngineId;
+  engineId: AsrEngineId;
+  sessionId: string;
   type: "partial" | "final";
   text: string;
   isError?: boolean;
-  errorCode?: number;
+  errorCode?: number | string;
 };
 
 export type AsrSessionConfig = {

@@ -26,13 +26,13 @@ public interface AsrEngine {
     boolean loadModel(String path);
 
     /** Запуск распознавания */
-    boolean startRecognition();
+    boolean startRecognition(String sessionId);
 
     /** Подача внешнего PCM16 аудио для движков, которые его требуют */
-    void pushAudio(short[] data, int frames);
+    void pushAudio(short[] data, int frames, String sessionId);
 
     /** Остановка распознавания */
-    void stopRecognition();
+    void stopRecognition(String sessionId);
 
     /** Полное освобождение ресурсов */
     void shutdown();

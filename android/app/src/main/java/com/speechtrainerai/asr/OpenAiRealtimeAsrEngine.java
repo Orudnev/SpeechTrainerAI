@@ -79,6 +79,8 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
 
     @Nullable
     private String apiKey;
+    @Nullable
+    private String activeSessionId;
 
     public OpenAiRealtimeAsrEngine(String id, String languageCode) {
         this.id = id;
@@ -115,14 +117,14 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     }
 
     @Override
-    public boolean startRecognition() {
+    public boolean startRecognition(String sessionId) {
         if (apiKey == null || apiKey.isEmpty()) {
-            emitError(401, "OpenAI API key is missing");
+            emitError(sessionId, 401, "OpenAI API key is missing");
             return false;
         }
 
         if (httpClient == null && !init()) {
-            emitError(500, "Failed to initialize OpenAI client");
+            emitError(sessionId, 500, "Failed to initialize OpenAI client");
             return false;
         }
 
@@ -138,6 +140,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             partialsByItemId.clear();
             sessionReady.set(false);
             sessionStartElapsed = SystemClock.elapsedRealtime();
+            activeSessionId = sessionId;
 
             Request request = new Request.Builder()
                     .url(REALTIME_URL)
@@ -145,7 +148,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                     .build();
 
             isListening.set(true);
-            webSocket = httpClient.newWebSocket(request, new Listener());
+            webSocket = httpClient.newWebSocket(request, new Listener(sessionId));
         }
 
         return true;
@@ -153,12 +156,12 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
 
     @Override
     // AIR15: Buffer PCM until ready, then encode/append it to the Realtime WebSocket.
-    public void pushAudio(short[] data, int frames) {
+    public void pushAudio(short[] data, int frames, String sessionId) {
         int safeFrames = Math.min(frames, data != null ? data.length : 0);
         if (safeFrames <= 0) return;
         synchronized (socketLock) {
             WebSocket socket = webSocket;
-            if (!isListening.get() || socket == null) return;
+            if (!isListening.get() || socket == null || !sessionId.equals(activeSessionId)) return;
             if (!sessionReady.get()) {
                 if (!pendingPcm.offer(data, safeFrames) && !pendingOverflowLogged) {
                     pendingOverflowLogged = true;
@@ -166,11 +169,11 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 }
                 return;
             }
-            sendAudioLocked(socket, data, safeFrames);
+            sendAudioLocked(socket, data, safeFrames, sessionId);
         }
     }
 
-    private boolean sendAudioLocked(WebSocket socket, short[] data, int frames) {
+    private boolean sendAudioLocked(WebSocket socket, short[] data, int frames, String sessionId) {
         short[] upsampled = upsample16kTo24k(data, frames);
         ByteBuffer pcmBytes = ByteBuffer.allocate(upsampled.length * 2)
                 .order(ByteOrder.LITTLE_ENDIAN);
@@ -193,15 +196,16 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             return sent;
         } catch (JSONException e) {
             Log.e(TAG, "Failed to send audio chunk", e);
-            emitError(500, "Failed to serialize audio chunk");
+            emitError(sessionId, 500, "Failed to serialize audio chunk");
             return false;
         }
     }
 
     @Override
-    public void stopRecognition() {
-        isListening.set(false);
+    public void stopRecognition(String sessionId) {
         synchronized (socketLock) {
+            if (activeSessionId != null && !activeSessionId.equals(sessionId)) return;
+            isListening.set(false);
             pendingPcm.clear();
             WebSocket socketSnapshot = webSocket;
             if (socketSnapshot != null && sessionReady.get()) {
@@ -219,6 +223,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             lastPartialText = "";
             partialsByItemId.clear();
             sessionReady.set(false);
+            activeSessionId = null;
         }
     }
 
@@ -230,6 +235,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             closeSocketLocked(1000, "shutdown");
             awaitingFinalAfterStop.set(false);
             sessionReady.set(false);
+            activeSessionId = null;
             resetSegmentState();
             lastPartialText = "";
             partialsByItemId.clear();
@@ -326,14 +332,14 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         segmentSilenceMs = 0L;
     }
 
-    private void handleServerMessage(WebSocket source, String text) {
+    private void handleServerMessage(WebSocket source, String sessionId, String text) {
         synchronized (socketLock) {
             if (webSocket != source) return;
-            handleServerMessageLocked(source, text);
+            handleServerMessageLocked(source, sessionId, text);
         }
     }
 
-    private void handleServerMessageLocked(WebSocket source, String text) {
+    private void handleServerMessageLocked(WebSocket source, String sessionId, String text) {
         try {
             JSONObject event = new JSONObject(text);
             String type = event.optString("type", "");
@@ -347,7 +353,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 sessionReady.set(true);
                 Log.i(TAG, "OpenAI session ready via " + type + " elapsedRealtime=" + SystemClock.elapsedRealtime()
                         + " setupMs=" + (SystemClock.elapsedRealtime() - sessionStartElapsed));
-                flushPendingAudioLocked(source);
+                flushPendingAudioLocked(source, sessionId);
                 return;
             }
 
@@ -362,7 +368,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             if ("conversation.item.input_audio_transcription.delta".equals(type)) {
                 String itemId = event.optString("item_id", "");
                 String delta = event.optString("delta", "").trim();
-                emitPartial(itemId, delta);
+                emitPartial(sessionId, itemId, delta);
                 return;
             }
 
@@ -371,7 +377,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 String itemId = event.optString("item_id", "");
                 String transcript = event.optString("transcript", "").trim();
                 partialsByItemId.remove(itemId);
-                emitFinal(transcript);
+                emitFinal(sessionId, transcript);
                 resetSegmentState();
                 if (awaitingFinalAfterStop.get()) {
                     synchronized (socketLock) {
@@ -392,7 +398,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 }
                 Log.w(TAG, "OpenAI server error event: " + text);
                 JSONObject error = event.optJSONObject("error");
-                emitError(500, error != null
+                emitError(sessionId, 500, error != null
                         ? error.optString("message", "OpenAI realtime error")
                         : "OpenAI realtime error");
                 resetSegmentState();
@@ -410,11 +416,11 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             Log.d(TAG, "Ignoring OpenAI realtime event: " + type);
         } catch (JSONException e) {
             Log.e(TAG, "Failed to parse OpenAI realtime event: " + text, e);
-            emitError(500, "Failed to parse OpenAI event");
+            emitError(sessionId, 500, "Failed to parse OpenAI event");
         }
     }
 
-    private void flushPendingAudioLocked(WebSocket socket) {
+    private void flushPendingAudioLocked(WebSocket socket, String sessionId) {
         if (!isListening.get() || webSocket != socket) {
             pendingPcm.clear();
             return;
@@ -422,7 +428,8 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         List<short[]> chunks = pendingPcm.drain();
         int sentFrames = 0;
         for (short[] chunk : chunks) {
-            if (!isListening.get() || webSocket != socket || !sendAudioLocked(socket, chunk, chunk.length)) {
+            if (!isListening.get() || webSocket != socket
+                    || !sendAudioLocked(socket, chunk, chunk.length, sessionId)) {
                 pendingPcm.clear();
                 break;
             }
@@ -431,7 +438,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         Log.i(TAG, "Flushed pre-ready PCM frames=" + sentFrames + " on current OpenAI socket");
     }
 
-    private void emitPartial(String itemId, String delta) {
+    private void emitPartial(String sessionId, String itemId, String delta) {
         if (delta.isEmpty()) {
             return;
         }
@@ -452,31 +459,24 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         }
 
         lastPartialText = text;
-        emitPayload("partial", text, false, 0);
+        emitPayload(sessionId, "partial", text, false, 0);
     }
 
-    private void emitFinal(String text) {
+    private void emitFinal(String sessionId, String text) {
         lastPartialText = "";
-        emitPayload("final", text, false, 0);
+        emitPayload(sessionId, "final", text, false, 0);
     }
 
-    private void emitError(int errorCode, String message) {
+    private void emitError(String sessionId, int errorCode, String message) {
         Log.w(TAG, "emitError(" + errorCode + "): " + message);
         lastPartialText = "";
-        emitPayload("final", "", true, errorCode);
+        emitPayload(sessionId, "final", "", true, errorCode);
     }
 
-    private void emitPayload(String type, String text, boolean isError, int errorCode) {
+    private void emitPayload(String sessionId, String type, String text, boolean isError, int errorCode) {
         try {
-            JSONObject payload = new JSONObject();
-            payload.put("type", type);
-            payload.put("text", text);
-            payload.put("isError", isError);
-            if (isError) {
-                payload.put("errorCode", errorCode);
-            }
-            RnJavaConnectorModule.onNativeResult(payload.toString());
-        } catch (JSONException e) {
+            RnJavaConnectorModule.onNativeResult(id, sessionId, type, text, isError, errorCode);
+        } catch (RuntimeException e) {
             Log.e(TAG, "Failed to emit payload", e);
         }
     }
@@ -512,6 +512,12 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     }
 
     private final class Listener extends WebSocketListener {
+        private final String sessionId;
+
+        private Listener(String sessionId) {
+            this.sessionId = sessionId;
+        }
+
         @Override
         public void onOpen(WebSocket webSocket, Response response) {
             synchronized (socketLock) {
@@ -521,14 +527,14 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                     sendSessionUpdate(webSocket);
                 } catch (JSONException e) {
                     Log.e(TAG, "Failed to send session.update", e);
-                    emitError(500, "Failed to configure OpenAI session");
+                    emitError(sessionId, 500, "Failed to configure OpenAI session");
                 }
             }
         }
 
         @Override
         public void onMessage(WebSocket webSocket, String text) {
-            handleServerMessage(webSocket, text);
+            handleServerMessage(webSocket, sessionId, text);
         }
 
         @Override
@@ -560,7 +566,10 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                 mainHandler.removeCallbacks(stopCloseRunnable);
                 resetSegmentState();
                 sessionReady.set(false);
-                if (isListening.get()) emitError(response != null ? response.code() : 500, "OpenAI realtime connection failed");
+                if (isListening.get()) {
+                    emitError(sessionId, response != null ? response.code() : 500,
+                            "OpenAI realtime connection failed");
+                }
             }
         }
     }

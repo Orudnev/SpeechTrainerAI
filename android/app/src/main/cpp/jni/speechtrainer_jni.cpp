@@ -11,29 +11,55 @@ static JavaVM* gJvm = nullptr;
 static jclass gModuleClass = nullptr;
 static jmethodID gOnResultMethod = nullptr;
 
-void emitResultToJava(const char* text) {
+void emitResultToJava(const char* engineId, const char* sessionId,
+                      const char* type, const char* text,
+                      bool isError, int errorCode) {
     JNIEnv* env = nullptr;
-    gJvm->AttachCurrentThread(&env, nullptr);
+    bool attachedHere = false;
+    if (gJvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (gJvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attachedHere = true;
+    }
 
+    jstring jengineId = env->NewStringUTF(engineId);
+    jstring jsessionId = env->NewStringUTF(sessionId);
+    jstring jtype = env->NewStringUTF(type);
     jstring jtext = env->NewStringUTF(text);
     env->CallStaticVoidMethod(
             gModuleClass,
             gOnResultMethod,
-            jtext
+            jengineId,
+            jsessionId,
+            jtype,
+            jtext,
+            static_cast<jboolean>(isError),
+            static_cast<jint>(errorCode)
     );
+    env->DeleteLocalRef(jengineId);
+    env->DeleteLocalRef(jsessionId);
+    env->DeleteLocalRef(jtype);
     env->DeleteLocalRef(jtext);
+    if (attachedHere) gJvm->DetachCurrentThread();
 }
 
 JNIEXPORT void JNICALL
 Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativePushAudio(
-        JNIEnv* env, jclass, jshortArray data, jint frames) {
+        JNIEnv* env, jclass, jstring engineId, jstring sessionId, jshortArray data, jint frames) {
 if (frames <= 0) return;
+const char* cEngineId = env->GetStringUTFChars(engineId, nullptr);
+const char* cSessionId = env->GetStringUTFChars(sessionId, nullptr);
 jshort* pcm = env->GetShortArrayElements(data, nullptr);
+if (cEngineId != nullptr && cSessionId != nullptr && pcm != nullptr) {
 SpeechEngine::instance().pushAudio(
 reinterpret_cast<int16_t*>(pcm),
-frames
+frames,
+                cEngineId,
+cSessionId
 );
-env->ReleaseShortArrayElements(data, pcm, JNI_ABORT);
+}
+if (pcm != nullptr) env->ReleaseShortArrayElements(data, pcm, JNI_ABORT);
+if (cSessionId != nullptr) env->ReleaseStringUTFChars(sessionId, cSessionId);
+if (cEngineId != nullptr) env->ReleaseStringUTFChars(engineId, cEngineId);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -44,7 +70,7 @@ Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeInit(
     gOnResultMethod = env->GetStaticMethodID(
             clazz,
             "onNativeResult",
-            "(Ljava/lang/String;)V"
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)V"
     );
 
     SpeechEngine::instance().setResultCallback(emitResultToJava);
@@ -80,14 +106,22 @@ return ok;
 
 JNIEXPORT jboolean JNICALL
 Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStartRecognition(
-        JNIEnv*, jclass) {
-    return SpeechEngine::instance().startRecognition();
+        JNIEnv* env, jclass, jstring engineId, jstring sessionId) {
+    const char* cEngineId = env->GetStringUTFChars(engineId, nullptr);
+    const char* cSessionId = env->GetStringUTFChars(sessionId, nullptr);
+    const bool started = cEngineId != nullptr && cSessionId != nullptr
+            && SpeechEngine::instance().startRecognition(cEngineId, cSessionId);
+    if (cSessionId != nullptr) env->ReleaseStringUTFChars(sessionId, cSessionId);
+    if (cEngineId != nullptr) env->ReleaseStringUTFChars(engineId, cEngineId);
+    return started;
 }
 
 JNIEXPORT void JNICALL
 Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStopRecognition(
-        JNIEnv*, jclass) {
-SpeechEngine::instance().stopRecognition();
+        JNIEnv* env, jclass, jstring sessionId) {
+    const char* cSessionId = sessionId == nullptr ? nullptr : env->GetStringUTFChars(sessionId, nullptr);
+    SpeechEngine::instance().stopRecognition(cSessionId == nullptr ? "" : cSessionId);
+    if (cSessionId != nullptr) env->ReleaseStringUTFChars(sessionId, cSessionId);
 }
 
 JNIEXPORT jstring JNICALL

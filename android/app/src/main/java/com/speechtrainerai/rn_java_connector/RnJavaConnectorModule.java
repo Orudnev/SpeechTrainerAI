@@ -23,6 +23,8 @@ import android.speech.tts.UtteranceProgressListener;
 
 import java.util.Locale;
 import java.util.UUID;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.WritableMap;
@@ -47,10 +49,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public static native void nativeFullReset();
     public static native boolean nativeIsInitialized();
     public static native boolean nativeLoadModel(String path);
-    public static native boolean nativeStartRecognition();
-    public static native void nativeStopRecognition();
+    public static native boolean nativeStartRecognition(String engineId, String sessionId);
+    public static native void nativeStopRecognition(String sessionId);
     public static native String nativeGetEngineState();
-    public static native void nativePushAudio(short[] data, int frames);
+    public static native void nativePushAudio(String engineId, String sessionId, short[] data, int frames);
 
     // ============================================================
     // React context
@@ -71,6 +73,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private final Object audioLock = new Object();
     private volatile boolean moduleInvalidated = false;
     private volatile boolean asrRecognitionActive;
+    private String activeSessionId;
 
     // ============================================================
     // Permissions
@@ -97,10 +100,12 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         super(ctx);
         reactContext = ctx;
         // AIR11: Forward captured PCM only to the selected external-audio engine while ASR is active.
-        audioCaptureManager = new AudioCaptureManager(ctx, (data, frames) -> {
+        audioCaptureManager = new AudioCaptureManager(ctx, (data, frames, engineId, sessionId) -> {
             AsrEngine engine = currentEngine;
-            if (engine != null && asrRecognitionActive && engine.needsExternalAudio()) engine.pushAudio(data, frames);
-        }, () -> emitAudioCaptureError("AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"),
+            if (engine != null && engine.getId().equals(engineId) && asrRecognitionActive
+                    && engine.needsExternalAudio()) engine.pushAudio(data, frames, sessionId);
+        }, (engineId, sessionId) -> emitAudioCaptureError(engineId, sessionId,
+                        "AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"),
                 () -> asrRecognitionActive && currentEngine != null && currentEngine.needsExternalAudio());
 
         Log.i("TTS", "Initializing TextToSpeech...");
@@ -422,7 +427,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         synchronized (audioLock) {
             if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
             if (currentEngine == null || !currentEngine.getId().equals(engineId)) { p.reject("ENGINE_MISMATCH", "Engine not active"); return; }
-            if (asrRecognitionActive) { p.resolve(true); return; }
+            if (asrRecognitionActive) { p.resolve(activeSessionId); return; }
             try {
                 AsrEngine engine = currentEngine;
                 if (!engine.needsExternalAudio() && audioCaptureManager.hasResources()
@@ -431,16 +436,28 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     return;
                 }
                 if (engine.needsExternalAudio()) audioCaptureManager.startAudioCapture();
-                boolean ok = engine.startRecognition();
+                String sessionId = UUID.randomUUID().toString();
+                boolean ok = engine.startRecognition(sessionId);
                 if (engine.needsExternalAudio()) {
-                    if (ok) audioCaptureManager.enableAudioForwarding(() -> asrRecognitionActive = true);
-                    else audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
-                } else asrRecognitionActive = ok;
+                    if (ok) {
+                        activeSessionId = sessionId;
+                        audioCaptureManager.enableAudioForwarding(engineId, sessionId,
+                                () -> asrRecognitionActive = true);
+                    }
+                    else {
+                        activeSessionId = null;
+                        audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
+                    }
+                } else {
+                    activeSessionId = ok ? sessionId : null;
+                    asrRecognitionActive = ok;
+                }
                 Log.i("RnJavaConnector", "ASR started elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
-                        + " engine=" + engineId);
-                p.resolve(ok);
+                        + " engine=" + engineId + " session=" + sessionId);
+                p.resolve(ok ? sessionId : null);
             } catch (Exception e) {
                 audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
+                activeSessionId = null;
                 p.reject("START_FAILED", e);
             }
         }
@@ -454,18 +471,36 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         p.resolve(null);
     }
 
+    @ReactMethod public void stopRecognitionSession(String engineId, String sessionId, Promise p) {
+        synchronized (audioLock) {
+            if (currentEngine != null && currentEngine.getId().equals(engineId)) {
+                stopCurrentEngineOnce(sessionId);
+            }
+        }
+        p.resolve(null);
+    }
+
     // AIR18: Disable PCM forwarding before stopping the selected recognition engine.
     private void stopCurrentEngineOnce() {
-        if (currentEngine == null || !asrRecognitionActive) return;
-        AsrEngine engine = currentEngine;
-        audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
-        try { engine.stopRecognition(); }
-        catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
+        stopCurrentEngineOnce(null);
     }
-    private void emitAudioCaptureError(String code, String message) {
+
+    private void stopCurrentEngineOnce(String expectedSessionId) {
+        if (currentEngine == null || !asrRecognitionActive) return;
+        if (expectedSessionId != null && !expectedSessionId.equals(activeSessionId)) return;
+        AsrEngine engine = currentEngine;
+        String sessionId = activeSessionId;
+        audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
+        try { engine.stopRecognition(sessionId); }
+        catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
+        activeSessionId = null;
+    }
+    private void emitAudioCaptureError(String engineId, String sessionId, String code, String message) {
         ReactApplicationContext context = getReactApplicationContext();
         if (context == null) return;
         WritableMap payload = Arguments.createMap();
+        if (engineId != null) payload.putString("engineId", engineId);
+        if (sessionId != null) payload.putString("sessionId", sessionId);
         payload.putString("code", code);
         payload.putString("message", message);
         context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
@@ -515,14 +550,25 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     // Native callback → JS
     // ============================================================
 
-    // AIR16: Deliver serialized native ASR results to React Native as SpeechResult.
-    public static void onNativeResult(String text) {
+    // Deliver results with identity captured by the originating engine session.
+    public static void onNativeResult(String engineId, String sessionId, String type,
+                                      String text, boolean isError, int errorCode) {
 
         if (reactContext == null) return;
 
-        reactContext
-                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                .emit("SpeechResult", text);
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("engineId", engineId);
+            payload.put("sessionId", sessionId);
+            payload.put("type", type);
+            payload.put("text", text);
+            payload.put("isError", isError);
+            if (isError) payload.put("errorCode", errorCode);
+            reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                    .emit("SpeechResult", payload.toString());
+        } catch (JSONException e) {
+            Log.e("RnJavaConnector", "Failed to serialize ASR result", e);
+        }
     }
 
     @Override
