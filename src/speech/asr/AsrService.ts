@@ -34,7 +34,7 @@ export function getAsrEngineId(): AsrEngineId {
 /**
  * Центральный сервис управления ASR.
  */
-class AsrServiceImpl {
+export class AsrServiceImpl {
   private readonly sessions = new AsrSessionRegistry();
   private selectedEngine: AsrEngineId | null = null;
   private sessionGeneration = 0;

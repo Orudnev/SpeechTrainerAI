@@ -5,61 +5,71 @@ const result = (sessionId: string, type: "partial" | "final", isError = false): 
   engineId: "openai-en", sessionId, type, text: "hello", isError,
 });
 
-describe("AsrSessionRegistry lifecycle", () => {
+describe("AsrSessionRegistry draining lifecycle", () => {
   let registry: AsrSessionRegistry;
   beforeEach(() => { jest.useFakeTimers(); registry = new AsrSessionRegistry(); });
-  afterEach(() => jest.useRealTimers());
+  afterEach(() => { jest.clearAllTimers(); jest.useRealTimers(); });
 
-  test("accepts results for active session A", () => {
+  test("one active session accepts events", () => {
     registry.register("openai-en", "A");
     expect(registry.accepts(result("A", "partial"))).toBe(true);
+    expect(() => registry.register("openai-en", "B")).toThrow("another session is active");
   });
-  test("ignores partials after A enters draining", () => {
+  test("draining A remains draining when B is registered", () => {
     registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
-    expect(registry.accepts(result("A", "partial"))).toBe(false);
+    registry.register("openai-en", "B");
+    expect(registry.get("openai-en", "A")?.state).toBe("draining");
+    expect(registry.getActive()?.sessionId).toBe("B");
   });
-  test("accepts a final while A is draining", () => {
+  test("final from A is accepted while B is active", () => {
     registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
+    registry.register("openai-en", "B");
     expect(registry.accepts(result("A", "final"))).toBe(true);
   });
-  test("ignores all results after A is stopped", () => {
+  test("partial from draining A is rejected", () => {
+    registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
+    registry.register("openai-en", "B");
+    expect(registry.accepts(result("A", "partial"))).toBe(false);
+  });
+  test("terminal A stops only A and leaves B active", () => {
+    registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
+    registry.register("openai-en", "B"); registry.markStopped("openai-en", "A");
+    expect(registry.get("openai-en", "A")?.state).toBe("stopped");
+    expect(registry.getActive()?.sessionId).toBe("B");
+  });
+  test("late A events are rejected after terminal", () => {
     registry.register("openai-en", "A"); registry.markStopped("openai-en", "A");
     expect(registry.accepts(result("A", "final"))).toBe(false);
   });
-  test("ignores A results after B starts", () => {
-    registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
-    registry.register("openai-en", "B");
-    expect(registry.accepts(result("A", "final"))).toBe(false);
-    expect(registry.accepts(result("B", "final"))).toBe(true);
+  test("A timeout cannot stop active B", () => {
+    registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 1200);
+    registry.register("openai-en", "B"); jest.advanceTimersByTime(1200);
+    expect(registry.get("openai-en", "A")?.state).toBe("stopped");
+    expect(registry.getActive()?.sessionId).toBe("B");
   });
-  test("old session error cannot identify or stop B", () => {
+  test("duplicate terminal event is harmless", () => {
     registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
     registry.register("openai-en", "B");
-    expect(registry.accepts(result("A", "final", true))).toBe(false);
+    expect(registry.markStopped("openai-en", "A")).toBe(true);
+    expect(registry.markStopped("openai-en", "A")).toBe(false);
     expect(registry.isActive("openai-en", "B")).toBe(true);
   });
-  test("accepts an active session error", () => {
-    registry.register("openai-en", "B");
-    expect(registry.accepts(result("B", "final", true))).toBe(true);
-  });
-  test("keys identity by engine and session", () => {
+  test("sessionId with wrong engineId is rejected", () => {
     registry.register("openai-en", "A");
     expect(registry.accepts({ ...result("A", "final"), engineId: "vosk-en" })).toBe(false);
   });
-  test("late OpenAI socket callback from A cannot change B state", () => {
+  test("multiple draining records are retained independently", () => {
     registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
-    registry.register("openai-en", "B"); registry.markStopped("openai-en", "A");
-    expect(registry.isActive("openai-en", "B")).toBe(true);
+    registry.register("openai-en", "B"); registry.beginDraining("openai-en", "B", 2500);
+    registry.register("openai-en", "C");
+    expect(registry.get("openai-en", "A")?.state).toBe("draining");
+    expect(registry.get("openai-en", "B")?.state).toBe("draining");
+    expect(registry.getActive()?.sessionId).toBe("C");
   });
-  test("stop timeout closes eligibility without producing a final", () => {
+  test("old session completion and timeout leave B unchanged", () => {
     registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 1200);
-    jest.advanceTimersByTime(1200);
-    expect(registry.get("openai-en", "A")?.state).toBe("stopped");
-    expect(registry.accepts(result("A", "final"))).toBe(false);
-  });
-  test("ending A does not clear B", () => {
-    registry.register("openai-en", "A"); registry.beginDraining("openai-en", "A", 2500);
     registry.register("openai-en", "B"); registry.markStopped("openai-en", "A");
+    jest.advanceTimersByTime(1200);
     expect(registry.getActive()?.sessionId).toBe("B");
   });
 });

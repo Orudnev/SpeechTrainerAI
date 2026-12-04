@@ -116,7 +116,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         }
 
         synchronized (socketLock) {
-            if (activeSessionId != null) RnJavaConnectorModule.onAsrSessionEnded(id, activeSessionId, "replaced");
+            if (activeSessionId != null) postSessionEnded(activeSessionId, "replaced");
             isListening.set(false);
             closeSocketLocked(1000, "restart");
             pendingPcm.clear();
@@ -214,7 +214,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                             sessionReady.set(false);
                             pendingPcm.clear();
                             activeSessionId = null;
-                            RnJavaConnectorModule.onAsrSessionEnded(id, stoppingSessionId, "stop-timeout");
+                            postSessionEnded(stoppingSessionId, "stop-timeout");
                         }
                     };
                     mainHandler.postDelayed(stopCloseRunnable, STOP_CLOSE_DELAY_MS);
@@ -229,7 +229,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             partialsByItemId.clear();
             sessionReady.set(false);
             activeSessionId = null;
-            RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "stopped");
+            postSessionEnded(sessionId, "stopped");
         }
     }
 
@@ -396,7 +396,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                     mainHandler.removeCallbacks(stopCloseRunnable);
                     sessionReady.set(false);
                     activeSessionId = null;
-                    RnJavaConnectorModule.onAsrSessionEnded(id, finishedSessionId, "final");
+                    postSessionEnded(finishedSessionId, "final");
                 }
                 return;
             }
@@ -422,7 +422,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
                     sessionReady.set(false);
                     isListening.set(false);
                     activeSessionId = null;
-                    RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "server-error");
+                    postSessionEnded(sessionId, "server-error");
                 }
                 return;
             }
@@ -495,6 +495,11 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         }
     }
 
+    private void postSessionEnded(String sessionId, String reason) {
+        // Defer terminal delivery until callbacks holding socketLock have returned.
+        mainHandler.post(() -> RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, reason));
+    }
+
     private void closeSocketLocked(int code, String reason) {
         pendingPcm.clear();
         if (webSocket != null) {
@@ -559,39 +564,39 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
         @Override
         public void onClosed(WebSocket webSocket, int code, String reason) {
             synchronized (socketLock) {
-                RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "websocket-closed");
-                if (OpenAiRealtimeAsrEngine.this.webSocket != webSocket) return;
-                OpenAiRealtimeAsrEngine.this.webSocket = null;
-                pendingPcm.clear();
-                awaitingFinalAfterStop.set(false);
-                mainHandler.removeCallbacks(stopCloseRunnable);
-                resetSegmentState();
-                sessionReady.set(false);
+                if (OpenAiRealtimeAsrEngine.this.webSocket == webSocket) {
+                    OpenAiRealtimeAsrEngine.this.webSocket = null;
+                    pendingPcm.clear();
+                    awaitingFinalAfterStop.set(false);
+                    mainHandler.removeCallbacks(stopCloseRunnable);
+                    resetSegmentState();
+                    sessionReady.set(false);
+                }
             }
+            postSessionEnded(sessionId, "websocket-closed");
         }
 
         @Override
         public void onFailure(WebSocket webSocket, Throwable t, @Nullable Response response) {
             Log.e(TAG, "OpenAI realtime socket failed", t);
+            boolean isCurrentSession;
             synchronized (socketLock) {
-                boolean isCurrentSession = sessionId.equals(activeSessionId);
-                if (!isCurrentSession) {
-                    RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "websocket-failure");
-                    return;
+                isCurrentSession = sessionId.equals(activeSessionId);
+                if (isCurrentSession) {
+                    OpenAiRealtimeAsrEngine.this.webSocket = null;
+                    pendingPcm.clear();
+                    awaitingFinalAfterStop.set(false);
+                    mainHandler.removeCallbacks(stopCloseRunnable);
+                    resetSegmentState();
+                    sessionReady.set(false);
+                    if (isListening.get()) {
+                        emitError(sessionId, response != null ? response.code() : 500,
+                                "OpenAI realtime connection failed");
+                    }
+                    activeSessionId = null;
                 }
-                OpenAiRealtimeAsrEngine.this.webSocket = null;
-                pendingPcm.clear();
-                awaitingFinalAfterStop.set(false);
-                mainHandler.removeCallbacks(stopCloseRunnable);
-                resetSegmentState();
-                sessionReady.set(false);
-                if (isListening.get()) {
-                    emitError(sessionId, response != null ? response.code() : 500,
-                            "OpenAI realtime connection failed");
-                }
-                activeSessionId = null;
-                RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "websocket-failure");
             }
+            postSessionEnded(sessionId, "websocket-failure");
         }
     }
 }

@@ -59,7 +59,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     // ============================================================
 
     private static ReactApplicationContext reactContext;
-    private static RnJavaConnectorModule moduleInstance;
+    private static volatile RnJavaConnectorModule moduleInstance;
 
     // ============================================================
     // Engines
@@ -75,6 +75,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private volatile boolean moduleInvalidated = false;
     private volatile boolean asrRecognitionActive;
     private String activeSessionId;
+    private final AsrEventDispatcher asrEventDispatcher = new AsrEventDispatcher();
 
     // ============================================================
     // Permissions
@@ -215,6 +216,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void init(Promise p) {
         Log.i("RnJavaConnector", "JS -> init()");
+        asrEventDispatcher.reopen();
         p.resolve(nativeInit());
     }
 
@@ -230,6 +232,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
             nativeShutdown();
         }
+        asrEventDispatcher.shutdownAndAwait(2000);
         p.resolve(null);
     }
 
@@ -565,9 +568,22 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     // Deliver results with identity captured by the originating engine session.
     public static void onNativeResult(String engineId, String sessionId, String type,
                                       String text, boolean isError, int errorCode) {
+        RnJavaConnectorModule module = moduleInstance;
+        if (module == null) return;
+        module.asrEventDispatcher.dispatch(() -> module.emitNativeResult(
+                engineId, sessionId, type, text, isError, errorCode));
+    }
 
-        if (reactContext == null) return;
+    public static void onAsrSessionEnded(String engineId, String sessionId, String reason) {
+        RnJavaConnectorModule module = moduleInstance;
+        if (module == null) return;
+        module.asrEventDispatcher.dispatch(() -> module.deliverSessionEnded(engineId, sessionId, reason));
+    }
 
+    private void emitNativeResult(String engineId, String sessionId, String type,
+                                  String text, boolean isError, int errorCode) {
+        ReactApplicationContext context = getReactApplicationContext();
+        if (context == null) return;
         try {
             JSONObject payload = new JSONObject();
             payload.put("engineId", engineId);
@@ -576,42 +592,42 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             payload.put("text", text);
             payload.put("isError", isError);
             if (isError) payload.put("errorCode", errorCode);
-            reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+            context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
                     .emit("SpeechResult", payload.toString());
         } catch (JSONException e) {
             Log.e("RnJavaConnector", "Failed to serialize ASR result", e);
         }
     }
 
-    public static void onAsrSessionEnded(String engineId, String sessionId, String reason) {
-        RnJavaConnectorModule module = moduleInstance;
-        if (module != null) {
-            synchronized (module.audioLock) {
-                if (sessionId.equals(module.activeSessionId) && module.currentEngine != null
-                        && engineId.equals(module.currentEngine.getId())) {
-                    module.audioCaptureManager.disableAudioForwarding(() -> module.asrRecognitionActive = false);
-                    module.asrRecognitionActive = false;
-                    module.activeSessionId = null;
-                }
+    private void deliverSessionEnded(String engineId, String sessionId, String reason) {
+        synchronized (audioLock) {
+            if (sessionId.equals(activeSessionId) && currentEngine != null
+                    && engineId.equals(currentEngine.getId())) {
+                audioCaptureManager.disableAudioForwarding(() -> asrRecognitionActive = false);
+                asrRecognitionActive = false;
+                activeSessionId = null;
             }
         }
-        if (reactContext == null) return;
+        ReactApplicationContext context = getReactApplicationContext();
+        if (context == null) return;
         WritableMap payload = Arguments.createMap();
         payload.putString("engineId", engineId);
         payload.putString("sessionId", sessionId);
         payload.putString("reason", reason);
-        reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
                 .emit("AsrSessionEnded", payload);
     }
 
     @Override
     public void invalidate() {
         moduleInvalidated = true;
+        boolean deferDispatcherCleanup = false;
         synchronized (audioLock) {
             stopCurrentEngineOnce();
             if (audioCaptureManager.stopAudioCapture()) {
                 if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
             } else {
+                deferDispatcherCleanup = true;
                 Log.e("RnJavaConnector", "invalidate(): reader still active; deferring engine shutdown until capture cleanup");
                 new Thread(() -> {
                     if (audioCaptureManager.awaitStopped()) {
@@ -619,11 +635,22 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                             if (currentEngine != null) { currentEngine.shutdown(); currentEngine = null; }
                             nativeShutdown();
                         }
+                        asrEventDispatcher.shutdownAndAwait(2000);
+                        clearModuleInstance();
                     }
                 }, "AudioCaptureInvalidateCleanup").start();
             }
         }
+        if (!deferDispatcherCleanup) {
+            asrEventDispatcher.shutdownAndAwait(2000);
+            clearModuleInstance();
+        }
         if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
         super.invalidate();
+    }
+
+    private void clearModuleInstance() {
+        if (moduleInstance == this) moduleInstance = null;
+        if (reactContext == getReactApplicationContext()) reactContext = null;
     }
 }

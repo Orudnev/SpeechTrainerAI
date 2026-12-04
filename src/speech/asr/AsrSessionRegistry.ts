@@ -17,10 +17,6 @@ export class AsrSessionRegistry {
   private activeSession: AsrSession | null = null;
 
   register(engineId: AsrEngineId, sessionId: string): AsrSession {
-    for (const session of this.sessions.values()) {
-      if (session.state === "draining") this.markStopped(session.engineId, session.sessionId);
-    }
-
     const existing = this.sessions.get(sessionId);
     if (existing && existing.state !== "stopped") {
       throw new Error(`ASR sessionId is already registered: ${sessionId}`);
