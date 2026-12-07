@@ -33,7 +33,35 @@ public class AsrShutdownCoordinatorTest {
         coordinator.terminal("training");
         Set<String> unfinished = coordinator.forceTerminalForRemaining();
         assertEquals(Collections.singleton("command"), unfinished);
+        assertTrue(coordinator.isSessionWaitComplete());
+        assertFalse(coordinator.isReady());
+        assertTrue(coordinator.terminal("command"));
+        assertFalse(coordinator.terminal("command"));
         assertTrue(coordinator.isReady());
         assertTrue(coordinator.claimCleanup());
+    }
+
+    @Test
+    public void initializationIsBlockedUntilShutdownAndDispatcherHaveFullyCompleted() {
+        AsrShutdownCoordinator coordinator = new AsrShutdownCoordinator();
+        assertTrue(coordinator.canInitialize());
+        coordinator.begin(Collections.emptyList());
+        assertFalse(coordinator.canInitialize());
+        assertTrue(coordinator.claimCleanup());
+        assertFalse(coordinator.canInitialize());
+        coordinator.complete();
+        assertTrue(coordinator.canInitialize());
+        coordinator.reset();
+        assertTrue(coordinator.canInitialize());
+    }
+
+    @Test
+    public void createdActionDoesNotDecrementActiveStopCallAccounting() {
+        AsrShutdownCoordinator coordinator = new AsrShutdownCoordinator();
+        coordinator.stopCallStarted(); // ACTIVE runtime has invoked engine.stop().
+        coordinator.stopCallFinished(false); // CREATED runtime only queues terminal delivery.
+        assertFalse(coordinator.areStopCallsFinished());
+        coordinator.stopCallFinished(true);
+        assertTrue(coordinator.areStopCallsFinished());
     }
 }

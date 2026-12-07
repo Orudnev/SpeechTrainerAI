@@ -48,4 +48,24 @@ final class AsrEventDispatcher {
             Thread.currentThread().interrupt();
         }
     }
+
+    /** Gracefully closes after every queued event runs; intended for the shutdown worker. */
+    void shutdownAndDrain() {
+        ExecutorService toStop;
+        synchronized (lock) {
+            toStop = executor;
+            executor = null;
+        }
+        if (toStop == null) return;
+        toStop.shutdown();
+        boolean interrupted = false;
+        while (true) {
+            try {
+                if (toStop.awaitTermination(1, TimeUnit.DAYS)) break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
 }
