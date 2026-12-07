@@ -60,7 +60,8 @@ final class AsrSessionRuntimeRegistry {
 
     synchronized boolean activate(Runtime runtime) {
         if (runtime == null || bySessionId.get(runtime.sessionId) != runtime
-                || runtime.state != State.CREATED || activeByRole.containsKey(runtime.role)) return false;
+                || runtime.state != State.CREATED || activeByRole.containsKey(runtime.role)
+                || hasLiveRuntimeForEngineInstance(runtime.engine, runtime)) return false;
         runtime.state = State.ACTIVE;
         activeByRole.put(runtime.role, runtime);
         return true;
@@ -89,6 +90,13 @@ final class AsrSessionRuntimeRegistry {
     synchronized boolean hasLiveRuntimeForEngine(String engineId) {
         for (Runtime runtime : bySessionId.values()) {
             if (runtime.engineId.equals(engineId)) return true;
+        }
+        return false;
+    }
+
+    synchronized boolean hasLiveRuntimeForEngineInstance(AsrEngine engine, Runtime except) {
+        for (Runtime runtime : bySessionId.values()) {
+            if (runtime != except && runtime.engine == engine && runtime.state != State.STOPPED) return true;
         }
         return false;
     }

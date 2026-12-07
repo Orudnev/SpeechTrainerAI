@@ -70,4 +70,33 @@ public class AsrSessionRuntimeRegistryTest {
         assertNull(registry.get("openai-en", "old"));
         assertEquals(2, registry.snapshot().size());
     }
+
+    @Test
+    public void sameEngineInstanceIsBusyAcrossActiveAndDrainingRolesButDifferentInstanceIsAllowed() {
+        AsrSessionRuntimeRegistry registry = new AsrSessionRuntimeRegistry();
+        TestEngine shared = new TestEngine("openai-en");
+        AsrSessionRuntimeRegistry.Runtime training = registry.create("openai-en", "t1",
+                AsrSessionRuntimeRegistry.Role.TRAINING, shared);
+        assertTrue(registry.activate(training));
+        assertFalse(registry.hasLiveRuntimeForEngineInstance(shared, training));
+
+        assertTrue(registry.beginDraining(training));
+        AsrSessionRuntimeRegistry.Runtime commandSameEngine = registry.create("openai-en", "c1",
+                AsrSessionRuntimeRegistry.Role.COMMAND, shared);
+        assertTrue(registry.hasLiveRuntimeForEngineInstance(commandSameEngine.engine, commandSameEngine));
+        assertFalse(registry.activate(commandSameEngine));
+        assertTrue(registry.markStopped(commandSameEngine));
+
+        assertTrue(registry.markStopped(training));
+        assertFalse(registry.hasLiveRuntimeForEngineInstance(shared, null));
+        AsrSessionRuntimeRegistry.Runtime restarted = registry.create("openai-en", "c2",
+                AsrSessionRuntimeRegistry.Role.COMMAND, shared);
+        assertTrue(registry.activate(restarted));
+
+        TestEngine otherInstance = new TestEngine("openai-en");
+        AsrSessionRuntimeRegistry.Runtime trainingOtherEngine = registry.create("openai-en", "t2",
+                AsrSessionRuntimeRegistry.Role.TRAINING, otherInstance);
+        assertTrue(registry.activate(trainingOtherEngine));
+        assertFalse(registry.hasLiveRuntimeForEngineInstance(otherInstance, trainingOtherEngine));
+    }
 }

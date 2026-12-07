@@ -28,6 +28,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -77,6 +79,13 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private final Map<String, String> modelPathsByEngine = new HashMap<>();
     private final AsrSessionRuntimeRegistry sessionRuntimes = new AsrSessionRuntimeRegistry();
     private final Handler sessionLifecycleHandler = new Handler(Looper.getMainLooper());
+    private final AsrShutdownCoordinator shutdownCoordinator = new AsrShutdownCoordinator();
+    private final List<Promise> shutdownPromises = new ArrayList<>();
+    private boolean shuttingDown = false;
+    private boolean shutdownCaptureStopped = false;
+    private boolean shutdownStopCallsFinished = false;
+    private int stopCallsInFlight = 0;
+    private static final long SHUTDOWN_DEADLINE_MS = 7000L;
 
     // Audio capture owns its own lifecycle and forwards PCM only when ASR is active.
     private AudioCaptureManager audioCaptureManager;
@@ -226,6 +235,14 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void init(Promise p) {
         Log.i("RnJavaConnector", "JS -> init()");
+        synchronized (audioLock) {
+            if (shutdownCoordinator.isCompleted() && !moduleInvalidated) {
+                shutdownCoordinator.reset();
+                shuttingDown = false;
+                shutdownCaptureStopped = false;
+                shutdownStopCallsFinished = false;
+            }
+        }
         asrEventDispatcher.reopen();
         p.resolve(nativeInit());
     }
@@ -233,17 +250,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void shutdown(Promise p) {
         Log.i("RnJavaConnector", "JS -> shutdown()");
-        synchronized (audioLock) {
-            stopAllSessionsLocked();
-            if (!audioCaptureManager.stopAudioCapture()) {
-                p.reject("AUDIO_STOP_TIMEOUT", "Audio reader is still active; shutdown was not completed");
-                return;
-            }
-            shutdownAllEnginesLocked();
-            nativeShutdown();
-        }
-        asrEventDispatcher.shutdownAndAwait(2000);
-        p.resolve(null);
+        beginShutdown(p, false);
     }
 
     @ReactMethod
@@ -281,6 +288,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void loadModel(String path, Promise p) {
         synchronized (audioLock) {
+            if (shuttingDown || moduleInvalidated) { p.reject("MODULE_SHUTTING_DOWN", "Module is shutting down"); return; }
             if (currentEngine == null) {
                 p.reject("ENGINE_NOT_FOUND", "Select an engine before loading its model");
                 return;
@@ -292,6 +300,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void loadModelForEngine(String engineId, String path, Promise p) {
         synchronized (audioLock) {
+            if (shuttingDown || moduleInvalidated) { p.reject("MODULE_SHUTTING_DOWN", "Module is shutting down"); return; }
             AsrEngine engine = asrManager.getEngine(engineId);
             if (engine == null) {
                 p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId);
@@ -425,7 +434,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod public void startAudioCapture(Promise p) {
         synchronized (audioLock) {
             try {
-                if (moduleInvalidated) throw new IllegalStateException("Module invalidated");
+                if (moduleInvalidated || shuttingDown) throw new IllegalStateException("Module is shutting down");
                 if (hasLiveAndroidRecognizerRuntime()) {
                     throw new IllegalStateException("Android SpeechRecognizer owns the microphone");
                 }
@@ -452,7 +461,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         AsrEngine next = asrManager.getEngine(engineId);
         if (next == null) { p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId); return; }
         synchronized (audioLock) {
-            if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
+            if (moduleInvalidated || shuttingDown) { p.reject("MODULE_SHUTTING_DOWN", "Module is shutting down"); return; }
             if (currentEngine == next) { p.resolve(true); return; }
             if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
                 p.reject("VOSK_SINGLETON_BUSY", "The native Vosk singleton is already used by another session");
@@ -480,7 +489,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
             AsrEngine engine = asrManager.getEngine(engineId);
-            if (moduleInvalidated || role == null || engine == null || !initializedEngineIds.contains(engineId)) {
+            if (moduleInvalidated || shuttingDown || role == null || engine == null || !initializedEngineIds.contains(engineId)) {
                 p.reject("SESSION_CREATE_FAILED", "Engine must be prepared and sessionRole must be training or command");
                 return;
             }
@@ -495,7 +504,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     @ReactMethod public void startRecognition(String engineId, String sessionId, String sessionRole, Promise p) {
         synchronized (audioLock) {
-            if (moduleInvalidated) { p.reject("MODULE_INVALIDATED", "Module invalidated"); return; }
+            if (moduleInvalidated || shuttingDown) { p.reject("MODULE_SHUTTING_DOWN", "Module is shutting down"); return; }
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
             AsrSessionRuntimeRegistry.Runtime runtime = role == null
                     ? null : sessionRuntimes.get(engineId, sessionId, role);
@@ -511,8 +520,8 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 p.reject("ROLE_SESSION_ACTIVE", "The role already has an active ASR session");
                 return;
             }
-            if (hasActiveRuntimeForEngine(engineId)) {
-                p.reject("ENGINE_SESSION_ACTIVE", "This engine instance already has an active session");
+            if (sessionRuntimes.hasLiveRuntimeForEngineInstance(runtime.engine, runtime)) {
+                p.reject("ENGINE_SESSION_BUSY", "This ASR engine instance still has an unfinished session");
                 return;
             }
             if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
@@ -562,38 +571,55 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod public void stopRecognition(String engineId, Promise p) {
+        Runnable stopAction = null;
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.getActive(
                     AsrSessionRuntimeRegistry.Role.TRAINING);
             if (runtime == null || !runtime.engineId.equals(engineId)) {
                 runtime = findActiveRuntimeForEngine(engineId);
             }
-            if (runtime != null) stopRuntimeLocked(runtime);
+            if (runtime != null) stopAction = beginStopRuntimeLocked(runtime);
         }
-        p.resolve(null);
+        runStopAction(stopAction, p);
     }
 
     @ReactMethod public void stopRecognitionSession(String engineId, String sessionId, String sessionRole, Promise p) {
+        Runnable stopAction = null;
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
             AsrSessionRuntimeRegistry.Runtime runtime = role == null
                     ? null : sessionRuntimes.get(engineId, sessionId, role);
-            if (runtime != null) stopRuntimeLocked(runtime);
+            if (runtime != null) stopAction = beginStopRuntimeLocked(runtime);
         }
-        p.resolve(null);
+        runStopAction(stopAction, p);
     }
 
-    private void stopRuntimeLocked(AsrSessionRuntimeRegistry.Runtime runtime) {
+    private void runStopAction(Runnable stopAction, Promise promise) {
+        if (stopAction == null) { promise.resolve(null); return; }
+        new Thread(() -> {
+            try { stopAction.run(); promise.resolve(null); }
+            catch (RuntimeException e) { promise.reject("STOP_FAILED", e); }
+            finally { onStopActionFinished(); }
+        }, "AsrSessionStop").start();
+    }
+
+    /** Called with audioLock held; only state changes happen here. */
+    private Runnable beginStopRuntimeLocked(AsrSessionRuntimeRegistry.Runtime runtime) {
         if (runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
-            onAsrSessionEnded(runtime.engineId, runtime.sessionId, "stopped-before-start");
-            return;
+            return () -> onAsrSessionEnded(runtime.engineId, runtime.sessionId, "stopped-before-start");
         }
-        if (!sessionRuntimes.beginDraining(runtime)) return;
+        if (!sessionRuntimes.beginDraining(runtime)) return null;
         stopForwardingForSessionLocked(runtime.sessionId);
         runtime.terminalTimeout = () -> onAsrSessionEnded(runtime.engineId, runtime.sessionId, "terminal-timeout");
         sessionLifecycleHandler.postDelayed(runtime.terminalTimeout, 3000L);
-        try { runtime.engine.stopRecognition(runtime.sessionId); }
-        catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop failed", e); }
+        stopCallsInFlight++;
+        return () -> {
+            try { runtime.engine.stopRecognition(runtime.sessionId); }
+            catch (RuntimeException e) {
+                Log.w("RnJavaConnector", "ASR stop failed", e);
+                onAsrSessionEnded(runtime.engineId, runtime.sessionId, "stop-failed");
+            }
+        };
     }
 
     private void stopForwardingForSessionLocked(String sessionId) {
@@ -655,33 +681,137 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         return false;
     }
 
-    private void stopAllSessionsLocked() {
-        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
-            if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
-                    || runtime.state == AsrSessionRuntimeRegistry.State.CREATED) stopRuntimeLocked(runtime);
+    private void beginShutdown(Promise promise, boolean fromInvalidate) {
+        List<Runnable> stopActions = new ArrayList<>();
+        boolean alreadyComplete = false;
+        synchronized (audioLock) {
+            if (fromInvalidate) moduleInvalidated = true;
+            if (shutdownCoordinator.isCompleted()) {
+                alreadyComplete = true;
+            } else {
+                if (promise != null) shutdownPromises.add(promise);
+                if (shuttingDown) return;
+                shuttingDown = true;
+                audioCaptureManager.disableAudioForwarding(() -> forwardingSessionId = null);
+                List<AsrSessionRuntimeRegistry.Runtime> runtimes = sessionRuntimes.snapshot();
+                List<String> sessionIds = new ArrayList<>();
+                for (AsrSessionRuntimeRegistry.Runtime runtime : runtimes) sessionIds.add(runtime.sessionId);
+                shutdownCoordinator.begin(sessionIds);
+                for (AsrSessionRuntimeRegistry.Runtime runtime : runtimes) {
+                    if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                            || runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
+                        Runnable action = beginStopRuntimeLocked(runtime);
+                        if (action != null) stopActions.add(action);
+                    }
+                }
+                sessionLifecycleHandler.postDelayed(this::forceShutdownTimeout, SHUTDOWN_DEADLINE_MS);
+            }
         }
+        if (alreadyComplete) {
+            if (promise != null) promise.resolve(null);
+            if (fromInvalidate) clearModuleInstance();
+            return;
+        }
+
+        new Thread(() -> {
+            for (Runnable stopAction : stopActions) {
+                try { stopAction.run(); }
+                catch (RuntimeException e) { Log.w("RnJavaConnector", "ASR stop request failed during shutdown", e); }
+                finally { onStopActionFinished(); }
+            }
+            synchronized (audioLock) { shutdownStopCallsFinished = stopCallsInFlight == 0; }
+            maybeFinalizeShutdown();
+        }, "AsrShutdownStopRequests").start();
+
+        new Thread(() -> {
+            boolean stopped = audioCaptureManager.stopAudioCapture();
+            if (!stopped) stopped = audioCaptureManager.awaitStopped();
+            if (!stopped) Log.e("RnJavaConnector", "Audio capture did not report stopped during shutdown");
+            synchronized (audioLock) { shutdownCaptureStopped = stopped; }
+            maybeFinalizeShutdown();
+        }, "AsrShutdownCapture").start();
     }
 
-    private void shutdownAllEnginesLocked() {
+    private void onStopActionFinished() {
+        synchronized (audioLock) {
+            if (stopCallsInFlight > 0) stopCallsInFlight--;
+            if (shuttingDown && stopCallsInFlight == 0) shutdownStopCallsFinished = true;
+        }
+        maybeFinalizeShutdown();
+    }
+
+    private void forceShutdownTimeout() {
+        List<AsrSessionRuntimeRegistry.Runtime> remaining = sessionRuntimes.snapshot();
+        Log.w("RnJavaConnector", "ASR shutdown deadline expired; forcing terminal delivery for " + remaining.size() + " sessions");
+        for (AsrSessionRuntimeRegistry.Runtime runtime : remaining) {
+            onAsrSessionEnded(runtime.engineId, runtime.sessionId, "shutdown-timeout");
+        }
+        // Capture stop disables forwarding before it can return false. These flags
+        // bound shutdown even if a platform engine or reader fails to signal completion.
+        synchronized (audioLock) {
+            shutdownStopCallsFinished = true;
+            shutdownCaptureStopped = true;
+        }
+        maybeFinalizeShutdown();
+    }
+
+    private void maybeFinalizeShutdown() {
+        synchronized (audioLock) {
+            if (!shutdownCaptureStopped || !shutdownStopCallsFinished || !shutdownCoordinator.claimCleanup()) return;
+            sessionLifecycleHandler.removeCallbacksAndMessages(null);
+        }
+        new Thread(() -> {
+            boolean nativeShutdownWasCalled = false;
+            try {
+                nativeShutdownWasCalled = shutdownAllEngines();
+                if (!nativeShutdownWasCalled) nativeShutdown();
+            } catch (RuntimeException e) {
+                Log.e("RnJavaConnector", "Engine shutdown failed", e);
+                if (!nativeShutdownWasCalled) nativeShutdown();
+            } finally {
+                for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+                    if (runtime.terminalTimeout != null) sessionLifecycleHandler.removeCallbacks(runtime.terminalTimeout);
+                    sessionRuntimes.markStopped(runtime);
+                }
+                synchronized (audioLock) {
+                    shutdownCoordinator.complete();
+                    forwardingSessionId = null;
+                    currentEngine = null;
+                    shutdownStopCallsFinished = false;
+                    shutdownCaptureStopped = false;
+                }
+                asrEventDispatcher.shutdownAndAwait(2000);
+                List<Promise> completedPromises;
+                synchronized (audioLock) {
+                    completedPromises = new ArrayList<>(shutdownPromises);
+                    shutdownPromises.clear();
+                }
+                for (Promise pending : completedPromises) pending.resolve(null);
+                if (moduleInvalidated) clearModuleInstance();
+            }
+        }, "AsrShutdownCleanup").start();
+    }
+
+    /** @return true when the Vosk engine has already performed nativeShutdown(). */
+    private boolean shutdownAllEngines() {
         boolean voskShutdown = false;
         for (String engineId : new String[]{"vosk-en", "vosk-ru", "openai-en", "openai-ru", "android-en", "android-ru"}) {
             AsrEngine engine = asrManager.getEngine(engineId);
             if (engine == null) continue;
             if (engineId.startsWith("vosk-")) {
-                if (!voskShutdown) engine.shutdown();
+                if (!voskShutdown) {
+                    try { engine.shutdown(); }
+                    catch (RuntimeException e) { Log.e("RnJavaConnector", "Vosk shutdown failed", e); }
+                }
                 voskShutdown = true;
             } else {
-                engine.shutdown();
+                try { engine.shutdown(); }
+                catch (RuntimeException e) { Log.e("RnJavaConnector", "Engine shutdown failed: " + engineId, e); }
             }
         }
         initializedEngineIds.clear();
         modelPathsByEngine.clear();
-        currentEngine = null;
-        forwardingSessionId = null;
-        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
-            sessionLifecycleHandler.removeCallbacks(runtime.terminalTimeout);
-            sessionRuntimes.markStopped(runtime);
-        }
+        return voskShutdown;
     }
 
     private void emitAudioCaptureError(String engineId, String sessionId, String code, String message) {
@@ -749,9 +879,8 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         if (module == null) return;
         AsrSessionRuntimeRegistry.Runtime runtime = module.sessionRuntimes.get(engineId, sessionId);
         if (runtime == null) return;
-        String role = runtime.role.wireValue;
         module.asrEventDispatcher.dispatch(() -> module.emitNativeResult(
-                engineId, sessionId, role, type, text, isError, errorCode));
+                runtime, type, text, isError, errorCode));
     }
 
     public static void onAsrSessionEnded(String engineId, String sessionId, String reason) {
@@ -762,15 +891,17 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         module.asrEventDispatcher.dispatch(() -> module.deliverSessionEnded(runtime, reason));
     }
 
-    private void emitNativeResult(String engineId, String sessionId, String sessionRole, String type,
+    private void emitNativeResult(AsrSessionRuntimeRegistry.Runtime runtime, String type,
                                   String text, boolean isError, int errorCode) {
+        if (sessionRuntimes.get(runtime.engineId, runtime.sessionId) != runtime
+                || runtime.state == AsrSessionRuntimeRegistry.State.STOPPED) return;
         ReactApplicationContext context = getReactApplicationContext();
         if (context == null) return;
         try {
             JSONObject payload = new JSONObject();
-            payload.put("engineId", engineId);
-            payload.put("sessionId", sessionId);
-            payload.put("sessionRole", sessionRole);
+            payload.put("engineId", runtime.engineId);
+            payload.put("sessionId", runtime.sessionId);
+            payload.put("sessionRole", runtime.role.wireValue);
             payload.put("type", type);
             payload.put("text", text);
             payload.put("isError", isError);
@@ -795,44 +926,21 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             sessionRuntimes.markStopped(runtime);
         }
         ReactApplicationContext context = getReactApplicationContext();
-        if (context == null) return;
-        WritableMap payload = Arguments.createMap();
-        payload.putString("engineId", runtime.engineId);
-        payload.putString("sessionId", runtime.sessionId);
-        payload.putString("sessionRole", runtime.role.wireValue);
-        payload.putString("reason", reason);
-        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                .emit("AsrSessionEnded", payload);
+        if (context != null) {
+            WritableMap payload = Arguments.createMap();
+            payload.putString("engineId", runtime.engineId);
+            payload.putString("sessionId", runtime.sessionId);
+            payload.putString("sessionRole", runtime.role.wireValue);
+            payload.putString("reason", reason);
+            context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                    .emit("AsrSessionEnded", payload);
+        }
+        if (shutdownCoordinator.terminal(runtime.sessionId)) maybeFinalizeShutdown();
     }
 
     @Override
     public void invalidate() {
-        moduleInvalidated = true;
-        boolean deferDispatcherCleanup = false;
-        synchronized (audioLock) {
-            stopAllSessionsLocked();
-            if (audioCaptureManager.stopAudioCapture()) {
-                shutdownAllEnginesLocked();
-                nativeShutdown();
-            } else {
-                deferDispatcherCleanup = true;
-                Log.e("RnJavaConnector", "invalidate(): reader still active; deferring engine shutdown until capture cleanup");
-                new Thread(() -> {
-                    if (audioCaptureManager.awaitStopped()) {
-                        synchronized (audioLock) {
-                            shutdownAllEnginesLocked();
-                            nativeShutdown();
-                        }
-                        asrEventDispatcher.shutdownAndAwait(2000);
-                        clearModuleInstance();
-                    }
-                }, "AudioCaptureInvalidateCleanup").start();
-            }
-        }
-        if (!deferDispatcherCleanup) {
-            asrEventDispatcher.shutdownAndAwait(2000);
-            clearModuleInstance();
-        }
+        beginShutdown(null, true);
         if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
         super.invalidate();
     }
