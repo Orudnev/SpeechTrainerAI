@@ -869,19 +869,24 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     private void emitAudioCaptureError(String engineId, String sessionId, String code, String message) {
-        ReactApplicationContext context = getReactApplicationContext();
-        if (context == null) return;
         AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.get(engineId, sessionId);
-        if (runtime == null || runtime.lifecycleGeneration != lifecycleGeneration
-                || runtime.state == AsrSessionRuntimeRegistry.State.STOPPED) return;
-        WritableMap payload = Arguments.createMap();
-        if (engineId != null) payload.putString("engineId", engineId);
-        if (sessionId != null) payload.putString("sessionId", sessionId);
-        if (runtime != null) payload.putString("sessionRole", runtime.role.wireValue);
-        payload.putString("code", code);
-        payload.putString("message", message);
-        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                .emit("AudioCaptureError", payload);
+        if (runtime == null) return;
+        AsrLifecycleEventDelivery.deliver(lifecycleLock, runtime.lifecycleGeneration,
+                () -> lifecycleGeneration,
+                () -> sessionRuntimes.get(engineId, sessionId) == runtime
+                        && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED,
+                () -> {
+                    ReactApplicationContext context = getReactApplicationContext();
+                    if (context == null) return;
+                    WritableMap payload = Arguments.createMap();
+                    payload.putString("engineId", runtime.engineId);
+                    payload.putString("sessionId", runtime.sessionId);
+                    payload.putString("sessionRole", runtime.role.wireValue);
+                    payload.putString("code", code);
+                    payload.putString("message", message);
+                    context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                            .emit("AudioCaptureError", payload);
+                });
     }
 
     // ============================================================
@@ -955,51 +960,56 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     private void emitNativeResult(AsrSessionRuntimeRegistry.Runtime runtime, String type,
                                   String text, boolean isError, int errorCode) {
-        if (runtime.lifecycleGeneration != lifecycleGeneration
-                || sessionRuntimes.get(runtime.engineId, runtime.sessionId) != runtime
-                || runtime.state == AsrSessionRuntimeRegistry.State.STOPPED) return;
-        ReactApplicationContext context = getReactApplicationContext();
-        if (context == null) return;
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("engineId", runtime.engineId);
-            payload.put("sessionId", runtime.sessionId);
-            payload.put("sessionRole", runtime.role.wireValue);
-            payload.put("type", type);
-            payload.put("text", text);
-            payload.put("isError", isError);
-            if (isError) payload.put("errorCode", errorCode);
-            context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                    .emit("SpeechResult", payload.toString());
-        } catch (JSONException e) {
-            Log.e("RnJavaConnector", "Failed to serialize ASR result", e);
-        }
+        AsrLifecycleEventDelivery.deliver(lifecycleLock, runtime.lifecycleGeneration,
+                () -> lifecycleGeneration,
+                () -> sessionRuntimes.get(runtime.engineId, runtime.sessionId) == runtime
+                        && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED,
+                () -> {
+                    ReactApplicationContext context = getReactApplicationContext();
+                    if (context == null) return;
+                    try {
+                        JSONObject payload = new JSONObject();
+                        payload.put("engineId", runtime.engineId);
+                        payload.put("sessionId", runtime.sessionId);
+                        payload.put("sessionRole", runtime.role.wireValue);
+                        payload.put("type", type);
+                        payload.put("text", text);
+                        payload.put("isError", isError);
+                        if (isError) payload.put("errorCode", errorCode);
+                        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                                .emit("SpeechResult", payload.toString());
+                    } catch (JSONException e) {
+                        Log.e("RnJavaConnector", "Failed to serialize ASR result", e);
+                    }
+                });
     }
 
     private void deliverSessionEnded(AsrSessionRuntimeRegistry.Runtime runtime, String reason) {
-        if (runtime.lifecycleGeneration != lifecycleGeneration) return;
-        AsrSessionRuntimeRegistry.Runtime exact = sessionRuntimes.get(runtime.engineId, runtime.sessionId);
-        if (exact == runtime && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED) {
-            synchronized (audioLock) {
+        boolean delivered = AsrLifecycleEventDelivery.deliverTerminal(lifecycleLock, audioLock,
+                runtime.lifecycleGeneration, () -> lifecycleGeneration,
+                () -> sessionRuntimes.get(runtime.engineId, runtime.sessionId) == runtime
+                        && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED,
+                () -> {
                 if (forwardingSessionId != null && forwardingSessionId.equals(runtime.sessionId)) {
                     audioCaptureManager.disableAudioForwarding(() -> {
                         if (runtime.sessionId.equals(forwardingSessionId)) forwardingSessionId = null;
                     });
                 }
                 if (runtime.terminalTimeout != null) sessionLifecycleHandler.removeCallbacks(runtime.terminalTimeout);
-                sessionRuntimes.markStopped(runtime);
-            }
-            ReactApplicationContext context = getReactApplicationContext();
-            if (context != null) {
-                WritableMap payload = Arguments.createMap();
-                payload.putString("engineId", runtime.engineId);
-                payload.putString("sessionId", runtime.sessionId);
-                payload.putString("sessionRole", runtime.role.wireValue);
-                payload.putString("reason", reason);
-                context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                        .emit("AsrSessionEnded", payload);
-            }
-        }
+                    return sessionRuntimes.markStopped(runtime);
+                },
+                () -> {
+                    ReactApplicationContext context = getReactApplicationContext();
+                    if (context == null) return;
+                    WritableMap payload = Arguments.createMap();
+                    payload.putString("engineId", runtime.engineId);
+                    payload.putString("sessionId", runtime.sessionId);
+                    payload.putString("sessionRole", runtime.role.wireValue);
+                    payload.putString("reason", reason);
+                    context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                            .emit("AsrSessionEnded", payload);
+                });
+        if (!delivered) return;
         shutdownCoordinator.terminal(runtime.sessionId);
         maybeFinalizeShutdown();
     }
