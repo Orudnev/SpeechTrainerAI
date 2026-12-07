@@ -27,14 +27,16 @@ final class AsrSessionRuntimeRegistry {
         final String sessionId;
         final Role role;
         final AsrEngine engine;
+        final long lifecycleGeneration;
         volatile State state = State.CREATED;
         Runnable terminalTimeout;
 
-        Runtime(String engineId, String sessionId, Role role, AsrEngine engine) {
+        Runtime(String engineId, String sessionId, Role role, AsrEngine engine, long lifecycleGeneration) {
             this.engineId = engineId;
             this.sessionId = sessionId;
             this.role = role;
             this.engine = engine;
+            this.lifecycleGeneration = lifecycleGeneration;
         }
     }
 
@@ -42,8 +44,12 @@ final class AsrSessionRuntimeRegistry {
     private final EnumMap<Role, Runtime> activeByRole = new EnumMap<>(Role.class);
 
     synchronized Runtime create(String engineId, String sessionId, Role role, AsrEngine engine) {
+        return create(engineId, sessionId, role, engine, 0L);
+    }
+
+    synchronized Runtime create(String engineId, String sessionId, Role role, AsrEngine engine, long lifecycleGeneration) {
         if (bySessionId.containsKey(sessionId)) return null;
-        Runtime runtime = new Runtime(engineId, sessionId, role, engine);
+        Runtime runtime = new Runtime(engineId, sessionId, role, engine, lifecycleGeneration);
         bySessionId.put(sessionId, runtime);
         return runtime;
     }

@@ -34,11 +34,12 @@ public class AsrShutdownCoordinatorTest {
         Set<String> unfinished = coordinator.forceTerminalForRemaining();
         assertEquals(Collections.singleton("command"), unfinished);
         assertTrue(coordinator.isSessionWaitComplete());
-        assertFalse(coordinator.isReady());
+        assertTrue(coordinator.isReady());
+        assertTrue(coordinator.hasPendingForcedDeliveries());
+        assertTrue(coordinator.claimCleanup());
         assertTrue(coordinator.terminal("command"));
         assertFalse(coordinator.terminal("command"));
-        assertTrue(coordinator.isReady());
-        assertTrue(coordinator.claimCleanup());
+        assertFalse(coordinator.hasPendingForcedDeliveries());
     }
 
     @Test

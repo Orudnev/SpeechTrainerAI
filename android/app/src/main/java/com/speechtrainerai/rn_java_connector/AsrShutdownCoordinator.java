@@ -34,10 +34,12 @@ final class AsrShutdownCoordinator {
     }
 
     synchronized boolean isReady() {
-        return started && waitingForTerminal.isEmpty() && forcedTerminalDeliveryPending.isEmpty() && !completed;
+        return started && waitingForTerminal.isEmpty() && !completed;
     }
 
     synchronized boolean isSessionWaitComplete() { return started && waitingForTerminal.isEmpty(); }
+
+    synchronized boolean hasPendingForcedDeliveries() { return !forcedTerminalDeliveryPending.isEmpty(); }
 
     synchronized boolean canInitialize() { return !started || completed; }
 

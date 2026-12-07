@@ -10,6 +10,7 @@ final class AsrEventDispatcher {
     private static final AtomicInteger THREAD_NUMBER = new AtomicInteger();
     private final Object lock = new Object();
     private ExecutorService executor = newExecutor();
+    private ExecutorService closingExecutor;
 
     private static ExecutorService newExecutor() {
         return Executors.newSingleThreadExecutor(runnable -> {
@@ -27,45 +28,46 @@ final class AsrEventDispatcher {
         }
     }
 
-    void reopen() {
+    boolean reopen() {
         synchronized (lock) {
-            if (executor == null || executor.isShutdown()) executor = newExecutor();
+            if (executor != null && !executor.isShutdown()) return true;
+            if (closingExecutor != null && !closingExecutor.isTerminated()) return false;
+            closingExecutor = null;
+            executor = newExecutor();
+            return true;
         }
     }
 
     void shutdownAndAwait(long timeoutMs) {
-        ExecutorService toStop;
-        synchronized (lock) {
-            toStop = executor;
-            executor = null;
-        }
-        if (toStop == null) return;
-        toStop.shutdown();
-        try {
-            if (!toStop.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)) toStop.shutdownNow();
-        } catch (InterruptedException e) {
-            toStop.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
+        shutdownAndDrain(timeoutMs);
     }
 
-    /** Gracefully closes after every queued event runs; intended for the shutdown worker. */
-    void shutdownAndDrain() {
+    /** Drains accepted events for a bounded interval, then interrupts and retires the executor. */
+    boolean shutdownAndDrain(long timeoutMs) {
         ExecutorService toStop;
+        ExecutorService priorClosing;
         synchronized (lock) {
             toStop = executor;
             executor = null;
+            if (toStop != null) closingExecutor = toStop;
+            priorClosing = closingExecutor;
         }
-        if (toStop == null) return;
+        if (toStop == null) return priorClosing == null || priorClosing.isTerminated();
         toStop.shutdown();
-        boolean interrupted = false;
-        while (true) {
-            try {
-                if (toStop.awaitTermination(1, TimeUnit.DAYS)) break;
-            } catch (InterruptedException e) {
-                interrupted = true;
-            }
+        boolean terminated = false;
+        try {
+            terminated = toStop.awaitTermination(Math.max(0, timeoutMs), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
-        if (interrupted) Thread.currentThread().interrupt();
+        if (!terminated) toStop.shutdownNow();
+        synchronized (lock) {
+            if (terminated && closingExecutor == toStop) closingExecutor = null;
+        }
+        return terminated;
+    }
+
+    boolean isRetiredExecutorTerminated() {
+        synchronized (lock) { return closingExecutor == null || closingExecutor.isTerminated(); }
     }
 }

@@ -90,7 +90,9 @@ public class AsrEventDispatcherTest {
 
         assertEquals(Collections.singleton("session"), coordinator.forceTerminalForRemaining());
         assertTrue(coordinator.isSessionWaitComplete());
-        assertFalse(coordinator.isReady());
+        assertTrue(coordinator.isReady());
+        assertTrue(coordinator.hasPendingForcedDeliveries());
+        assertTrue(coordinator.claimCleanup());
         assertTrue(dispatcher.dispatch(() -> {
             delivered.add("forced-terminal-delivery");
             coordinator.terminal("session");
@@ -101,8 +103,8 @@ public class AsrEventDispatcherTest {
         assertTrue(terminalDelivered.await(1, TimeUnit.SECONDS));
         assertEquals(java.util.Arrays.asList("earlier-result", "queued-terminal", "forced-terminal-delivery"), delivered);
         assertFalse(coordinator.terminal("session"));
-        assertTrue(coordinator.isReady());
-        dispatcher.shutdownAndDrain();
+        assertFalse(coordinator.hasPendingForcedDeliveries());
+        assertTrue(dispatcher.shutdownAndDrain(1000));
     }
 
     @Test
@@ -122,7 +124,7 @@ public class AsrEventDispatcherTest {
         assertTrue(coordinator.claimCleanup());
 
         Thread cleanup = new Thread(() -> {
-            dispatcher.shutdownAndDrain();
+            assertTrue(dispatcher.shutdownAndDrain(1000));
             coordinator.complete();
             dispatcherClosed.countDown();
         });
@@ -138,6 +140,34 @@ public class AsrEventDispatcherTest {
         CountDownLatch reopenedDelivery = new CountDownLatch(1);
         assertTrue(dispatcher.dispatch(reopenedDelivery::countDown));
         assertTrue(reopenedDelivery.await(1, TimeUnit.SECONDS));
-        dispatcher.shutdownAndDrain();
+        assertTrue(dispatcher.shutdownAndDrain(1000));
+    }
+
+    @Test
+    public void stuckDispatcherIsBoundedAndCannotReopenUntilRetiredThreadStops() throws Exception {
+        AsrEventDispatcher dispatcher = new AsrEventDispatcher();
+        CountDownLatch taskStarted = new CountDownLatch(1);
+        CountDownLatch releaseTask = new CountDownLatch(1);
+        CountDownLatch taskFinished = new CountDownLatch(1);
+        dispatcher.dispatch(() -> {
+            taskStarted.countDown();
+            boolean released = false;
+            while (!released) {
+                try { releaseTask.await(); released = true; }
+                catch (InterruptedException ignored) { /* Simulate an uninterruptible emitter. */ }
+            }
+            taskFinished.countDown();
+        });
+        assertTrue(taskStarted.await(1, TimeUnit.SECONDS));
+
+        assertFalse(dispatcher.shutdownAndDrain(50));
+        assertFalse(dispatcher.reopen());
+        releaseTask.countDown();
+        assertTrue(taskFinished.await(1, TimeUnit.SECONDS));
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (!dispatcher.reopen() && System.nanoTime() < deadline) Thread.sleep(5);
+        assertTrue(dispatcher.dispatch(() -> { }));
+        assertTrue(dispatcher.shutdownAndDrain(1000));
     }
 }
