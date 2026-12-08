@@ -101,6 +101,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     // Audio capture owns its own lifecycle and forwards PCM only when ASR is active.
     private AudioCaptureManager audioCaptureManager;
+    private final PcmAudioRouter pcmAudioRouter = new PcmAudioRouter();
     private final Object audioLock = new Object();
     private volatile boolean moduleInvalidated = false;
     private volatile String forwardingSessionId;
@@ -131,14 +132,9 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         super(ctx);
         reactContext = ctx;
         moduleInstance = this;
-        // The capture manager has one route; each frame resolves to its exact session runtime.
-        audioCaptureManager = new AudioCaptureManager(ctx, (data, frames, engineId, sessionId) -> {
-            AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.get(engineId, sessionId);
-            if (runtime != null && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
-                    && runtime.engine.needsExternalAudio()) {
-                runtime.engine.pushAudio(data, frames, sessionId);
-            }
-        }, (engineId, sessionId) -> emitAudioCaptureError(engineId, sessionId,
+        // Capture reads once; the router shares an immutable copy across external ASR consumers.
+        audioCaptureManager = new AudioCaptureManager(ctx, (data, frames, engineId, sessionId) ->
+                pcmAudioRouter.offer(data, frames), (engineId, sessionId) -> emitAudioCaptureError(engineId, sessionId,
                         "AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"),
                 this::hasActiveForwardingRuntime);
 
@@ -580,6 +576,9 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
                 boolean ok = runtime.engine.startRecognition(sessionId);
                 if (ok && runtime.engine.needsExternalAudio()) {
+                    if (!pcmAudioRouter.register(engineId, sessionId, runtime.engine)) {
+                        throw new IllegalStateException("Failed to register PCM consumer for session " + sessionId);
+                    }
                     forwardingSessionId = sessionId;
                     audioCaptureManager.enableAudioForwarding(engineId, sessionId, () -> { });
                 }
@@ -645,6 +644,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         sessionLifecycleHandler.postDelayed(runtime.terminalTimeout, 3000L);
         shutdownCoordinator.stopCallStarted();
         return new StopAction(() -> {
+            if (runtime.engine.needsExternalAudio()
+                    && !pcmAudioRouter.drainAndRemove(runtime.engineId, runtime.sessionId)) {
+                throw new IllegalStateException("Interrupted while draining PCM consumer " + runtime.sessionId);
+            }
             try { runtime.engine.stopRecognition(runtime.sessionId); }
             catch (RuntimeException e) {
                 Log.w("RnJavaConnector", "ASR stop failed", e);
@@ -654,8 +657,15 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     private void stopForwardingForSessionLocked(String sessionId) {
-        if (!sessionId.equals(forwardingSessionId)) return;
-        audioCaptureManager.disableAudioForwarding(() -> forwardingSessionId = null);
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime.sessionId.equals(sessionId) && runtime.engine.needsExternalAudio()) {
+                pcmAudioRouter.beginDraining(runtime.engineId, runtime.sessionId);
+                break;
+            }
+        }
+        if (!hasAnyActiveExternalRuntime()) {
+            audioCaptureManager.disableAudioForwarding(() -> forwardingSessionId = null);
+        }
     }
 
     private AsrSessionRuntimeRegistry.Runtime findActiveRuntimeForEngine(String engineId) {
@@ -703,10 +713,18 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     private boolean hasActiveForwardingRuntime() {
-        String sessionId = forwardingSessionId;
-        if (sessionId == null) return false;
         for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
-            if (runtime.sessionId.equals(sessionId) && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+            if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                    && runtime.engine.needsExternalAudio()) return true;
+        }
+        return false;
+    }
+
+    private boolean hasAnyActiveExternalRuntime() { return hasActiveForwardingRuntime(); }
+
+    private boolean hasOtherActiveExternalRuntime(AsrSessionRuntimeRegistry.Runtime except) {
+        for (AsrSessionRuntimeRegistry.Runtime runtime : sessionRuntimes.snapshot()) {
+            if (runtime != except && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
                     && runtime.engine.needsExternalAudio()) return true;
         }
         return false;
@@ -990,7 +1008,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 () -> sessionRuntimes.get(runtime.engineId, runtime.sessionId) == runtime
                         && runtime.state != AsrSessionRuntimeRegistry.State.STOPPED,
                 () -> {
-                if (forwardingSessionId != null && forwardingSessionId.equals(runtime.sessionId)) {
+                if (runtime.engine.needsExternalAudio()) {
+                    pcmAudioRouter.beginDraining(runtime.engineId, runtime.sessionId);
+                }
+                if (runtime.engine.needsExternalAudio() && !hasOtherActiveExternalRuntime(runtime)) {
                     audioCaptureManager.disableAudioForwarding(() -> {
                         if (runtime.sessionId.equals(forwardingSessionId)) forwardingSessionId = null;
                     });

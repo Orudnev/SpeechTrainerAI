@@ -1,0 +1,134 @@
+package com.speechtrainerai.rn_java_connector;
+
+import com.speechtrainerai.asr.AsrEngine;
+import org.junit.Test;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import static org.junit.Assert.*;
+
+public class PcmAudioRouterTest {
+    private static final class FakeEngine implements AsrEngine {
+        final List<short[]> arrays = Collections.synchronizedList(new ArrayList<>());
+        final List<Integer> values = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch firstEntered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        volatile boolean block;
+        volatile boolean fail;
+        @Override public String getId() { return "fake"; }
+        @Override public boolean needsExternalAudio() { return true; }
+        @Override public boolean init() { return true; }
+        @Override public boolean loadModel(String path) { return true; }
+        @Override public boolean startRecognition(String sessionId) { return true; }
+        @Override public void pushAudio(short[] data, int frames, String sessionId) {
+            arrays.add(data); values.add((int) data[0]); firstEntered.countDown();
+            if (block) try { release.await(2, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            if (fail) throw new RuntimeException("expected");
+        }
+        @Override public void stopRecognition(String sessionId) { }
+        @Override public void shutdown() { }
+    }
+
+    private static void await(CountDownLatch latch) throws Exception { assertTrue(latch.await(2, TimeUnit.SECONDS)); }
+
+    @Test public void fansOutSameChunkAndKeepsQueuesIndependentWithDropOldest() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter(2);
+        FakeEngine slow = new FakeEngine(); slow.block = true;
+        FakeEngine other = new FakeEngine();
+        router.register("e1", "s1", slow); router.register("e2", "s2", other);
+        router.offer(new short[]{1}, 1); await(slow.firstEntered);
+        Thread.sleep(50); // allow the second worker to consume chunk 1
+        for (short n = 2; n <= 5; n++) router.offer(new short[]{n}, 1);
+        assertEquals(2, router.queuedChunks("e1", "s1"));
+        assertEquals(2, router.droppedChunks("e1", "s1"));
+        slow.release.countDown();
+        assertTrue(router.drainAndRemove("e1", "s1"));
+        assertTrue(router.drainAndRemove("e2", "s2"));
+        assertTrue(other.values.contains(1));
+        assertEquals(1, (int) slow.values.get(0));
+        assertEquals(4, (int) slow.values.get(1));
+        assertEquals(5, (int) slow.values.get(2));
+        assertSame(slow.arrays.get(0), other.arrays.get(0));
+    }
+
+    @Test public void drainingRejectsNewAudioAndDrainsAcceptedChunksBeforeReturning() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter(8);
+        FakeEngine engine = new FakeEngine(); engine.block = true;
+        router.register("e", "old", engine);
+        short[] input = new short[]{7};
+        router.offer(input, 1); await(engine.firstEntered);
+        assertTrue(router.drainAndRemove("e", "old"));
+        int count = engine.values.size();
+        router.offer(new short[]{8}, 1);
+        assertEquals(count, engine.values.size());
+        assertFalse(engine.arrays.isEmpty());
+        assertNotSame(input, engine.arrays.get(0));
+        assertTrue(router.register("e", "new", new FakeEngine()));
+        router.shutdown();
+    }
+
+    @Test public void consumerFailureDoesNotStopOtherWorker() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter();
+        FakeEngine failing = new FakeEngine(); failing.fail = true;
+        FakeEngine healthy = new FakeEngine();
+        router.register("e1", "s1", failing); router.register("e2", "s2", healthy);
+        router.offer(new short[]{4}, 1);
+        await(healthy.firstEntered);
+        assertTrue(router.drainAndRemove("e1", "s1"));
+        assertTrue(router.drainAndRemove("e2", "s2"));
+        assertEquals(1, healthy.values.size());
+    }
+
+    @Test public void drainingWaitsForCurrentAndQueuedChunksAndRejectsLaterChunks() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter(4);
+        FakeEngine engine = new FakeEngine(); engine.block = true;
+        router.register("e", "s", engine);
+        router.offer(new short[]{1}, 1); await(engine.firstEntered);
+        router.offer(new short[]{2}, 1);
+        router.beginDraining("e", "s");
+        router.offer(new short[]{3}, 1);
+        Thread stopper = new Thread(() -> router.drainAndRemove("e", "s"));
+        stopper.start();
+        Thread.sleep(50);
+        assertTrue(stopper.isAlive());
+        engine.release.countDown();
+        stopper.join(2000);
+        assertFalse(stopper.isAlive());
+        assertEquals(2, engine.values.size());
+        assertEquals(1, (int) engine.values.get(0));
+        assertEquals(2, (int) engine.values.get(1));
+    }
+
+    @Test public void oldSessionChunksCannotReachNewSessionWithSameEngineId() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter();
+        FakeEngine oldSession = new FakeEngine();
+        router.register("same-engine", "old-session", oldSession);
+        router.offer(new short[]{1}, 1);
+        await(oldSession.firstEntered);
+        assertTrue(router.drainAndRemove("same-engine", "old-session"));
+        FakeEngine newSession = new FakeEngine();
+        assertTrue(router.register("same-engine", "new-session", newSession));
+        router.offer(new short[]{2}, 1);
+        await(newSession.firstEntered);
+        assertTrue(router.drainAndRemove("same-engine", "new-session"));
+        assertEquals(Collections.singletonList(1), oldSession.values);
+        assertEquals(Collections.singletonList(2), newSession.values);
+    }
+
+    @Test public void shutdownJoinsAndRemovesEveryWorker() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter();
+        FakeEngine first = new FakeEngine(); first.block = true;
+        FakeEngine second = new FakeEngine(); second.block = true;
+        router.register("e1", "shutdown-one", first);
+        router.register("e2", "shutdown-two", second);
+        router.offer(new short[]{1}, 1);
+        await(first.firstEntered); await(second.firstEntered);
+        first.release.countDown(); second.release.countDown();
+        router.shutdown();
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            assertFalse(thread.getName().equals("AsrPcm-shutdown-one") || thread.getName().equals("AsrPcm-shutdown-two"));
+        }
+    }
+}
