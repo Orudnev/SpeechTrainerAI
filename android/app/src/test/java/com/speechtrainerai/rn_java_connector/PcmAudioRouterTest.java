@@ -62,14 +62,25 @@ public class PcmAudioRouterTest {
         router.offer(new short[]{6}, 1);
         java.util.concurrent.atomic.AtomicReference<PcmAudioRouter.DrainResult> result =
                 new java.util.concurrent.atomic.AtomicReference<>();
-        Thread stopper = new Thread(() -> result.set(router.drainAndRemove("e", "old")));
+        CountDownLatch drainStarted = new CountDownLatch(1);
+        CountDownLatch drainCompleted = new CountDownLatch(1);
+        Thread stopper = new Thread(() -> {
+            drainStarted.countDown();
+            result.set(router.drainAndRemove("e", "old"));
+            drainCompleted.countDown();
+        });
         stopper.start();
-        Thread.sleep(75);
-        assertTrue("drain should wait for the blocked pushAudio", stopper.isAlive());
-        assertEquals(1, engine.values.size());
-        engine.release.countDown();
-        stopper.join(2000);
-        assertFalse(stopper.isAlive());
+        await(drainStarted);
+        try {
+            assertFalse("drain must remain pending while pushAudio is blocked",
+                    drainCompleted.await(100, TimeUnit.MILLISECONDS));
+            assertEquals(1, engine.values.size());
+        } finally {
+            engine.release.countDown();
+        }
+        assertTrue("drain should finish after the accepted chunks are processed",
+                drainCompleted.await(2, TimeUnit.SECONDS));
+        stopper.join();
         assertEquals(PcmAudioRouter.DrainResult.DRAINED, result.get());
         assertEquals(2, engine.values.size());
         assertEquals(6, (int) engine.values.get(1));
