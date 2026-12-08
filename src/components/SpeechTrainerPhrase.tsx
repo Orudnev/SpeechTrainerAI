@@ -10,11 +10,12 @@ import {
 } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
 
-import { normalizeText, SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
+import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
 import { TtsService } from '../speech/tts/TtsService';
 import { AsrService } from '../speech/asr/AsrService';
 import { AsrResultEvent } from '../speech/asr/types';
+import { handleTrainingAsrResult } from './trainingAsrResultHandler';
 
 import {
   initSpeechDb,
@@ -222,35 +223,25 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   useEffect(() => {
     return AsrService.subscribeResults(evt => {
-      if (evt.isError) {
-        if (!AsrService.isActiveSession(evt.engineId, evt.sessionId)) return;
-        if (!stoppingAfterErrorRef.current) {
+      handleTrainingAsrResult(evt, phase === 'listening', {
+        isActiveSession: (engineId, sessionId) => AsrService.isActiveSession(engineId, sessionId),
+        stopSession: (engineId, sessionId) => {
+          if (stoppingAfterErrorRef.current) return;
           stoppingAfterErrorRef.current = true;
-          AsrService.stopSession(evt.engineId, evt.sessionId)
+          AsrService.stopSession(engineId, sessionId)
             .catch(err => {
               console.warn('Failed to stop ASR session after error', err);
             })
             .finally(() => {
               stoppingAfterErrorRef.current = false;
             });
-        }
-        setPhase('idle');
-        setListeningStartedAt(null);
-        return;
-      }
-
-      if (phase !== 'listening') {
-        return;
-      }
-
-      setLastAsrResult(evt);
-
-      // Collect partials into variant buffer
-      if (evt.type === 'partial' && phase === 'listening') {
-        const norm = normalizeText(evt.text);
-        if (!norm) return;
-
-        setVariantBuffer(prev => {
+        },
+        onError: () => {
+          setPhase('idle');
+          setListeningStartedAt(null);
+        },
+        onListeningResult: setLastAsrResult,
+        addPartialVariant: norm => setVariantBuffer(prev => {
           const next = new Map(prev);
           const v = next.get(norm);
 
@@ -260,8 +251,8 @@ export default function SpeechTrainerPhrase() {
           });
 
           return next;
-        });
-      }
+        }),
+      });
     });
   }, [phase]);
 
