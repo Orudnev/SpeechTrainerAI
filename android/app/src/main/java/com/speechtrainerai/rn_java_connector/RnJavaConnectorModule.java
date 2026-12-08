@@ -63,12 +63,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public static native boolean nativeInit();
     public static native void nativeShutdown();
 
-    public static native void nativeFullReset();
     public static native boolean nativeIsInitialized();
-    public static native boolean nativeLoadModel(String path);
-    public static native boolean nativeStartRecognition(String engineId, String sessionId);
-    public static native void nativeStopRecognition(String sessionId);
-    public static native String nativeGetEngineState();
+    public static native boolean nativeStartRecognition(String engineId, String sessionId, String modelPath);
+    public static native void nativeStopRecognition(String engineId, String sessionId);
+    public static native void nativeDestroySession(String engineId, String sessionId);
     public static native void nativePushAudio(String engineId, String sessionId, short[] data, int frames);
 
     // ============================================================
@@ -351,11 +349,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             p.resolve(true);
             return;
         }
-        if (engine.getId().startsWith("vosk-")
-                && (hasLiveVoskRuntime() || pcmAudioRouter.hasLiveVoskWorker())) {
-            p.reject("VOSK_MODEL_BUSY", "Cannot replace the shared Vosk model while a Vosk session is active or draining");
-            return;
-        }
         if (!ensureEngineInitializedLocked(engine)) {
             p.reject("ENGINE_INIT_FAILED", "Init failed: " + engine.getId());
             return;
@@ -506,15 +499,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 p.reject("ENGINE_CLEANUP_PENDING", "The requested ASR engine still has an active PCM worker");
                 return;
             }
-            if (next.getId().startsWith("vosk-") && pcmAudioRouter.hasLiveVoskWorker()) {
-                p.reject("ENGINE_CLEANUP_PENDING", "A Vosk PCM worker still owns the native singleton");
-                return;
-            }
             if (currentEngine == next) { p.resolve(true); return; }
-            if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
-                p.reject("VOSK_SINGLETON_BUSY", "The native Vosk singleton is already used by another session");
-                return;
-            }
             try {
                 if (currentEngine != null && (engineCleanupRegistry.isQuarantined(currentEngine)
                         || pcmAudioRouter.hasLiveWorkerForEngineInstance(currentEngine))) {
@@ -529,14 +514,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 if (!ensureEngineInitializedLocked(next)) {
                     p.reject("ENGINE_INIT_FAILED", "Init failed: " + engineId);
                     return;
-                }
-                // nativeFullReset owns the singleton Vosk state; never reset it under a live Vosk runtime.
-                if (!hasLiveVoskRuntime()) {
-                    if (pcmAudioRouter.hasLiveVoskWorker()) {
-                        p.reject("ENGINE_CLEANUP_PENDING", "Vosk PCM cleanup is still pending");
-                        return;
-                    }
-                    nativeFullReset();
                 }
                 currentEngine = next;
                 p.resolve(true);
@@ -597,10 +574,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             }
             if (sessionRuntimes.hasLiveRuntimeForEngineInstance(runtime.engine, runtime)) {
                 p.reject("ENGINE_SESSION_BUSY", "This ASR engine instance still has an unfinished session");
-                return;
-            }
-            if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
-                p.reject("VOSK_SINGLETON_BUSY", "The native Vosk singleton cannot serve two engine models");
                 return;
             }
             if (!runtime.engine.needsExternalAudio() && hasOtherLiveRuntime(runtime)) {
@@ -990,7 +963,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     Log.e("RnJavaConnector", "ASR cleanup remains quarantined: " + shutdownCleanupFailure);
                     return;
                 }
-                if (!result.voskShutdownPerformed) nativeShutdown();
+                nativeShutdown();
                 initializedEngineIds.clear();
                 modelPathsByEngine.clear();
                 engineCleanupRegistry.clearAfterGlobalShutdown();

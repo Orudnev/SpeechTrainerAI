@@ -1,141 +1,41 @@
 #include <jni.h>
 #include "../engine/SpeechEngine.h"
 #include <android/log.h>
+#include <mutex>
 
-#define LOG_TAG "SpeechTrainerJNI"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-
-extern "C" {
-static JavaVM* gJvm = nullptr;
-static jclass gModuleClass = nullptr;
-static jmethodID gOnResultMethod = nullptr;
-
-void emitResultToJava(const char* engineId, const char* sessionId,
-                      const char* type, const char* text,
-                      bool isError, int errorCode) {
-    JNIEnv* env = nullptr;
-    bool attachedHere = false;
-    if (gJvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        if (gJvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-        attachedHere = true;
+static JavaVM* gJvm=nullptr;
+static jclass gModuleClass=nullptr;
+static jmethodID gOnResult=nullptr;
+static std::mutex gCallbackMutex;
+static SpeechEngineRegistry gRegistry;
+static void emitResult(const char* e,const char* s,const char* t,const char* text,bool error,int code){
+    JNIEnv* env=nullptr;bool attached=false;if(!gJvm)return;
+    if(gJvm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_6)!=JNI_OK){if(gJvm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;attached=true;}
+    jclass cls; jmethodID method;
+    {std::lock_guard<std::mutex> l(gCallbackMutex);cls=gModuleClass;method=gOnResult;}
+    if(cls&&method){jstring je=env->NewStringUTF(e),js=env->NewStringUTF(s),jt=env->NewStringUTF(t),jx=env->NewStringUTF(text);
+        if(je&&js&&jt&&jx)env->CallStaticVoidMethod(cls,method,je,js,jt,jx,(jboolean)error,(jint)code);
+        if(env->ExceptionCheck())env->ExceptionClear();
+        if(je)env->DeleteLocalRef(je);if(js)env->DeleteLocalRef(js);if(jt)env->DeleteLocalRef(jt);if(jx)env->DeleteLocalRef(jx);
     }
-
-    jstring jengineId = env->NewStringUTF(engineId);
-    jstring jsessionId = env->NewStringUTF(sessionId);
-    jstring jtype = env->NewStringUTF(type);
-    jstring jtext = env->NewStringUTF(text);
-    env->CallStaticVoidMethod(
-            gModuleClass,
-            gOnResultMethod,
-            jengineId,
-            jsessionId,
-            jtype,
-            jtext,
-            static_cast<jboolean>(isError),
-            static_cast<jint>(errorCode)
-    );
-    env->DeleteLocalRef(jengineId);
-    env->DeleteLocalRef(jsessionId);
-    env->DeleteLocalRef(jtype);
-    env->DeleteLocalRef(jtext);
-    if (attachedHere) gJvm->DetachCurrentThread();
+    if(attached)gJvm->DetachCurrentThread();
 }
-
-JNIEXPORT void JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativePushAudio(
-        JNIEnv* env, jclass, jstring engineId, jstring sessionId, jshortArray data, jint frames) {
-if (frames <= 0) return;
-const char* cEngineId = env->GetStringUTFChars(engineId, nullptr);
-const char* cSessionId = env->GetStringUTFChars(sessionId, nullptr);
-jshort* pcm = env->GetShortArrayElements(data, nullptr);
-if (cEngineId != nullptr && cSessionId != nullptr && pcm != nullptr) {
-SpeechEngine::instance().pushAudio(
-reinterpret_cast<int16_t*>(pcm),
-frames,
-                cEngineId,
-cSessionId
-);
+static std::string str(JNIEnv*e,jstring s){if(!s)return {};const char*p=e->GetStringUTFChars(s,nullptr);if(!p)return {};std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
+extern "C" {
+JNIEXPORT jboolean JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeInit(JNIEnv* env,jclass clazz){
+    std::lock_guard<std::mutex> l(gCallbackMutex);
+    if(!gModuleClass)gModuleClass=(jclass)env->NewGlobalRef(clazz);
+    if(!gModuleClass)return JNI_FALSE;
+    gOnResult=env->GetStaticMethodID(clazz,"onNativeResult","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)V");
+    if(!gOnResult||env->ExceptionCheck()){env->ExceptionClear();return JNI_FALSE;}
+    return gRegistry.init(emitResult)?JNI_TRUE:JNI_FALSE;
 }
-if (pcm != nullptr) env->ReleaseShortArrayElements(data, pcm, JNI_ABORT);
-if (cSessionId != nullptr) env->ReleaseStringUTFChars(sessionId, cSessionId);
-if (cEngineId != nullptr) env->ReleaseStringUTFChars(engineId, cEngineId);
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeInit(
-        JNIEnv* env, jclass clazz) {
-
-    gModuleClass = (jclass)env->NewGlobalRef(clazz);
-    gOnResultMethod = env->GetStaticMethodID(
-            clazz,
-            "onNativeResult",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)V"
-    );
-
-    SpeechEngine::instance().setResultCallback(emitResultToJava);
-    return SpeechEngine::instance().init();
-}
-
-JNIEXPORT void JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeShutdown(
-        JNIEnv*, jclass) {
-SpeechEngine::instance().shutdown();
-}
-
-JNIEXPORT void JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeFullReset(
-        JNIEnv*, jclass) {
-    SpeechEngine::instance().fullReset();
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeIsInitialized(
-        JNIEnv*, jclass) {
-    return SpeechEngine::instance().isInitialized();
-}
-
-JNIEXPORT jboolean JNICALL
-        Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeLoadModel(
-        JNIEnv* env, jclass, jstring path) {
-const char* cpath = env->GetStringUTFChars(path, nullptr);
-bool ok = SpeechEngine::instance().loadModel(cpath);
-env->ReleaseStringUTFChars(path, cpath);
-return ok;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStartRecognition(
-        JNIEnv* env, jclass, jstring engineId, jstring sessionId) {
-    const char* cEngineId = env->GetStringUTFChars(engineId, nullptr);
-    const char* cSessionId = env->GetStringUTFChars(sessionId, nullptr);
-    const bool started = cEngineId != nullptr && cSessionId != nullptr
-            && SpeechEngine::instance().startRecognition(cEngineId, cSessionId);
-    if (cSessionId != nullptr) env->ReleaseStringUTFChars(sessionId, cSessionId);
-    if (cEngineId != nullptr) env->ReleaseStringUTFChars(engineId, cEngineId);
-    return started;
-}
-
-JNIEXPORT void JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStopRecognition(
-        JNIEnv* env, jclass, jstring sessionId) {
-    const char* cSessionId = sessionId == nullptr ? nullptr : env->GetStringUTFChars(sessionId, nullptr);
-    SpeechEngine::instance().stopRecognition(cSessionId == nullptr ? "" : cSessionId);
-    if (cSessionId != nullptr) env->ReleaseStringUTFChars(sessionId, cSessionId);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeGetEngineState(
-        JNIEnv* env, jclass) {
-    auto state = SpeechEngine::instance().getState();
-    return env->NewStringUTF(toString(state));
-}
-
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-    gJvm = vm;
-    return JNI_VERSION_1_6;
-}
-
-
-
+JNIEXPORT jboolean JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStartRecognition(JNIEnv*e,jclass,jstring ei,jstring si,jstring path){return gRegistry.start(str(e,ei),str(e,si),str(e,path))?JNI_TRUE:JNI_FALSE;}
+JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativePushAudio(JNIEnv*e,jclass,jstring ei,jstring si,jshortArray data,jint frames){if(!data||frames<=0)return;jsize len=e->GetArrayLength(data);if(e->ExceptionCheck()){e->ExceptionClear();return;}jint count=std::min<jint>(frames,len);jshort* p=e->GetShortArrayElements(data,nullptr);if(!p)return;gRegistry.push(str(e,ei),str(e,si),reinterpret_cast<int16_t*>(p),count);e->ReleaseShortArrayElements(data,p,JNI_ABORT);}
+JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStopRecognition(JNIEnv*e,jclass,jstring ei,jstring si){gRegistry.stop(str(e,ei),str(e,si));}
+JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeDestroySession(JNIEnv*e,jclass,jstring ei,jstring si){gRegistry.destroy(str(e,ei),str(e,si));}
+JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeShutdown(JNIEnv*,jclass){gRegistry.shutdown();}
+JNIEXPORT jboolean JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeIsInitialized(JNIEnv*,jclass){return gRegistry.isInitialized()?JNI_TRUE:JNI_FALSE;}
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM*vm,void*){gRegistry.shutdown();JNIEnv*e=nullptr;if(vm->GetEnv((void**)&e,JNI_VERSION_1_6)==JNI_OK){std::lock_guard<std::mutex>l(gCallbackMutex);if(gModuleClass)e->DeleteGlobalRef(gModuleClass);gModuleClass=nullptr;gOnResult=nullptr;}gJvm=nullptr;}
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*vm,void*){gJvm=vm;return JNI_VERSION_1_6;}
 }

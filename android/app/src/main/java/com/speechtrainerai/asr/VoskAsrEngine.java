@@ -11,6 +11,7 @@ import com.speechtrainerai.rn_java_connector.RnJavaConnectorModule;
 public class VoskAsrEngine implements AsrEngine {
 
     private final String id;
+    private volatile String modelPath;
 
     public VoskAsrEngine(String id) {
         this.id = id;
@@ -35,13 +36,16 @@ public class VoskAsrEngine implements AsrEngine {
     @Override
     public boolean loadModel(String path) {
         Log.i("VoskAsrEngine", "loadModel(): " + path);
-        return RnJavaConnectorModule.nativeLoadModel(path);
+        if (path == null || path.isEmpty()) return false;
+        modelPath = path;
+        return true;
     }
 
     @Override
     public boolean startRecognition(String sessionId) {
         Log.i("VoskAsrEngine", "startRecognition() sessionId=" + sessionId);
-        return RnJavaConnectorModule.nativeStartRecognition(id, sessionId);
+        String path = modelPath;
+        return path != null && RnJavaConnectorModule.nativeStartRecognition(id, sessionId, path);
     }
 
     @Override
@@ -53,13 +57,14 @@ public class VoskAsrEngine implements AsrEngine {
     @Override
     public void stopRecognition(String sessionId) {
         Log.i("VoskAsrEngine", "stopRecognition() sessionId=" + sessionId);
-        RnJavaConnectorModule.nativeStopRecognition(sessionId);
+        RnJavaConnectorModule.nativeStopRecognition(id, sessionId);
+        RnJavaConnectorModule.nativeDestroySession(id, sessionId);
         RnJavaConnectorModule.onAsrSessionEnded(id, sessionId, "stopped");
     }
 
     @Override
     public void shutdown() {
         Log.i("VoskAsrEngine", "shutdown()");
-        RnJavaConnectorModule.nativeShutdown();
+        // Native sessions are destroyed by stopRecognition; registry shutdown is module-wide.
     }
 }
