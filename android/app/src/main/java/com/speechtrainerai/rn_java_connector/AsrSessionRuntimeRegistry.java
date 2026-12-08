@@ -28,19 +28,31 @@ final class AsrSessionRuntimeRegistry {
         final String sessionId;
         final Role role;
         final AsrEngine engine;
+        final boolean ownsEngine;
         final long lifecycleGeneration;
         final AtomicBoolean stopAttempted = new AtomicBoolean();
+        final AtomicBoolean disposeAttempted = new AtomicBoolean();
         volatile String stopFailure;
+        volatile String disposeFailure;
         volatile boolean stopSucceeded;
+        volatile boolean disposeSucceeded;
+        volatile boolean engineStartAttempted;
+        volatile boolean terminalReached;
         volatile State state = State.CREATED;
         Runnable terminalTimeout;
 
         Runtime(String engineId, String sessionId, Role role, AsrEngine engine, long lifecycleGeneration) {
+            this(engineId, sessionId, role, engine, lifecycleGeneration, false);
+        }
+
+        Runtime(String engineId, String sessionId, Role role, AsrEngine engine,
+                long lifecycleGeneration, boolean ownsEngine) {
             this.engineId = engineId;
             this.sessionId = sessionId;
             this.role = role;
             this.engine = engine;
             this.lifecycleGeneration = lifecycleGeneration;
+            this.ownsEngine = ownsEngine;
         }
     }
 
@@ -52,8 +64,13 @@ final class AsrSessionRuntimeRegistry {
     }
 
     synchronized Runtime create(String engineId, String sessionId, Role role, AsrEngine engine, long lifecycleGeneration) {
+        return create(engineId, sessionId, role, engine, lifecycleGeneration, false);
+    }
+
+    synchronized Runtime create(String engineId, String sessionId, Role role, AsrEngine engine,
+                                long lifecycleGeneration, boolean ownsEngine) {
         if (bySessionId.containsKey(sessionId)) return null;
-        Runtime runtime = new Runtime(engineId, sessionId, role, engine, lifecycleGeneration);
+        Runtime runtime = new Runtime(engineId, sessionId, role, engine, lifecycleGeneration, ownsEngine);
         bySessionId.put(sessionId, runtime);
         return runtime;
     }
@@ -82,6 +99,13 @@ final class AsrSessionRuntimeRegistry {
                 || runtime.state != State.ACTIVE) return false;
         runtime.state = State.DRAINING;
         if (activeByRole.get(runtime.role) == runtime) activeByRole.remove(runtime.role);
+        return true;
+    }
+
+    synchronized boolean cancelCreated(Runtime runtime) {
+        if (runtime == null || bySessionId.get(runtime.sessionId) != runtime
+                || runtime.state != State.CREATED) return false;
+        runtime.state = State.DRAINING;
         return true;
     }
 

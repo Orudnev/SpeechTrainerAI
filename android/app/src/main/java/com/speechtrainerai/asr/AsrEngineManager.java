@@ -2,6 +2,7 @@ package com.speechtrainerai.asr;
 
 import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Центральный реестр ASR движков.
@@ -28,7 +29,23 @@ public class AsrEngineManager {
         engines.put("android-ru", new AndroidSpeechRecognizerAsrEngine("android-ru", new Locale("ru", "RU")));
     }
 
+    AsrEngineManager(Map<String, AsrEngine> prototypes) {
+        engines.putAll(prototypes);
+    }
+
     public AsrEngine getEngine(String id) {
         return engines.get(id);
+    }
+
+    /** Returns a session-owned engine for external-audio engines; Android capture remains shared. */
+    public AsrEngine createSessionEngine(String id, String openAiApiKey) {
+        AsrEngine prototype = engines.get(id);
+        if (prototype instanceof VoskAsrEngine) {
+            return ((VoskAsrEngine) prototype).newSessionInstance();
+        }
+        if (prototype instanceof OpenAiRealtimeAsrEngine) {
+            return ((OpenAiRealtimeAsrEngine) prototype).newSessionInstance(openAiApiKey);
+        }
+        return prototype;
     }
 }

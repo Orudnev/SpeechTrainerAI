@@ -48,7 +48,7 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     private final AtomicBoolean sessionReady = new AtomicBoolean(false);
     private final Object socketLock = new Object();
     private final PendingPcmBuffer pendingPcm = new PendingPcmBuffer(MAX_PRE_READY_FRAMES);
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Handler mainHandler;
     private String lastPartialText = "";
     private final Map<String, StringBuilder> partialsByItemId = new HashMap<>();
     private boolean segmentHasSpeech = false;
@@ -65,13 +65,19 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     private WebSocket webSocket;
 
     @Nullable
-    private String apiKey;
+    private volatile String apiKey;
     @Nullable
     private String activeSessionId;
 
     public OpenAiRealtimeAsrEngine(String id, String languageCode) {
         this.id = id;
         this.languageCode = languageCode;
+    }
+
+    public OpenAiRealtimeAsrEngine newSessionInstance(@Nullable String configuredApiKey) {
+        OpenAiRealtimeAsrEngine instance = new OpenAiRealtimeAsrEngine(id, languageCode);
+        instance.setApiKey(configuredApiKey);
+        return instance;
     }
 
     @Override
@@ -89,7 +95,8 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
     }
 
     @Override
-    public boolean init() {
+    public synchronized boolean init() {
+        if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
         if (httpClient == null) {
             httpClient = new OkHttpClient.Builder()
                     .retryOnConnectionFailure(true)
@@ -247,7 +254,8 @@ public class OpenAiRealtimeAsrEngine implements AsrEngine {
             lastPartialText = "";
             partialsByItemId.clear();
         }
-        mainHandler.removeCallbacks(stopCloseRunnable);
+        Handler handler = mainHandler;
+        if (handler != null) handler.removeCallbacks(stopCloseRunnable);
         if (endingSessionId != null) RnJavaConnectorModule.onAsrSessionEnded(id, endingSessionId, "shutdown");
 
         if (httpClient != null) {

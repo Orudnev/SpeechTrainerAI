@@ -13,6 +13,7 @@ public class PcmAudioRouterTest {
     private static final class FakeEngine implements AsrEngine {
         final List<short[]> arrays = Collections.synchronizedList(new ArrayList<>());
         final List<Integer> values = Collections.synchronizedList(new ArrayList<>());
+        final List<String> sessions = Collections.synchronizedList(new ArrayList<>());
         final CountDownLatch firstEntered = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         volatile boolean block;
@@ -30,7 +31,7 @@ public class PcmAudioRouterTest {
         @Override public void pushAudio(short[] data, int frames, String sessionId) {
             inPushAudio = true;
             try {
-                arrays.add(data); values.add((int) data[0]); firstEntered.countDown();
+                arrays.add(data); values.add((int) data[0]); sessions.add(sessionId); firstEntered.countDown();
                 if (block) try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 if (fail) throw new RuntimeException("expected");
             } finally { inPushAudio = false; }
@@ -120,6 +121,25 @@ public class PcmAudioRouterTest {
         assertEquals(Collections.singletonList("s1:PUSH_AUDIO_FAILED"), failures);
     }
 
+    @Test public void sameEngineIdFansOutToDistinctSessionOwnedInstances() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter();
+        FakeEngine training = new FakeEngine();
+        FakeEngine command = new FakeEngine();
+        assertNotSame(training, command);
+        assertTrue(router.register("vosk-en", "training-session", training));
+        assertTrue(router.register("vosk-en", "command-session", command));
+        router.offer(new short[]{42}, 1);
+        await(training.firstEntered);
+        await(command.firstEntered);
+        assertEquals(Collections.singletonList("training-session"), training.sessions);
+        assertEquals(Collections.singletonList("command-session"), command.sessions);
+        assertEquals(PcmAudioRouter.DrainResult.DRAINED,
+                router.drainAndRemove("vosk-en", "training-session"));
+        assertEquals(PcmAudioRouter.DrainResult.DRAINED,
+                router.drainAndRemove("vosk-en", "command-session"));
+        router.shutdown();
+    }
+
     @Test public void drainTimeoutQuarantinesConsumerWhileAnotherConsumerKeepsWorking() throws Exception {
         List<String> failures = Collections.synchronizedList(new ArrayList<>());
         PcmAudioRouter router = new PcmAudioRouter(8, 100,
@@ -160,7 +180,8 @@ public class PcmAudioRouterTest {
         PcmAudioRouter router = new PcmAudioRouter(4, 80, (e, s, f) -> { });
         FakeEngine engine = new FakeEngine(); engine.block = true;
         AsrSessionRuntimeRegistry.Runtime runtime = new AsrSessionRuntimeRegistry.Runtime(
-                "fake", "deferred", AsrSessionRuntimeRegistry.Role.TRAINING, engine, 1L);
+                "fake", "deferred", AsrSessionRuntimeRegistry.Role.TRAINING, engine, 1L, true);
+        runtime.engineStartAttempted = true;
         AsrEngineCleanupRegistry cleanup = new AsrEngineCleanupRegistry();
         assertTrue(cleanup.quarantine(runtime));
         CountDownLatch deferredStopFinished = new CountDownLatch(1);
@@ -177,14 +198,18 @@ public class PcmAudioRouterTest {
                 }));
         assertEquals(0, engine.stopCalls);
         assertTrue(cleanup.isQuarantined(engine));
+        cleanup.terminal(runtime);
+        assertEquals("terminal delivery must not dispose during a blocked PCM push", 0, engine.shutdownCalls);
 
         engine.release.countDown();
         assertTrue("deferred stop should run when the worker exits",
                 deferredStopFinished.await(2, TimeUnit.SECONDS));
         assertEquals(1, engine.stopCalls);
+        assertEquals(1, engine.shutdownCalls);
         cleanup.stopOnce(runtime);
         assertEquals("duplicate stop must be a no-op", 1, engine.stopCalls);
         assertFalse(engine.stopOverlappedPush);
+        assertFalse(engine.shutdownOverlappedPush);
         assertFalse(cleanup.isQuarantined(engine));
         router.shutdown();
     }

@@ -17,6 +17,10 @@ public class VoskAsrEngine implements AsrEngine {
         this.id = id;
     }
 
+    public VoskAsrEngine newSessionInstance() {
+        return new VoskAsrEngine(id);
+    }
+
     @Override
     public String getId() {
         return id;
@@ -35,7 +39,6 @@ public class VoskAsrEngine implements AsrEngine {
 
     @Override
     public boolean loadModel(String path) {
-        Log.i("VoskAsrEngine", "loadModel(): " + path);
         if (path == null || path.isEmpty()) return false;
         modelPath = path;
         return true;

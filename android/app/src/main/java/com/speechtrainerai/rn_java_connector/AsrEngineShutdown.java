@@ -31,6 +31,24 @@ final class AsrEngineShutdown {
         return shutdownAll(manager::getEngine, workers);
     }
 
+    static Result shutdownAll(AsrEngineManager manager, WorkerProbe workers,
+                              AsrEngineCleanupRegistry sessionEngines) {
+        return shutdownAll(manager::getEngine, workers, sessionEngines);
+    }
+
+    static Result shutdownAll(EngineLookup engines, WorkerProbe workers,
+                              AsrEngineCleanupRegistry sessionEngines) {
+        if (sessionEngines.hasUnresolvedSessionInstances()) {
+            String failure = "session-owned engines still require cleanup: "
+                    + sessionEngines.unresolvedDescription();
+            LogSupport.error(failure);
+            List<String> failures = new ArrayList<>();
+            failures.add(failure);
+            return new Result(false, false, failures);
+        }
+        return shutdownAll(engines, workers);
+    }
+
     static Result shutdownAll(EngineLookup engines, WorkerProbe workers) {
         boolean complete = true;
         boolean voskShutdown = false;

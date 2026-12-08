@@ -7,6 +7,7 @@ import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -47,6 +48,25 @@ public class AsrSessionRuntimeRegistryTest {
                 AsrSessionRuntimeRegistry.Role.TRAINING, new TestEngine("vosk-en"));
         assertTrue(registry.activate(first));
         assertFalse(registry.activate(second));
+    }
+
+    @Test
+    public void trainingAndCommandMayUseDistinctInstancesWithTheSameEngineId() {
+        AsrSessionRuntimeRegistry registry = new AsrSessionRuntimeRegistry();
+        TestEngine trainingEngine = new TestEngine("vosk-en");
+        TestEngine commandEngine = new TestEngine("vosk-en");
+        AsrSessionRuntimeRegistry.Runtime training = registry.create("vosk-en", "training",
+                AsrSessionRuntimeRegistry.Role.TRAINING, trainingEngine, 1L, true);
+        AsrSessionRuntimeRegistry.Runtime command = registry.create("vosk-en", "command",
+                AsrSessionRuntimeRegistry.Role.COMMAND, commandEngine, 1L, true);
+
+        assertNotSame(trainingEngine, commandEngine);
+        assertTrue(registry.activate(training));
+        assertTrue(registry.activate(command));
+        assertSame(trainingEngine, registry.get("vosk-en", "training", AsrSessionRuntimeRegistry.Role.TRAINING).engine);
+        assertSame(commandEngine, registry.get("vosk-en", "command", AsrSessionRuntimeRegistry.Role.COMMAND).engine);
+        assertTrue(training.ownsEngine);
+        assertTrue(command.ownsEngine);
     }
 
     @Test

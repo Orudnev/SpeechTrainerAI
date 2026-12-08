@@ -40,6 +40,7 @@ import com.facebook.react.bridge.WritableMap;
 import com.speechtrainerai.asr.AsrEngine;
 import com.speechtrainerai.asr.AsrEngineManager;
 import com.speechtrainerai.asr.OpenAiRealtimeAsrEngine;
+import com.speechtrainerai.asr.VoskAsrEngine;
 
 public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
@@ -82,6 +83,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     private final AsrEngineManager asrManager = new AsrEngineManager();
     private volatile AsrEngine currentEngine = null;
+    private volatile String openAiApiKey;
     private final Set<String> initializedEngineIds = new HashSet<>();
     private final Map<String, String> modelPathsByEngine = new HashMap<>();
     private final AsrSessionRuntimeRegistry sessionRuntimes = new AsrSessionRuntimeRegistry();
@@ -370,17 +372,17 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void setOpenAiApiKey(String apiKey, Promise p) {
-        AsrEngine openAiEn = asrManager.getEngine("openai-en");
-        AsrEngine openAiRu = asrManager.getEngine("openai-ru");
-
-        if (openAiEn instanceof OpenAiRealtimeAsrEngine) {
-            ((OpenAiRealtimeAsrEngine) openAiEn).setApiKey(apiKey);
+        synchronized (audioLock) {
+            openAiApiKey = apiKey;
+            AsrEngine openAiEn = asrManager.getEngine("openai-en");
+            AsrEngine openAiRu = asrManager.getEngine("openai-ru");
+            if (openAiEn instanceof OpenAiRealtimeAsrEngine) {
+                ((OpenAiRealtimeAsrEngine) openAiEn).setApiKey(apiKey);
+            }
+            if (openAiRu instanceof OpenAiRealtimeAsrEngine) {
+                ((OpenAiRealtimeAsrEngine) openAiRu).setApiKey(apiKey);
+            }
         }
-
-        if (openAiRu instanceof OpenAiRealtimeAsrEngine) {
-            ((OpenAiRealtimeAsrEngine) openAiRu).setApiKey(apiKey);
-        }
-
         p.resolve(true);
     }
 
@@ -524,26 +526,78 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     @ReactMethod public void createRecognitionSession(String engineId, String sessionRole, Promise p) {
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
-            AsrEngine engine = asrManager.getEngine(engineId);
-            if (moduleInvalidated || shuttingDown || role == null || engine == null || !initializedEngineIds.contains(engineId)) {
+            AsrEngine prototype = asrManager.getEngine(engineId);
+            if (moduleInvalidated || shuttingDown || role == null || prototype == null || !initializedEngineIds.contains(engineId)) {
                 p.reject("SESSION_CREATE_FAILED", "Engine must be prepared and sessionRole must be training or command");
                 return;
             }
-            if (engineCleanupRegistry.isQuarantined(engine)) {
+            boolean sessionFactoryEngine = prototype instanceof VoskAsrEngine
+                    || prototype instanceof OpenAiRealtimeAsrEngine;
+            if (!sessionFactoryEngine && engineCleanupRegistry.isQuarantined(prototype)) {
                 p.reject("ENGINE_CLEANUP_PENDING", "This ASR engine still has unresolved session cleanup");
                 return;
             }
-            if (pcmAudioRouter.hasLiveWorkerForEngineInstance(engine)) {
+            if (!sessionFactoryEngine && pcmAudioRouter.hasLiveWorkerForEngineInstance(prototype)) {
                 p.reject("ENGINE_CLEANUP_PENDING", "This ASR engine still has an active PCM worker");
                 return;
             }
+            AsrEngine engine = asrManager.createSessionEngine(engineId, openAiApiKey);
+            if (engine == null) {
+                p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId);
+                return;
+            }
             String sessionId = UUID.randomUUID().toString();
-            if (sessionRuntimes.create(engineId, sessionId, role, engine, lifecycleGeneration) == null) {
+            boolean ownsEngine = engine != prototype;
+            AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.create(
+                    engineId, sessionId, role, engine, lifecycleGeneration, ownsEngine);
+            if (runtime == null) {
+                if (ownsEngine) {
+                    try { engine.shutdown(); }
+                    catch (RuntimeException | Error error) {
+                        Log.e("RnJavaConnector", "Failed to dispose an unregistered session engine", error);
+                    }
+                }
                 p.reject("SESSION_ID_COLLISION", "Could not allocate a unique ASR session");
+                return;
+            }
+            try {
+                if (engine instanceof VoskAsrEngine) {
+                    String modelPath = modelPathsByEngine.get(engineId);
+                    if (!AsrSessionEngineConfiguration.apply(engine, modelPath, openAiApiKey)) {
+                        throw new IllegalStateException("Vosk model is not prepared for " + engineId);
+                    }
+                    // Native Vosk initialization is registry-wide and was performed once per engine ID.
+                } else if (engine instanceof OpenAiRealtimeAsrEngine) {
+                    if (!engine.init() || !AsrSessionEngineConfiguration.apply(engine,
+                            modelPathsByEngine.get(engineId), openAiApiKey)) {
+                        throw new IllegalStateException("Could not initialize OpenAI session engine");
+                    }
+                }
+            } catch (RuntimeException | Error error) {
+                disposeUnstartedRuntimeLocked(runtime);
+                p.reject("SESSION_ENGINE_INIT_FAILED", error);
                 return;
             }
             p.resolve(sessionId);
         }
+    }
+
+    private void disposeUnstartedRuntimeLocked(AsrSessionRuntimeRegistry.Runtime runtime) {
+        engineCleanupRegistry.quarantine(runtime);
+        try { engineCleanupRegistry.disposeNeverStarted(runtime); }
+        catch (RuntimeException | Error error) {
+            Log.e("RnJavaConnector", "Session engine disposal failed before start session=" + runtime.sessionId, error);
+        }
+        sessionRuntimes.markStopped(runtime);
+    }
+
+    private void failCreatedSessionLocked(AsrSessionRuntimeRegistry.Runtime runtime, String reason) {
+        if (!sessionRuntimes.cancelCreated(runtime)) return;
+        if (!engineCleanupRegistry.quarantine(runtime)) {
+            Log.e("RnJavaConnector", "Could not quarantine failed session engine=" + runtime.engineId
+                    + " session=" + runtime.sessionId);
+        }
+        dispatchSessionEnded(runtime, reason);
     }
 
     @ReactMethod public void startRecognition(String engineId, String sessionId, String sessionRole, Promise p) {
@@ -552,7 +606,8 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
             AsrSessionRuntimeRegistry.Runtime runtime = role == null
                     ? null : sessionRuntimes.get(engineId, sessionId, role);
-            if (runtime == null || runtime.engine != asrManager.getEngine(engineId)) {
+            if (runtime == null || !runtime.engineId.equals(engineId)
+                    || !runtime.sessionId.equals(sessionId) || runtime.role != role) {
                 p.reject("ENGINE_SESSION_MISMATCH", "No matching prepared engine session");
                 return;
             }
@@ -576,6 +631,12 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 p.reject("ENGINE_SESSION_BUSY", "This ASR engine instance still has an unfinished session");
                 return;
             }
+            if (!AsrSessionEngineConfiguration.apply(runtime.engine,
+                    modelPathsByEngine.get(engineId), openAiApiKey)) {
+                failCreatedSessionLocked(runtime, "session-config-failed");
+                p.reject("SESSION_CONFIG_FAILED", "Could not apply current engine configuration");
+                return;
+            }
             if (!runtime.engine.needsExternalAudio() && hasOtherLiveRuntime(runtime)) {
                 p.reject("CAPTURE_MODE_BUSY", "Android SpeechRecognizer retains its exclusive microphone mode");
                 return;
@@ -597,6 +658,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     return;
                 }
 
+                runtime.engineStartAttempted = true;
                 boolean ok = runtime.engine.startRecognition(sessionId);
                 if (ok && runtime.engine.needsExternalAudio()) {
                     if (!pcmAudioRouter.register(engineId, sessionId, runtime.engine)) {
@@ -606,16 +668,22 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     audioCaptureManager.enableAudioForwarding(engineId, sessionId, () -> { });
                 }
                 if (!ok) {
-                    sessionRuntimes.beginDraining(runtime);
+                    StopAction action = beginStopRuntimeLocked(runtime);
                     dispatchSessionEnded(runtime, "start-failed");
+                    runStopActionDetached(action);
                 }
                 Log.i("RnJavaConnector", "ASR started elapsedRealtime=" + android.os.SystemClock.elapsedRealtime()
                         + " engine=" + engineId + " role=" + sessionRole + " session=" + sessionId);
                 p.resolve(ok);
             } catch (Exception e) {
                 stopForwardingForSessionLocked(sessionId);
-                if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE) sessionRuntimes.beginDraining(runtime);
-                dispatchSessionEnded(runtime, "start-failed");
+                if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE) {
+                    StopAction action = beginStopRuntimeLocked(runtime);
+                    dispatchSessionEnded(runtime, "start-failed");
+                    runStopActionDetached(action);
+                } else {
+                    failCreatedSessionLocked(runtime, "start-failed");
+                }
                 p.reject("START_FAILED", e);
             }
         }
@@ -688,7 +756,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     private void onPcmWorkerExit(String engineId, String sessionId, AsrEngine engine) {
         String unresolvedSession = engineCleanupRegistry.unresolvedSessionId(engine);
-        if (unresolvedSession != null) {
+        if (unresolvedSession != null && engineCleanupRegistry.hasCleanupFailure(engine)) {
             Log.e("RnJavaConnector", "PCM worker exited with unresolved engine cleanup engine=" + engineId
                     + " session=" + unresolvedSession + " workerSession=" + sessionId);
         }
@@ -730,6 +798,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     /** Called with audioLock held; only state changes happen here. */
     private StopAction beginStopRuntimeLocked(AsrSessionRuntimeRegistry.Runtime runtime) {
         if (runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
+            if (!sessionRuntimes.cancelCreated(runtime)) return null;
+            if (!engineCleanupRegistry.quarantine(runtime)) {
+                Log.e("RnJavaConnector", "Could not quarantine never-started engine session=" + runtime.sessionId);
+            }
             return new StopAction(() -> dispatchSessionEnded(runtime, "stopped-before-start"), false);
         }
         if (!sessionRuntimes.beginDraining(runtime)) return null;
@@ -1038,7 +1110,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 return pcmAudioRouter.hasLiveWorkerForEngine("vosk-en")
                         || pcmAudioRouter.hasLiveWorkerForEngine("vosk-ru");
             }
-        });
+        }, engineCleanupRegistry);
     }
 
     private void emitAudioCaptureError(String engineId, String sessionId, String code, String message) {
@@ -1122,7 +1194,22 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         if (module == null) return;
         AsrSessionRuntimeRegistry.Runtime runtime = module.sessionRuntimes.get(engineId, sessionId);
         if (runtime == null) return;
-        module.dispatchSessionEnded(runtime, reason);
+        module.handleEngineTerminal(runtime, reason);
+    }
+
+    private void handleEngineTerminal(AsrSessionRuntimeRegistry.Runtime runtime, String reason) {
+        StopAction stopAction = null;
+        synchronized (audioLock) {
+            if (sessionRuntimes.get(runtime.engineId, runtime.sessionId) != runtime) return;
+            if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE) {
+                stopAction = beginStopRuntimeLocked(runtime);
+            } else if (runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
+                failCreatedSessionLocked(runtime, reason);
+                return;
+            }
+        }
+        if (stopAction != null) runStopActionDetached(stopAction);
+        dispatchSessionEnded(runtime, reason);
     }
 
     private void dispatchSessionEnded(AsrSessionRuntimeRegistry.Runtime runtime, String reason) {
@@ -1186,6 +1273,11 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                             .emit("AsrSessionEnded", payload);
                 });
         if (!delivered) return;
+        try { engineCleanupRegistry.terminal(runtime); }
+        catch (RuntimeException | Error error) {
+            Log.e("RnJavaConnector", "Session-owned engine disposal failed engine=" + runtime.engineId
+                    + " session=" + runtime.sessionId, error);
+        }
         shutdownCoordinator.terminal(runtime.sessionId);
         maybeFinalizeShutdown();
     }

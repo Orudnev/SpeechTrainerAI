@@ -18,6 +18,7 @@ public class AsrEngineShutdownTest {
         volatile boolean stopOverlappedPush;
         volatile boolean shutdownOverlappedPush;
         volatile boolean failStop;
+        volatile boolean failShutdown;
         volatile int stopCalls;
         volatile int shutdownCalls;
         FakeEngine(String id) { this.id = id; }
@@ -42,6 +43,7 @@ public class AsrEngineShutdownTest {
         @Override public void shutdown() {
             shutdownCalls++;
             if (inPush) shutdownOverlappedPush = true;
+            if (failShutdown) throw new IllegalStateException("shutdown failed");
         }
     }
 
@@ -65,6 +67,71 @@ public class AsrEngineShutdownTest {
             fail("failed stop must not be treated as successful cleanup");
         } catch (IllegalStateException expected) { }
         assertEquals(1, engine.stopCalls);
+    }
+
+    @Test public void ownedInstanceDisposesOnlyAfterStopAndTerminalAndExactlyOnce() {
+        FakeEngine engine = new FakeEngine("vosk-en");
+        AsrSessionRuntimeRegistry.Runtime runtime = new AsrSessionRuntimeRegistry.Runtime(
+                "vosk-en", "owned", AsrSessionRuntimeRegistry.Role.TRAINING, engine, 1L, true);
+        runtime.engineStartAttempted = true;
+        AsrEngineCleanupRegistry cleanup = new AsrEngineCleanupRegistry();
+        assertTrue(cleanup.quarantine(runtime));
+
+        cleanup.stopOnce(runtime);
+        assertEquals(1, engine.stopCalls);
+        assertEquals(0, engine.shutdownCalls);
+        assertTrue(cleanup.isQuarantined(engine));
+
+        cleanup.terminal(runtime);
+        cleanup.stopOnce(runtime);
+        cleanup.terminal(runtime);
+        assertEquals(1, engine.stopCalls);
+        assertEquals(1, engine.shutdownCalls);
+        assertFalse(cleanup.isQuarantined(engine));
+    }
+
+    @Test public void neverStartedOwnedInstanceIsDisposedWithoutCallingStop() {
+        FakeEngine engine = new FakeEngine("openai-en");
+        AsrSessionRuntimeRegistry.Runtime runtime = new AsrSessionRuntimeRegistry.Runtime(
+                "openai-en", "created-only", AsrSessionRuntimeRegistry.Role.COMMAND, engine, 1L, true);
+        AsrEngineCleanupRegistry cleanup = new AsrEngineCleanupRegistry();
+        assertTrue(cleanup.quarantine(runtime));
+
+        cleanup.terminal(runtime);
+
+        assertEquals(0, engine.stopCalls);
+        assertEquals(1, engine.shutdownCalls);
+        assertFalse(cleanup.isQuarantined(engine));
+    }
+
+    @Test public void failedOwnedDisposalStaysQuarantinedAndBlocksGlobalShutdown() {
+        FakeEngine sessionEngine = new FakeEngine("openai-en");
+        sessionEngine.failShutdown = true;
+        AsrSessionRuntimeRegistry.Runtime runtime = new AsrSessionRuntimeRegistry.Runtime(
+                "openai-en", "failed-dispose", AsrSessionRuntimeRegistry.Role.COMMAND, sessionEngine, 1L, true);
+        runtime.engineStartAttempted = true;
+        AsrEngineCleanupRegistry cleanup = new AsrEngineCleanupRegistry();
+        cleanup.quarantine(runtime);
+        cleanup.stopOnce(runtime);
+        try {
+            cleanup.terminal(runtime);
+            fail("expected disposal failure");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("shutdown failed"));
+        }
+        assertTrue(cleanup.isQuarantined(sessionEngine));
+        assertEquals("failed-dispose", cleanup.unresolvedSessionId(sessionEngine));
+
+        FakeEngine prototype = new FakeEngine("openai-en");
+        Map<String, AsrEngine> engines = new HashMap<>();
+        engines.put("openai-en", prototype);
+        AsrEngineShutdown.Result result = AsrEngineShutdown.shutdownAll(engines::get,
+                new AsrEngineShutdown.WorkerProbe() {
+                    @Override public boolean hasWorker(AsrEngine engine) { return false; }
+                    @Override public boolean hasAnyVoskWorker() { return false; }
+                }, cleanup);
+        assertFalse(result.complete);
+        assertEquals(0, prototype.shutdownCalls);
     }
 
     @Test public void permanentWorkerHangKeepsSessionQuarantinedAndSkipsShutdown() throws Exception {
