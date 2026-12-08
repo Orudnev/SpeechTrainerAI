@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Owns microphone capture and route for a training session, independently of ASR. */
 final class AudioCaptureManager {
     interface ForwardingState { boolean shouldResume(); }
-    interface CaptureFailureListener { void onFailure(String engineId, String sessionId); }
+    interface CaptureFailureListener { void onFailure(long captureGeneration); }
     private static final String TAG = "AudioCapture";
     private static final int SAMPLE_RATE = 16000;
     private final Context context;
@@ -51,6 +51,8 @@ final class AudioCaptureManager {
     boolean isRunning() { return running; }
     boolean hasResources() { synchronized (lifecycleLock) { return record != null || reader != null || running; } }
     boolean isForwardingEnabled() { return forwarding.get(); }
+    long currentGeneration() { return generation.get(); }
+    boolean isCurrentGeneration(long token) { return generation.get() == token; }
 
     void enableAudioForwarding(String engineId, String sessionId, Runnable stateTransition) {
         synchronized (forwardingGate) {
@@ -186,15 +188,8 @@ final class AudioCaptureManager {
         } catch (RuntimeException e) {
             if (running && token == generation.get()) {
                 Log.e(TAG, "Audio capture read failed", e);
-                String failedEngineId;
-                String failedSessionId;
-                synchronized (forwardingGate) {
-                    failedEngineId = forwardingEngineId;
-                    failedSessionId = forwardingSessionId;
-                }
                 Thread failedReader = Thread.currentThread();
-                new Thread(() -> cleanupAfterReadFailure(activeRecord, token, failedReader,
-                                failedEngineId, failedSessionId),
+                new Thread(() -> cleanupAfterReadFailure(activeRecord, token, failedReader),
                         "AudioCaptureFailureCleanup").start();
             }
         }
@@ -202,7 +197,7 @@ final class AudioCaptureManager {
 
     // AIR21: Release only the failed capture generation, then notify JS via callback.
     private void cleanupAfterReadFailure(AudioRecord failedRecord, long failedGeneration,
-                                         Thread failedReader, String failedEngineId, String failedSessionId) {
+                                         Thread failedReader) {
         try {
             failedReader.join();
         } catch (InterruptedException e) {
@@ -227,7 +222,7 @@ final class AudioCaptureManager {
             Log.i(TAG, "AudioCapture failed generation cleaned up elapsedRealtime="
                     + SystemClock.elapsedRealtime());
         }
-        if (cleanedUp) onCaptureFailure.onFailure(failedEngineId, failedSessionId);
+        if (cleanedUp) notifyCaptureFailure(failedGeneration);
     }
 
     // AIR20: Recreate capture route/AudioRecord and restore forwarding if ASR is active.
@@ -243,18 +238,12 @@ final class AudioCaptureManager {
                 synchronized (lifecycleLock) {
                     if (token != generation.get() || !running) return;
                     boolean restoreForwarding = isForwardingEnabled();
-                    String failedEngineId;
-                    String failedSessionId;
-                    synchronized (forwardingGate) {
-                        failedEngineId = forwardingEngineId;
-                        failedSessionId = forwardingSessionId;
-                    }
                     long recoveryStartedAt = SystemClock.elapsedRealtime();
                     Log.w(TAG, "Bluetooth route changed; AudioCapture recovery started elapsedRealtime=" + recoveryStartedAt);
                     disableAudioForwarding();
                     running = false; // read() is expected to unblock during route replacement
                     if (!stopReaderAndRelease()) {
-                        onCaptureFailure.onFailure(failedEngineId, failedSessionId);
+                        notifyCaptureFailure(token);
                         return;
                     }
                     try {
@@ -285,7 +274,7 @@ final class AudioCaptureManager {
                         releaseRecord();
                         input.release();
                         Log.e(TAG, "AudioCapture recovery failed", e);
-                        onCaptureFailure.onFailure(failedEngineId, failedSessionId);
+                        notifyCaptureFailure(token);
                     }
                 }
             } finally {
@@ -297,6 +286,10 @@ final class AudioCaptureManager {
                 recoverAfterBluetoothDeviceChange(token, false);
             }
         }, "AudioCaptureRecovery").start();
+    }
+
+    private void notifyCaptureFailure(long failedGeneration) {
+        new Thread(() -> onCaptureFailure.onFailure(failedGeneration), "AudioCaptureFailureDispatch").start();
     }
 
     // AIR19: Stop reader, release AudioRecord and clear the selected audio route.

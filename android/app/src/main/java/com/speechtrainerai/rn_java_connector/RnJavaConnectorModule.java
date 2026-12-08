@@ -101,7 +101,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     // Audio capture owns its own lifecycle and forwards PCM only when ASR is active.
     private AudioCaptureManager audioCaptureManager;
-    private final PcmAudioRouter pcmAudioRouter = new PcmAudioRouter();
+    private final PcmAudioRouter pcmAudioRouter;
     private final Object audioLock = new Object();
     private volatile boolean moduleInvalidated = false;
     private volatile String forwardingSessionId;
@@ -132,10 +132,11 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         super(ctx);
         reactContext = ctx;
         moduleInstance = this;
+        pcmAudioRouter = new PcmAudioRouter(this::onPcmConsumerFailure);
         // Capture reads once; the router shares an immutable copy across external ASR consumers.
-        audioCaptureManager = new AudioCaptureManager(ctx, (data, frames, engineId, sessionId) ->
-                pcmAudioRouter.offer(data, frames), (engineId, sessionId) -> emitAudioCaptureError(engineId, sessionId,
-                        "AUDIO_READ_FAILED", "Audio capture stopped unexpectedly"),
+        audioCaptureManager = new AudioCaptureManager(ctx,
+                (data, frames, engineId, sessionId) -> pcmAudioRouter.offer(data, frames),
+                this::onAudioCaptureFailure,
                 this::hasActiveForwardingRuntime);
 
         Log.i("TTS", "Initializing TextToSpeech...");
@@ -633,6 +634,62 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }, "AsrSessionStop").start();
     }
 
+    private void runStopActionDetached(StopAction stopAction) {
+        if (stopAction == null) return;
+        new Thread(() -> {
+            try { stopAction.operation.run(); }
+            catch (RuntimeException e) { Log.e("RnJavaConnector", "ASR failure cleanup failed", e); }
+            finally { if (stopAction.countsTowardStopCalls) onStopActionFinished(); }
+        }, "AsrFailureStop").start();
+    }
+
+    private void onPcmConsumerFailure(String engineId, String sessionId, PcmAudioRouter.Failure failure) {
+        AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.get(engineId, sessionId);
+        if (runtime == null) return;
+        if (failure == PcmAudioRouter.Failure.WORKER_DRAIN_TIMEOUT
+                || failure == PcmAudioRouter.Failure.WORKER_DRAIN_INTERRUPTED) {
+            dispatchSessionEnded(runtime, failure == PcmAudioRouter.Failure.WORKER_DRAIN_TIMEOUT
+                    ? "pcm-worker-drain-timeout" : "pcm-worker-drain-interrupted");
+            return;
+        }
+        StopAction action;
+        synchronized (audioLock) {
+            runtime = sessionRuntimes.get(engineId, sessionId);
+            action = runtime != null && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                    ? beginStopRuntimeLocked(runtime) : null;
+        }
+        if (action != null) {
+            dispatchSessionEnded(runtime, "pcm-consumer-failed");
+            runStopActionDetached(action);
+        }
+    }
+
+    private void onAudioCaptureFailure(long failedCaptureGeneration) {
+        List<AsrSessionRuntimeRegistry.Runtime> affected = new ArrayList<>();
+        List<StopAction> actions = new ArrayList<>();
+        synchronized (audioLock) {
+            long currentGeneration = audioCaptureManager.currentGeneration();
+            if (failedCaptureGeneration != currentGeneration || !audioCaptureManager.isCurrentGeneration(failedCaptureGeneration)) {
+                Log.i("RnJavaConnector", "Ignoring stale AudioCapture failure generation=" + failedCaptureGeneration);
+                return;
+            }
+            AudioCaptureFailureFanout.dispatch(failedCaptureGeneration, currentGeneration,
+                    sessionRuntimes.snapshot(), runtime -> {
+                StopAction action = beginStopRuntimeLocked(runtime);
+                if (action != null) {
+                    affected.add(runtime);
+                    actions.add(action);
+                }
+            });
+        }
+        for (int i = 0; i < affected.size(); i++) {
+            AsrSessionRuntimeRegistry.Runtime runtime = affected.get(i);
+            emitAudioCaptureError(runtime.engineId, runtime.sessionId,
+                    "AUDIO_READ_FAILED", "Audio capture stopped unexpectedly");
+            runStopActionDetached(actions.get(i));
+        }
+    }
+
     /** Called with audioLock held; only state changes happen here. */
     private StopAction beginStopRuntimeLocked(AsrSessionRuntimeRegistry.Runtime runtime) {
         if (runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
@@ -644,9 +701,19 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         sessionLifecycleHandler.postDelayed(runtime.terminalTimeout, 3000L);
         shutdownCoordinator.stopCallStarted();
         return new StopAction(() -> {
-            if (runtime.engine.needsExternalAudio()
-                    && !pcmAudioRouter.drainAndRemove(runtime.engineId, runtime.sessionId)) {
-                throw new IllegalStateException("Interrupted while draining PCM consumer " + runtime.sessionId);
+            if (runtime.engine.needsExternalAudio()) {
+                PcmAudioRouter.DrainResult drain = pcmAudioRouter.drainAndRemove(runtime.engineId, runtime.sessionId);
+                if (drain == PcmAudioRouter.DrainResult.TIMED_OUT
+                        || drain == PcmAudioRouter.DrainResult.INTERRUPTED) {
+                    dispatchSessionEnded(runtime, drain == PcmAudioRouter.DrainResult.TIMED_OUT
+                            ? "pcm-worker-drain-timeout" : "pcm-worker-drain-interrupted");
+                    throw new IllegalStateException("PCM worker did not drain for session " + runtime.sessionId
+                            + " result=" + drain); // Never race stopRecognition against an unfinished pushAudio.
+                }
+                if (drain == PcmAudioRouter.DrainResult.FAILED) {
+                    Log.e("RnJavaConnector", "PCM consumer failed before stop; worker exited, stopping session="
+                            + runtime.sessionId);
+                }
             }
             try { runtime.engine.stopRecognition(runtime.sessionId); }
             catch (RuntimeException e) {
@@ -828,6 +895,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
         new Thread(() -> {
             try {
+                pcmAudioRouter.shutdown();
                 boolean nativeShutdownWasCalled = shutdownAllEngines();
                 if (!nativeShutdownWasCalled) nativeShutdown();
             } catch (RuntimeException e) {
@@ -871,12 +939,22 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             AsrEngine engine = asrManager.getEngine(engineId);
             if (engine == null) continue;
             if (engineId.startsWith("vosk-")) {
+                if (pcmAudioRouter.hasLiveWorkerForEngine("vosk-en")
+                        || pcmAudioRouter.hasLiveWorkerForEngine("vosk-ru")) {
+                    Log.e("RnJavaConnector", "Skipping native Vosk shutdown while a PCM pushAudio worker is still running");
+                    voskShutdown = true; // Also suppress global nativeShutdown below.
+                    continue;
+                }
                 if (!voskShutdown) {
                     try { engine.shutdown(); }
                     catch (RuntimeException e) { Log.e("RnJavaConnector", "Vosk shutdown failed", e); }
                 }
                 voskShutdown = true;
             } else {
+                if (pcmAudioRouter.hasLiveWorkerForEngine(engineId)) {
+                    Log.e("RnJavaConnector", "Skipping engine shutdown while PCM worker is still running: " + engineId);
+                    continue;
+                }
                 try { engine.shutdown(); }
                 catch (RuntimeException e) { Log.e("RnJavaConnector", "Engine shutdown failed: " + engineId, e); }
             }

@@ -13,7 +13,13 @@ import java.util.Map;
 /** Fans each captured PCM block out to independently bounded external ASR consumers. */
 final class PcmAudioRouter {
     static final int DEFAULT_CAPACITY = 8;
+    static final long WORKER_DRAIN_TIMEOUT_MILLIS = 2000L;
     private static final String TAG = "PcmAudioRouter";
+
+    enum DrainResult { DRAINED, FAILED, TIMED_OUT, INTERRUPTED }
+    enum Failure { PUSH_AUDIO_FAILED, WORKER_DRAIN_TIMEOUT, WORKER_DRAIN_INTERRUPTED }
+    enum ConsumerState { ACCEPTING, DRAINING, FAILED }
+    interface FailureListener { void onFailure(String engineId, String sessionId, Failure failure); }
 
     private static final class Chunk {
         final short[] data;
@@ -27,9 +33,10 @@ final class PcmAudioRouter {
         final AsrEngine engine;
         final ArrayDeque<Chunk> queue = new ArrayDeque<>();
         final Thread worker;
-        boolean accepting = true;
-        boolean closing;
+        ConsumerState state = ConsumerState.ACCEPTING;
         boolean processing;
+        boolean failureReported;
+        Failure failure;
         long dropped;
 
         Consumer(String engineId, String sessionId, AsrEngine engine, Runnable work) {
@@ -44,12 +51,19 @@ final class PcmAudioRouter {
     private final Object lock = new Object();
     private final Map<String, Consumer> consumers = new HashMap<>();
     private final int capacity;
+    private final long workerDrainTimeoutMillis;
+    private final FailureListener failureListener;
     private boolean closed;
 
-    PcmAudioRouter() { this(DEFAULT_CAPACITY); }
-    PcmAudioRouter(int capacity) {
+    PcmAudioRouter() { this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, (e, s, f) -> { }); }
+    PcmAudioRouter(int capacity) { this(capacity, WORKER_DRAIN_TIMEOUT_MILLIS, (e, s, f) -> { }); }
+    PcmAudioRouter(FailureListener listener) { this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, listener); }
+    PcmAudioRouter(int capacity, long workerDrainTimeoutMillis, FailureListener listener) {
         if (capacity < 1) throw new IllegalArgumentException("capacity must be positive");
+        if (workerDrainTimeoutMillis < 1) throw new IllegalArgumentException("workerDrainTimeoutMillis must be positive");
         this.capacity = capacity;
+        this.workerDrainTimeoutMillis = workerDrainTimeoutMillis;
+        this.failureListener = listener;
     }
 
     boolean register(String engineId, String sessionId, AsrEngine engine) {
@@ -69,8 +83,7 @@ final class PcmAudioRouter {
         synchronized (lock) {
             Consumer consumer = consumers.get(key(engineId, sessionId));
             if (consumer != null) synchronized (consumer) {
-                consumer.accepting = false;
-                consumer.closing = true;
+                if (consumer.state == ConsumerState.ACCEPTING) consumer.state = ConsumerState.DRAINING;
                 consumer.notifyAll();
             }
         }
@@ -86,7 +99,7 @@ final class PcmAudioRouter {
             Chunk chunk = new Chunk(copy, frames);
             for (Consumer consumer : consumers.values()) {
                 synchronized (consumer) {
-                    if (!consumer.accepting || consumer.closing) continue;
+                    if (consumer.state != ConsumerState.ACCEPTING) continue;
                     if (consumer.queue.size() == capacity) {
                         consumer.queue.removeFirst();
                         consumer.dropped++;
@@ -99,20 +112,45 @@ final class PcmAudioRouter {
     }
 
     /** Stops accepting new chunks, drains accepted work, then removes the session consumer. */
-    boolean drainAndRemove(String engineId, String sessionId) {
+    DrainResult drainAndRemove(String engineId, String sessionId) {
         Consumer consumer;
         synchronized (lock) {
             consumer = consumers.get(key(engineId, sessionId));
-            if (consumer == null) return true;
-            synchronized (consumer) { consumer.accepting = false; consumer.closing = true; consumer.notifyAll(); }
+            if (consumer == null) return DrainResult.DRAINED;
+            synchronized (consumer) {
+                if (consumer.state == ConsumerState.FAILED
+                        && consumer.failure == Failure.WORKER_DRAIN_TIMEOUT
+                        && consumer.worker.isAlive()) return DrainResult.TIMED_OUT;
+                if (consumer.state == ConsumerState.ACCEPTING) consumer.state = ConsumerState.DRAINING;
+                consumer.notifyAll();
+            }
         }
         if (consumer.worker != Thread.currentThread()) {
-            try { consumer.worker.join(); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            try { consumer.worker.join(workerDrainTimeoutMillis); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                failConsumer(consumer, Failure.WORKER_DRAIN_INTERRUPTED);
+                return DrainResult.INTERRUPTED;
+            }
         }
+        if (consumer.worker.isAlive()) {
+            int remaining;
+            synchronized (consumer) {
+                consumer.state = ConsumerState.FAILED;
+                consumer.failure = Failure.WORKER_DRAIN_TIMEOUT;
+                remaining = consumer.queue.size();
+                consumer.queue.clear();
+                consumer.notifyAll();
+            }
+            logFailure("PCM worker drain timed out engine=" + engineId + " session=" + sessionId
+                    + " state=FAILED processing=" + consumer.processing + " queuedChunks=" + remaining, null);
+            reportFailure(consumer, Failure.WORKER_DRAIN_TIMEOUT);
+            return DrainResult.TIMED_OUT;
+        }
+        boolean failed;
+        synchronized (consumer) { failed = consumer.state == ConsumerState.FAILED; consumer.queue.clear(); }
         synchronized (lock) { consumers.remove(key(engineId, sessionId), consumer); }
-        synchronized (consumer) { consumer.queue.clear(); }
-        return true;
+        return failed ? DrainResult.FAILED : DrainResult.DRAINED;
     }
 
     void shutdown() {
@@ -141,31 +179,92 @@ final class PcmAudioRouter {
         }
     }
 
+    boolean hasLiveWorkerForEngine(String engineId) {
+        synchronized (lock) {
+            for (Consumer consumer : consumers.values()) {
+                if (consumer.engineId.equals(engineId) && consumer.worker.isAlive()) return true;
+            }
+            return false;
+        }
+    }
+
+    boolean isAccepting(String engineId, String sessionId) {
+        synchronized (lock) {
+            Consumer consumer = consumers.get(key(engineId, sessionId));
+            if (consumer == null) return false;
+            synchronized (consumer) { return consumer.state == ConsumerState.ACCEPTING; }
+        }
+    }
+
     private void workLoop(String key, Consumer consumer) {
         try {
             while (true) {
-                Chunk chunk;
+                Chunk chunk = null;
+                boolean interrupted = false;
                 synchronized (consumer) {
-                    while (consumer.queue.isEmpty() && !consumer.closing) {
+                    while (consumer.queue.isEmpty() && consumer.state == ConsumerState.ACCEPTING) {
                         try { consumer.wait(); }
-                        catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                        catch (InterruptedException e) {
+                            interrupted = true;
+                            break;
+                        }
                     }
-                    if (consumer.queue.isEmpty() && consumer.closing) return;
-                    chunk = consumer.queue.removeFirst();
-                    consumer.processing = true;
+                    if (!interrupted) {
+                        if (consumer.queue.isEmpty() && consumer.state != ConsumerState.ACCEPTING) return;
+                        chunk = consumer.queue.removeFirst();
+                        consumer.processing = true;
+                    }
+                }
+                if (interrupted) {
+                    failConsumer(consumer, Failure.WORKER_DRAIN_INTERRUPTED);
+                    Thread.currentThread().interrupt();
+                    return;
                 }
                 try { consumer.engine.pushAudio(chunk.data, chunk.frames, consumer.sessionId); }
                 catch (Throwable error) {
-                    Log.e(TAG, "PCM consumer failed engine=" + consumer.engineId + " session=" + consumer.sessionId, error);
+                    logFailure("PCM consumer failed engine=" + consumer.engineId + " session=" + consumer.sessionId, error);
+                    failConsumer(consumer, Failure.PUSH_AUDIO_FAILED);
                 } finally {
                     synchronized (consumer) { consumer.processing = false; consumer.notifyAll(); }
                 }
             }
         } finally {
             synchronized (lock) {
-                if (consumers.get(key) == consumer && consumer.closing) consumers.remove(key);
+                // A timed-out consumer stays visible for as long as pushAudio is executing.
+                // Once this finally block is reached, it is safe to release the quarantine entry.
+                boolean workerFinished = consumer.state == ConsumerState.DRAINING
+                        || (consumer.state == ConsumerState.FAILED
+                        && consumer.failure == Failure.WORKER_DRAIN_TIMEOUT);
+                if (consumers.get(key) == consumer && workerFinished) consumers.remove(key);
             }
             synchronized (consumer) { consumer.queue.clear(); consumer.notifyAll(); }
+        }
+    }
+
+    private void failConsumer(Consumer consumer, Failure failure) {
+        synchronized (consumer) {
+            consumer.state = ConsumerState.FAILED;
+            if (consumer.failure == null) consumer.failure = failure;
+            consumer.queue.clear();
+            consumer.notifyAll();
+        }
+        reportFailure(consumer, failure);
+    }
+
+    private void reportFailure(Consumer consumer, Failure failure) {
+        synchronized (consumer) {
+            if (consumer.failureReported) return;
+            consumer.failureReported = true;
+        }
+        failureListener.onFailure(consumer.engineId, consumer.sessionId, failure);
+    }
+
+    private static void logFailure(String message, Throwable error) {
+        try {
+            if (error == null) Log.e(TAG, message);
+            else Log.e(TAG, message, error);
+        } catch (RuntimeException ignored) {
+            // Android's local unit-test stub throws when Log is not mocked.
         }
     }
 
