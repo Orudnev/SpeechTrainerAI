@@ -20,6 +20,13 @@ final class PcmAudioRouter {
     enum Failure { PUSH_AUDIO_FAILED, WORKER_DRAIN_TIMEOUT, WORKER_DRAIN_INTERRUPTED }
     enum ConsumerState { ACCEPTING, DRAINING, FAILED }
     interface FailureListener { void onFailure(String engineId, String sessionId, Failure failure); }
+    interface DeferredCleanup {
+        /** Called when the timeout is committed; must only record state and return promptly. */
+        default void onDrainTimedOut() { }
+        /** Runs after pushAudio has returned, on the consumer worker, before it is released. */
+        void onWorkerExit();
+    }
+    interface WorkerExitListener { void onWorkerExit(String engineId, String sessionId, AsrEngine engine); }
 
     private static final class Chunk {
         final short[] data;
@@ -35,6 +42,9 @@ final class PcmAudioRouter {
         final Thread worker;
         ConsumerState state = ConsumerState.ACCEPTING;
         boolean processing;
+        boolean workerExited;
+        boolean deferredCleanupInvoked;
+        DeferredCleanup deferredCleanup;
         boolean failureReported;
         Failure failure;
         long dropped;
@@ -53,17 +63,26 @@ final class PcmAudioRouter {
     private final int capacity;
     private final long workerDrainTimeoutMillis;
     private final FailureListener failureListener;
+    private final WorkerExitListener workerExitListener;
     private boolean closed;
 
-    PcmAudioRouter() { this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, (e, s, f) -> { }); }
-    PcmAudioRouter(int capacity) { this(capacity, WORKER_DRAIN_TIMEOUT_MILLIS, (e, s, f) -> { }); }
-    PcmAudioRouter(FailureListener listener) { this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, listener); }
+    PcmAudioRouter() { this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, (e, s, f) -> { }, (e, s, engine) -> { }); }
+    PcmAudioRouter(int capacity) { this(capacity, WORKER_DRAIN_TIMEOUT_MILLIS, (e, s, f) -> { }, (e, s, engine) -> { }); }
+    PcmAudioRouter(FailureListener listener) { this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, listener, (e, s, engine) -> { }); }
+    PcmAudioRouter(FailureListener listener, WorkerExitListener workerExitListener) {
+        this(DEFAULT_CAPACITY, WORKER_DRAIN_TIMEOUT_MILLIS, listener, workerExitListener);
+    }
     PcmAudioRouter(int capacity, long workerDrainTimeoutMillis, FailureListener listener) {
+        this(capacity, workerDrainTimeoutMillis, listener, (e, s, engine) -> { });
+    }
+    PcmAudioRouter(int capacity, long workerDrainTimeoutMillis, FailureListener listener,
+                   WorkerExitListener workerExitListener) {
         if (capacity < 1) throw new IllegalArgumentException("capacity must be positive");
         if (workerDrainTimeoutMillis < 1) throw new IllegalArgumentException("workerDrainTimeoutMillis must be positive");
         this.capacity = capacity;
         this.workerDrainTimeoutMillis = workerDrainTimeoutMillis;
         this.failureListener = listener;
+        this.workerExitListener = workerExitListener;
     }
 
     boolean register(String engineId, String sessionId, AsrEngine engine) {
@@ -113,14 +132,21 @@ final class PcmAudioRouter {
 
     /** Stops accepting new chunks, drains accepted work, then removes the session consumer. */
     DrainResult drainAndRemove(String engineId, String sessionId) {
+        return drainAndRemove(engineId, sessionId, null);
+    }
+
+    /** A timed out worker owns deferredCleanup until its pushAudio call has returned. */
+    DrainResult drainAndRemove(String engineId, String sessionId, DeferredCleanup deferredCleanup) {
         Consumer consumer;
         synchronized (lock) {
             consumer = consumers.get(key(engineId, sessionId));
             if (consumer == null) return DrainResult.DRAINED;
             synchronized (consumer) {
                 if (consumer.state == ConsumerState.FAILED
-                        && consumer.failure == Failure.WORKER_DRAIN_TIMEOUT
-                        && consumer.worker.isAlive()) return DrainResult.TIMED_OUT;
+                        && consumer.worker.isAlive()) {
+                    if (consumer.failure == Failure.WORKER_DRAIN_TIMEOUT) return DrainResult.TIMED_OUT;
+                    if (consumer.failure == Failure.WORKER_DRAIN_INTERRUPTED) return DrainResult.INTERRUPTED;
+                }
                 if (consumer.state == ConsumerState.ACCEPTING) consumer.state = ConsumerState.DRAINING;
                 consumer.notifyAll();
             }
@@ -129,23 +155,46 @@ final class PcmAudioRouter {
             try { consumer.worker.join(workerDrainTimeoutMillis); }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                failConsumer(consumer, Failure.WORKER_DRAIN_INTERRUPTED);
+                synchronized (consumer) {
+                    consumer.state = ConsumerState.FAILED;
+                    consumer.failure = Failure.WORKER_DRAIN_INTERRUPTED;
+                    consumer.deferredCleanup = deferredCleanup;
+                    consumer.queue.clear();
+                    consumer.notifyAll();
+                }
+                reportFailure(consumer, Failure.WORKER_DRAIN_INTERRUPTED);
                 return DrainResult.INTERRUPTED;
             }
         }
+        boolean timedOut = false;
         if (consumer.worker.isAlive()) {
             int remaining;
             synchronized (consumer) {
-                consumer.state = ConsumerState.FAILED;
-                consumer.failure = Failure.WORKER_DRAIN_TIMEOUT;
-                remaining = consumer.queue.size();
-                consumer.queue.clear();
-                consumer.notifyAll();
+                if (!consumer.workerExited) {
+                    consumer.state = ConsumerState.FAILED;
+                    consumer.failure = Failure.WORKER_DRAIN_TIMEOUT;
+                    consumer.deferredCleanup = deferredCleanup;
+                    remaining = consumer.queue.size();
+                    consumer.queue.clear();
+                    consumer.notifyAll();
+                    timedOut = true;
+                } else {
+                    remaining = 0;
+                }
             }
-            logFailure("PCM worker drain timed out engine=" + engineId + " session=" + sessionId
-                    + " state=FAILED processing=" + consumer.processing + " queuedChunks=" + remaining, null);
-            reportFailure(consumer, Failure.WORKER_DRAIN_TIMEOUT);
-            return DrainResult.TIMED_OUT;
+            if (timedOut) {
+                if (deferredCleanup != null) {
+                    try { deferredCleanup.onDrainTimedOut(); }
+                    catch (Throwable error) {
+                        logFailure("Could not record deferred cleanup engine=" + engineId
+                                + " session=" + sessionId, error);
+                    }
+                }
+                logFailure("PCM worker drain timed out engine=" + engineId + " session=" + sessionId
+                        + " state=FAILED processing=" + consumer.processing + " queuedChunks=" + remaining, null);
+                reportFailure(consumer, Failure.WORKER_DRAIN_TIMEOUT);
+                return DrainResult.TIMED_OUT;
+            }
         }
         boolean failed;
         synchronized (consumer) { failed = consumer.state == ConsumerState.FAILED; consumer.queue.clear(); }
@@ -183,6 +232,46 @@ final class PcmAudioRouter {
         synchronized (lock) {
             for (Consumer consumer : consumers.values()) {
                 if (consumer.engineId.equals(engineId) && consumer.worker.isAlive()) return true;
+            }
+            return false;
+        }
+    }
+
+    boolean hasLiveVoskWorker() {
+        synchronized (lock) {
+            for (Consumer consumer : consumers.values()) {
+                if (consumer.engineId.startsWith("vosk-") && consumer.worker.isAlive()) return true;
+            }
+            return false;
+        }
+    }
+
+    boolean hasLiveWorkers() {
+        synchronized (lock) {
+            for (Consumer consumer : consumers.values()) if (consumer.worker.isAlive()) return true;
+            return false;
+        }
+    }
+
+    List<String> liveWorkerDescriptions() {
+        List<String> descriptions = new ArrayList<>();
+        synchronized (lock) {
+            for (Consumer consumer : consumers.values()) {
+                if (!consumer.worker.isAlive()) continue;
+                synchronized (consumer) {
+                    descriptions.add("engine=" + consumer.engineId + " session=" + consumer.sessionId
+                            + " state=" + consumer.state + " processing=" + consumer.processing
+                            + " queuedChunks=" + consumer.queue.size());
+                }
+            }
+        }
+        return descriptions;
+    }
+
+    boolean hasLiveWorkerForEngineInstance(AsrEngine engine) {
+        synchronized (lock) {
+            for (Consumer consumer : consumers.values()) {
+                if (consumer.engine == engine && consumer.worker.isAlive()) return true;
             }
             return false;
         }
@@ -229,15 +318,38 @@ final class PcmAudioRouter {
                 }
             }
         } finally {
+            DeferredCleanup deferredCleanup = null;
+            synchronized (consumer) {
+                consumer.workerExited = true;
+                if (consumer.state == ConsumerState.FAILED
+                        && (consumer.failure == Failure.WORKER_DRAIN_TIMEOUT
+                        || consumer.failure == Failure.WORKER_DRAIN_INTERRUPTED)
+                        && !consumer.deferredCleanupInvoked) {
+                    consumer.deferredCleanupInvoked = true;
+                    deferredCleanup = consumer.deferredCleanup;
+                }
+            }
+            if (deferredCleanup != null) {
+                try { deferredCleanup.onWorkerExit(); }
+                catch (Throwable error) {
+                    logFailure("Deferred ASR cleanup failed engine=" + consumer.engineId
+                            + " session=" + consumer.sessionId, error);
+                }
+            }
             synchronized (lock) {
-                // A timed-out consumer stays visible for as long as pushAudio is executing.
-                // Once this finally block is reached, it is safe to release the quarantine entry.
+                // A failed consumer stays visible until deferred engine cleanup has returned.
                 boolean workerFinished = consumer.state == ConsumerState.DRAINING
                         || (consumer.state == ConsumerState.FAILED
-                        && consumer.failure == Failure.WORKER_DRAIN_TIMEOUT);
+                        && (consumer.failure == Failure.WORKER_DRAIN_TIMEOUT
+                        || consumer.failure == Failure.WORKER_DRAIN_INTERRUPTED));
                 if (consumers.get(key) == consumer && workerFinished) consumers.remove(key);
             }
             synchronized (consumer) { consumer.queue.clear(); consumer.notifyAll(); }
+            try { workerExitListener.onWorkerExit(consumer.engineId, consumer.sessionId, consumer.engine); }
+            catch (Throwable error) {
+                logFailure("PCM worker exit callback failed engine=" + consumer.engineId
+                        + " session=" + consumer.sessionId, error);
+            }
         }
     }
 

@@ -17,18 +17,32 @@ public class PcmAudioRouterTest {
         final CountDownLatch release = new CountDownLatch(1);
         volatile boolean block;
         volatile boolean fail;
+        volatile boolean inPushAudio;
+        volatile boolean stopOverlappedPush;
+        volatile boolean shutdownOverlappedPush;
+        volatile int stopCalls;
+        volatile int shutdownCalls;
         @Override public String getId() { return "fake"; }
         @Override public boolean needsExternalAudio() { return true; }
         @Override public boolean init() { return true; }
         @Override public boolean loadModel(String path) { return true; }
         @Override public boolean startRecognition(String sessionId) { return true; }
         @Override public void pushAudio(short[] data, int frames, String sessionId) {
-            arrays.add(data); values.add((int) data[0]); firstEntered.countDown();
-            if (block) try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            if (fail) throw new RuntimeException("expected");
+            inPushAudio = true;
+            try {
+                arrays.add(data); values.add((int) data[0]); firstEntered.countDown();
+                if (block) try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (fail) throw new RuntimeException("expected");
+            } finally { inPushAudio = false; }
         }
-        @Override public void stopRecognition(String sessionId) { }
-        @Override public void shutdown() { }
+        @Override public void stopRecognition(String sessionId) {
+            stopCalls++;
+            if (inPushAudio) stopOverlappedPush = true;
+        }
+        @Override public void shutdown() {
+            shutdownCalls++;
+            if (inPushAudio) shutdownOverlappedPush = true;
+        }
     }
 
     private static void await(CountDownLatch latch) throws Exception { assertTrue(latch.await(2, TimeUnit.SECONDS)); }
@@ -124,6 +138,10 @@ public class PcmAudioRouterTest {
             awaitValue(healthy, 2);
             assertEquals(Collections.singletonList("hung-session:WORKER_DRAIN_TIMEOUT"), failures);
             assertEquals(Collections.singletonList(1), hung.values);
+            assertEquals(PcmAudioRouter.DrainResult.DRAINED,
+                    router.drainAndRemove("e2", "healthy-session"));
+            healthy.stopRecognition("healthy-session");
+            assertEquals(1, healthy.stopCalls);
             long shutdownStarted = System.nanoTime();
             router.shutdown();
             assertTrue("router shutdown must stay bounded with a hung worker",
@@ -136,6 +154,71 @@ public class PcmAudioRouterTest {
         while (router.hasLiveWorkerForEngine("e1") && System.nanoTime() < deadline) Thread.sleep(10);
         assertFalse(router.hasLiveWorkerForEngine("e1"));
         assertEquals(Collections.singletonList(1), hung.values);
+    }
+
+    @Test public void timedOutWorkerRunsDeferredStopExactlyOnceAfterPushReturns() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter(4, 80, (e, s, f) -> { });
+        FakeEngine engine = new FakeEngine(); engine.block = true;
+        AsrSessionRuntimeRegistry.Runtime runtime = new AsrSessionRuntimeRegistry.Runtime(
+                "fake", "deferred", AsrSessionRuntimeRegistry.Role.TRAINING, engine, 1L);
+        AsrEngineCleanupRegistry cleanup = new AsrEngineCleanupRegistry();
+        assertTrue(cleanup.quarantine(runtime));
+        CountDownLatch deferredStopFinished = new CountDownLatch(1);
+        router.register("fake", "deferred", engine);
+        router.offer(new short[]{3}, 1);
+        await(engine.firstEntered);
+
+        assertEquals(PcmAudioRouter.DrainResult.TIMED_OUT, router.drainAndRemove("fake", "deferred",
+                new PcmAudioRouter.DeferredCleanup() {
+                    @Override public void onWorkerExit() {
+                        cleanup.stopOnce(runtime);
+                        deferredStopFinished.countDown();
+                    }
+                }));
+        assertEquals(0, engine.stopCalls);
+        assertTrue(cleanup.isQuarantined(engine));
+
+        engine.release.countDown();
+        assertTrue("deferred stop should run when the worker exits",
+                deferredStopFinished.await(2, TimeUnit.SECONDS));
+        assertEquals(1, engine.stopCalls);
+        cleanup.stopOnce(runtime);
+        assertEquals("duplicate stop must be a no-op", 1, engine.stopCalls);
+        assertFalse(engine.stopOverlappedPush);
+        assertFalse(cleanup.isQuarantined(engine));
+        router.shutdown();
+    }
+
+    @Test public void workerFinishingAtTimeoutSignalStillGetsOneDeferredStop() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter(4, 80, (e, s, f) -> { });
+        FakeEngine engine = new FakeEngine(); engine.block = true;
+        AsrSessionRuntimeRegistry.Runtime runtime = new AsrSessionRuntimeRegistry.Runtime(
+                "fake", "boundary", AsrSessionRuntimeRegistry.Role.TRAINING, engine, 1L);
+        AsrEngineCleanupRegistry cleanup = new AsrEngineCleanupRegistry();
+        cleanup.quarantine(runtime);
+        CountDownLatch timedOut = new CountDownLatch(1);
+        CountDownLatch stopFinished = new CountDownLatch(1);
+        router.register("fake", "boundary", engine);
+        router.offer(new short[]{4}, 1);
+        await(engine.firstEntered);
+
+        PcmAudioRouter.DrainResult result = router.drainAndRemove("fake", "boundary",
+                new PcmAudioRouter.DeferredCleanup() {
+                    @Override public void onDrainTimedOut() {
+                        timedOut.countDown();
+                        engine.release.countDown(); // Release at the committed timeout boundary.
+                    }
+                    @Override public void onWorkerExit() {
+                        cleanup.stopOnce(runtime);
+                        stopFinished.countDown();
+                    }
+                });
+        assertTrue(timedOut.await(1, TimeUnit.SECONDS));
+        assertEquals(PcmAudioRouter.DrainResult.TIMED_OUT, result);
+        assertTrue(stopFinished.await(2, TimeUnit.SECONDS));
+        assertEquals(1, engine.stopCalls);
+        assertFalse(engine.stopOverlappedPush);
+        router.shutdown();
     }
 
     private static void awaitValue(FakeEngine engine, int expected) throws Exception {

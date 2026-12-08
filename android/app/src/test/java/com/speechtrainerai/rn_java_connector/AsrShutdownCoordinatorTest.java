@@ -57,6 +57,20 @@ public class AsrShutdownCoordinatorTest {
     }
 
     @Test
+    public void quarantinedWorkerReleasesCleanupClaimForLaterRetry() {
+        AsrShutdownCoordinator coordinator = new AsrShutdownCoordinator();
+        coordinator.begin(Collections.emptyList());
+        assertTrue(coordinator.claimCleanup());
+        // A live PCM worker prevents cleanup completion; retain shutdown state but permit
+        // one later attempt when the worker-exit callback arrives.
+        coordinator.releaseCleanupClaim();
+        assertFalse(coordinator.isCompleted());
+        assertTrue(coordinator.claimCleanup());
+        coordinator.complete();
+        assertTrue(coordinator.isCompleted());
+    }
+
+    @Test
     public void createdActionDoesNotDecrementActiveStopCallAccounting() {
         AsrShutdownCoordinator coordinator = new AsrShutdownCoordinator();
         coordinator.stopCallStarted(); // ACTIVE runtime has invoked engine.stop().

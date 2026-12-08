@@ -87,6 +87,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private final Set<String> initializedEngineIds = new HashSet<>();
     private final Map<String, String> modelPathsByEngine = new HashMap<>();
     private final AsrSessionRuntimeRegistry sessionRuntimes = new AsrSessionRuntimeRegistry();
+    private final AsrEngineCleanupRegistry engineCleanupRegistry = new AsrEngineCleanupRegistry();
     private final Handler sessionLifecycleHandler = new Handler(Looper.getMainLooper());
     private final AsrShutdownCoordinator shutdownCoordinator = new AsrShutdownCoordinator();
     private final Object lifecycleLock = new Object();
@@ -96,6 +97,10 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private volatile long lifecycleGeneration = 0;
     private boolean shutdownCaptureStopped = false;
     private boolean shutdownStopCallsFinished = false;
+    private boolean shutdownCleanupRunning = false;
+    private boolean shutdownCleanupQuarantined = false;
+    private boolean shutdownWorkerExitObserved = false;
+    private String shutdownCleanupFailure;
     private static final long SHUTDOWN_DEADLINE_MS = 7000L;
     private static final long DISPATCHER_DRAIN_TIMEOUT_MS = 2000L;
 
@@ -132,7 +137,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         super(ctx);
         reactContext = ctx;
         moduleInstance = this;
-        pcmAudioRouter = new PcmAudioRouter(this::onPcmConsumerFailure);
+        pcmAudioRouter = new PcmAudioRouter(this::onPcmConsumerFailure, this::onPcmWorkerExit);
         // Capture reads once; the router shares an immutable copy across external ASR consumers.
         audioCaptureManager = new AudioCaptureManager(ctx,
                 (data, frames, engineId, sessionId) -> pcmAudioRouter.offer(data, frames),
@@ -337,12 +342,17 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     }
 
     private void loadModelForSelectedEngineLocked(AsrEngine engine, String path, Promise p) {
+        if (engineCleanupRegistry.isQuarantined(engine) || pcmAudioRouter.hasLiveWorkerForEngineInstance(engine)) {
+            p.reject("ENGINE_CLEANUP_PENDING", "Cannot access an ASR engine with unresolved worker cleanup");
+            return;
+        }
         String previousPath = modelPathsByEngine.get(engine.getId());
         if (path.equals(previousPath)) {
             p.resolve(true);
             return;
         }
-        if (engine.getId().startsWith("vosk-") && hasLiveVoskRuntime()) {
+        if (engine.getId().startsWith("vosk-")
+                && (hasLiveVoskRuntime() || pcmAudioRouter.hasLiveVoskWorker())) {
             p.reject("VOSK_MODEL_BUSY", "Cannot replace the shared Vosk model while a Vosk session is active or draining");
             return;
         }
@@ -488,12 +498,29 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         if (next == null) { p.reject("ENGINE_NOT_FOUND", "Unknown engine: " + engineId); return; }
         synchronized (audioLock) {
             if (moduleInvalidated || shuttingDown) { p.reject("MODULE_SHUTTING_DOWN", "Module is shutting down"); return; }
+            if (engineCleanupRegistry.isQuarantined(next)) {
+                p.reject("ENGINE_CLEANUP_PENDING", "The requested ASR engine has unresolved session cleanup");
+                return;
+            }
+            if (pcmAudioRouter.hasLiveWorkerForEngineInstance(next)) {
+                p.reject("ENGINE_CLEANUP_PENDING", "The requested ASR engine still has an active PCM worker");
+                return;
+            }
+            if (next.getId().startsWith("vosk-") && pcmAudioRouter.hasLiveVoskWorker()) {
+                p.reject("ENGINE_CLEANUP_PENDING", "A Vosk PCM worker still owns the native singleton");
+                return;
+            }
             if (currentEngine == next) { p.resolve(true); return; }
             if (engineId.startsWith("vosk-") && hasLiveVoskRuntimeForOtherEngine(engineId)) {
                 p.reject("VOSK_SINGLETON_BUSY", "The native Vosk singleton is already used by another session");
                 return;
             }
             try {
+                if (currentEngine != null && (engineCleanupRegistry.isQuarantined(currentEngine)
+                        || pcmAudioRouter.hasLiveWorkerForEngineInstance(currentEngine))) {
+                    p.reject("ENGINE_CLEANUP_PENDING", "The current ASR engine still has unresolved worker cleanup");
+                    return;
+                }
                 if (currentEngine != null && !hasLiveRuntimeForEngine(currentEngine.getId())
                         && !(currentEngine.getId().startsWith("vosk-") && hasLiveVoskRuntime())) {
                     currentEngine.shutdown();
@@ -504,7 +531,13 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     return;
                 }
                 // nativeFullReset owns the singleton Vosk state; never reset it under a live Vosk runtime.
-                if (!hasLiveVoskRuntime()) nativeFullReset();
+                if (!hasLiveVoskRuntime()) {
+                    if (pcmAudioRouter.hasLiveVoskWorker()) {
+                        p.reject("ENGINE_CLEANUP_PENDING", "Vosk PCM cleanup is still pending");
+                        return;
+                    }
+                    nativeFullReset();
+                }
                 currentEngine = next;
                 p.resolve(true);
             } catch (Exception e) { p.reject("ENGINE_SWITCH_FAILED", e); }
@@ -517,6 +550,14 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             AsrEngine engine = asrManager.getEngine(engineId);
             if (moduleInvalidated || shuttingDown || role == null || engine == null || !initializedEngineIds.contains(engineId)) {
                 p.reject("SESSION_CREATE_FAILED", "Engine must be prepared and sessionRole must be training or command");
+                return;
+            }
+            if (engineCleanupRegistry.isQuarantined(engine)) {
+                p.reject("ENGINE_CLEANUP_PENDING", "This ASR engine still has unresolved session cleanup");
+                return;
+            }
+            if (pcmAudioRouter.hasLiveWorkerForEngineInstance(engine)) {
+                p.reject("ENGINE_CLEANUP_PENDING", "This ASR engine still has an active PCM worker");
                 return;
             }
             String sessionId = UUID.randomUUID().toString();
@@ -536,6 +577,14 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     ? null : sessionRuntimes.get(engineId, sessionId, role);
             if (runtime == null || runtime.engine != asrManager.getEngine(engineId)) {
                 p.reject("ENGINE_SESSION_MISMATCH", "No matching prepared engine session");
+                return;
+            }
+            if (engineCleanupRegistry.isQuarantined(runtime.engine)) {
+                p.reject("ENGINE_CLEANUP_PENDING", "This ASR engine still has unresolved session cleanup");
+                return;
+            }
+            if (pcmAudioRouter.hasLiveWorkerForEngineInstance(runtime.engine)) {
+                p.reject("ENGINE_CLEANUP_PENDING", "This ASR engine still has an active PCM worker");
                 return;
             }
             if (runtime.state != AsrSessionRuntimeRegistry.State.CREATED) {
@@ -664,6 +713,21 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
+    private void onPcmWorkerExit(String engineId, String sessionId, AsrEngine engine) {
+        String unresolvedSession = engineCleanupRegistry.unresolvedSessionId(engine);
+        if (unresolvedSession != null) {
+            Log.e("RnJavaConnector", "PCM worker exited with unresolved engine cleanup engine=" + engineId
+                    + " session=" + unresolvedSession + " workerSession=" + sessionId);
+        }
+        synchronized (audioLock) {
+            if (shutdownCleanupRunning) {
+                shutdownWorkerExitObserved = true;
+                return;
+            }
+        }
+        maybeFinalizeShutdown();
+    }
+
     private void onAudioCaptureFailure(long failedCaptureGeneration) {
         List<AsrSessionRuntimeRegistry.Runtime> affected = new ArrayList<>();
         List<StopAction> actions = new ArrayList<>();
@@ -696,13 +760,18 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
             return new StopAction(() -> dispatchSessionEnded(runtime, "stopped-before-start"), false);
         }
         if (!sessionRuntimes.beginDraining(runtime)) return null;
+        if (!engineCleanupRegistry.quarantine(runtime)) {
+            Log.e("RnJavaConnector", "Could not quarantine engine for stopping session=" + runtime.sessionId);
+        }
         stopForwardingForSessionLocked(runtime.sessionId);
         runtime.terminalTimeout = () -> dispatchSessionEnded(runtime, "terminal-timeout");
         sessionLifecycleHandler.postDelayed(runtime.terminalTimeout, 3000L);
         shutdownCoordinator.stopCallStarted();
         return new StopAction(() -> {
             if (runtime.engine.needsExternalAudio()) {
-                PcmAudioRouter.DrainResult drain = pcmAudioRouter.drainAndRemove(runtime.engineId, runtime.sessionId);
+                PcmAudioRouter.DrainResult drain = pcmAudioRouter.drainAndRemove(
+                        runtime.engineId, runtime.sessionId,
+                        () -> engineCleanupRegistry.stopOnce(runtime));
                 if (drain == PcmAudioRouter.DrainResult.TIMED_OUT
                         || drain == PcmAudioRouter.DrainResult.INTERRUPTED) {
                     dispatchSessionEnded(runtime, drain == PcmAudioRouter.DrainResult.TIMED_OUT
@@ -715,7 +784,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                             + runtime.sessionId);
                 }
             }
-            try { runtime.engine.stopRecognition(runtime.sessionId); }
+            try { engineCleanupRegistry.stopOnce(runtime); }
             catch (RuntimeException e) {
                 Log.w("RnJavaConnector", "ASR stop failed", e);
                 dispatchSessionEnded(runtime, "stop-failed");
@@ -800,6 +869,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     private void beginShutdown(Promise promise, boolean fromInvalidate) {
         List<StopAction> stopActions = new ArrayList<>();
         boolean alreadyComplete = false;
+        boolean retryCleanup = false;
         synchronized (lifecycleLock) {
             synchronized (audioLock) {
                 if (fromInvalidate) moduleInvalidated = true;
@@ -807,28 +877,38 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     alreadyComplete = true;
                 } else {
                     if (promise != null) shutdownPromises.add(promise);
-                    if (shuttingDown) return;
-                    shuttingDown = true;
-                    moduleInitialized = false;
-                    audioCaptureManager.disableAudioForwarding(() -> forwardingSessionId = null);
-                    List<AsrSessionRuntimeRegistry.Runtime> runtimes = sessionRuntimes.snapshot();
-                    List<String> sessionIds = new ArrayList<>();
-                    for (AsrSessionRuntimeRegistry.Runtime runtime : runtimes) sessionIds.add(runtime.sessionId);
-                    shutdownCoordinator.begin(sessionIds);
-                    for (AsrSessionRuntimeRegistry.Runtime runtime : runtimes) {
-                        if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
-                                || runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
-                            StopAction action = beginStopRuntimeLocked(runtime);
-                            if (action != null) stopActions.add(action);
+                    if (shuttingDown) {
+                        if (!shutdownCleanupQuarantined) return;
+                        shutdownCleanupQuarantined = false;
+                        shutdownCleanupFailure = null;
+                        retryCleanup = true;
+                    } else {
+                        shuttingDown = true;
+                        moduleInitialized = false;
+                        audioCaptureManager.disableAudioForwarding(() -> forwardingSessionId = null);
+                        List<AsrSessionRuntimeRegistry.Runtime> runtimes = sessionRuntimes.snapshot();
+                        List<String> sessionIds = new ArrayList<>();
+                        for (AsrSessionRuntimeRegistry.Runtime runtime : runtimes) sessionIds.add(runtime.sessionId);
+                        shutdownCoordinator.begin(sessionIds);
+                        for (AsrSessionRuntimeRegistry.Runtime runtime : runtimes) {
+                            if (runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                                    || runtime.state == AsrSessionRuntimeRegistry.State.CREATED) {
+                                StopAction action = beginStopRuntimeLocked(runtime);
+                                if (action != null) stopActions.add(action);
+                            }
                         }
+                        sessionLifecycleHandler.postDelayed(this::forceShutdownTimeout, SHUTDOWN_DEADLINE_MS);
                     }
-                    sessionLifecycleHandler.postDelayed(this::forceShutdownTimeout, SHUTDOWN_DEADLINE_MS);
                 }
             }
         }
         if (alreadyComplete) {
             if (promise != null) promise.resolve(null);
             if (fromInvalidate) clearModuleInstance();
+            return;
+        }
+        if (retryCleanup) {
+            maybeFinalizeShutdown();
             return;
         }
 
@@ -890,17 +970,30 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     private void maybeFinalizeShutdown() {
         synchronized (audioLock) {
-            if (!shutdownCaptureStopped || !shutdownStopCallsFinished || !shutdownCoordinator.claimCleanup()) return;
+            if (!shutdownCaptureStopped || !shutdownStopCallsFinished || shutdownCleanupRunning
+                    || !shutdownCoordinator.claimCleanup()) return;
+            shutdownCleanupRunning = true;
             sessionLifecycleHandler.removeCallbacksAndMessages(null);
         }
         new Thread(() -> {
+            boolean completed = false;
             try {
                 pcmAudioRouter.shutdown();
-                boolean nativeShutdownWasCalled = shutdownAllEngines();
-                if (!nativeShutdownWasCalled) nativeShutdown();
-            } catch (RuntimeException e) {
-                Log.e("RnJavaConnector", "ASR shutdown operation failed", e);
-            } finally {
+                if (pcmAudioRouter.hasLiveWorkers()) {
+                    shutdownCleanupFailure = "PCM workers still active: " + pcmAudioRouter.liveWorkerDescriptions();
+                    Log.e("RnJavaConnector", "ASR cleanup remains quarantined: " + shutdownCleanupFailure);
+                    return;
+                }
+                AsrEngineShutdown.Result result = shutdownAllEngines();
+                if (!result.complete) {
+                    shutdownCleanupFailure = "Engine shutdown incomplete: " + result.failures;
+                    Log.e("RnJavaConnector", "ASR cleanup remains quarantined: " + shutdownCleanupFailure);
+                    return;
+                }
+                if (!result.voskShutdownPerformed) nativeShutdown();
+                initializedEngineIds.clear();
+                modelPathsByEngine.clear();
+                engineCleanupRegistry.clearAfterGlobalShutdown();
                 forwardingSessionId = null;
                 currentEngine = null;
                 boolean dispatcherDrained = asrEventDispatcher.shutdownAndDrain(DISPATCHER_DRAIN_TIMEOUT_MS);
@@ -919,8 +1012,12 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                         if (!moduleInvalidated) shuttingDown = false;
                         shutdownStopCallsFinished = false;
                         shutdownCaptureStopped = false;
+                        shutdownCleanupQuarantined = false;
+                        shutdownCleanupFailure = null;
+                        shutdownWorkerExitObserved = false;
                     }
                 }
+                completed = true;
                 List<Promise> completedPromises;
                 synchronized (audioLock) {
                     completedPromises = new ArrayList<>(shutdownPromises);
@@ -928,40 +1025,47 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                 }
                 for (Promise pending : completedPromises) pending.resolve(null);
                 if (moduleInvalidated) clearModuleInstance();
+            } catch (RuntimeException | Error e) {
+                shutdownCleanupFailure = "ASR shutdown threw: " + e;
+                Log.e("RnJavaConnector", "ASR shutdown operation failed", e);
+            } finally {
+                if (!completed) rejectQuarantinedShutdownPromises();
+                else synchronized (audioLock) { shutdownCleanupRunning = false; }
             }
         }, "AsrShutdownCleanup").start();
     }
 
-    /** @return true when the Vosk engine has already performed nativeShutdown(). */
-    private boolean shutdownAllEngines() {
-        boolean voskShutdown = false;
-        for (String engineId : new String[]{"vosk-en", "vosk-ru", "openai-en", "openai-ru", "android-en", "android-ru"}) {
-            AsrEngine engine = asrManager.getEngine(engineId);
-            if (engine == null) continue;
-            if (engineId.startsWith("vosk-")) {
-                if (pcmAudioRouter.hasLiveWorkerForEngine("vosk-en")
-                        || pcmAudioRouter.hasLiveWorkerForEngine("vosk-ru")) {
-                    Log.e("RnJavaConnector", "Skipping native Vosk shutdown while a PCM pushAudio worker is still running");
-                    voskShutdown = true; // Also suppress global nativeShutdown below.
-                    continue;
-                }
-                if (!voskShutdown) {
-                    try { engine.shutdown(); }
-                    catch (RuntimeException e) { Log.e("RnJavaConnector", "Vosk shutdown failed", e); }
-                }
-                voskShutdown = true;
-            } else {
-                if (pcmAudioRouter.hasLiveWorkerForEngine(engineId)) {
-                    Log.e("RnJavaConnector", "Skipping engine shutdown while PCM worker is still running: " + engineId);
-                    continue;
-                }
-                try { engine.shutdown(); }
-                catch (RuntimeException e) { Log.e("RnJavaConnector", "Engine shutdown failed: " + engineId, e); }
-            }
+    private void rejectQuarantinedShutdownPromises() {
+        List<Promise> pending;
+        synchronized (audioLock) {
+            shutdownCleanupRunning = false;
+            shutdownCleanupQuarantined = true;
+            shutdownCoordinator.releaseCleanupClaim();
+            pending = new ArrayList<>(shutdownPromises);
+            shutdownPromises.clear();
         }
-        initializedEngineIds.clear();
-        modelPathsByEngine.clear();
-        return voskShutdown;
+        String failure = shutdownCleanupFailure == null ? "engine cleanup remains unresolved" : shutdownCleanupFailure;
+        for (Promise promise : pending) {
+            promise.reject("ASR_CLEANUP_PENDING", "ASR engine cleanup is still pending: " + failure);
+        }
+        boolean retry;
+        synchronized (audioLock) {
+            retry = shutdownWorkerExitObserved;
+            shutdownWorkerExitObserved = false;
+        }
+        if (retry) maybeFinalizeShutdown();
+    }
+
+    private AsrEngineShutdown.Result shutdownAllEngines() {
+        return AsrEngineShutdown.shutdownAll(asrManager, new AsrEngineShutdown.WorkerProbe() {
+            @Override public boolean hasWorker(AsrEngine engine) {
+                return pcmAudioRouter.hasLiveWorkerForEngineInstance(engine);
+            }
+            @Override public boolean hasAnyVoskWorker() {
+                return pcmAudioRouter.hasLiveWorkerForEngine("vosk-en")
+                        || pcmAudioRouter.hasLiveWorkerForEngine("vosk-ru");
+            }
+        });
     }
 
     private void emitAudioCaptureError(String engineId, String sessionId, String code, String message) {

@@ -7,6 +7,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Role-aware Java bookkeeping. The referenced AsrEngine may still have engine-specific limits. */
 final class AsrSessionRuntimeRegistry {
@@ -28,6 +29,9 @@ final class AsrSessionRuntimeRegistry {
         final Role role;
         final AsrEngine engine;
         final long lifecycleGeneration;
+        final AtomicBoolean stopAttempted = new AtomicBoolean();
+        volatile String stopFailure;
+        volatile boolean stopSucceeded;
         volatile State state = State.CREATED;
         Runnable terminalTimeout;
 

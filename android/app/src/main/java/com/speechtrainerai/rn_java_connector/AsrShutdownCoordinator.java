@@ -57,6 +57,10 @@ final class AsrShutdownCoordinator {
         return true;
     }
 
+    synchronized void releaseCleanupClaim() {
+        if (!completed) cleanupClaimed = false;
+    }
+
     synchronized void complete() { completed = true; }
     synchronized boolean isCompleted() { return completed; }
     synchronized boolean isStarted() { return started; }
