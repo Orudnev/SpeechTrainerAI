@@ -2,8 +2,9 @@
 
 #include "AudioBuffer.h"
 #include "Threading.h"
-#include <vosk_api.h>
+#include "VoskApi.h"
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,7 +17,7 @@ using ResultCallback = void (*)(const char*, const char*, const char*, const cha
 // pushing audio, stopping/joining, or delivering callbacks.
 class SpeechEngine {
 public:
-    SpeechEngine(std::string engineId, std::string sessionId, ResultCallback callback);
+    SpeechEngine(std::string engineId, std::string sessionId, ResultCallback callback, VoskApi& api);
     ~SpeechEngine();
     bool start(const std::string& modelPath);
     void pushAudio(const int16_t* data, size_t frames);
@@ -26,6 +27,7 @@ private:
     void emit(const char* type, const std::string& text);
     std::string engineId_, sessionId_;
     ResultCallback callback_;
+    VoskApi& api_;
     std::mutex inputMutex_;
     std::atomic<bool> started_{false};
     RecognitionThread recognition_;
@@ -36,6 +38,7 @@ private:
 
 class SpeechEngineRegistry {
 public:
+    explicit SpeechEngineRegistry(VoskApi& api = realVoskApi()) : api_(api) {}
     bool init(ResultCallback callback);
     bool start(const std::string& engineId, const std::string& sessionId, const std::string& modelPath);
     void push(const std::string& engineId, const std::string& sessionId, const int16_t* data, size_t frames);
@@ -43,10 +46,18 @@ public:
     void destroy(const std::string& engineId, const std::string& sessionId);
     void shutdown();
     bool isInitialized() const;
+    size_t sessionCount() const;
 private:
     static std::string key(const std::string& engineId, const std::string& sessionId);
+    // Each operation that leaves mutex_ holding a session increments inFlightOperations_.
+    // shutdown() closes admission, waits for those operations, swaps the registry, then
+    // stops/joins sessions without mutex_. init() waits for that drain to finish.
     mutable std::mutex mutex_;
+    std::condition_variable operationsDone_;
     std::map<std::string, std::shared_ptr<SpeechEngine>> sessions_;
+    VoskApi& api_;
     ResultCallback callback_ = nullptr;
     bool initialized_ = false;
+    bool shuttingDown_ = false;
+    size_t inFlightOperations_ = 0;
 };

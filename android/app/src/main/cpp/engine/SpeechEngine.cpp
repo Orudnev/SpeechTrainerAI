@@ -1,9 +1,37 @@
 #include "SpeechEngine.h"
+#ifndef SPEECHTRAINER_NATIVE_TEST
 #include <android/log.h>
+#endif
+#include <cstdlib>
 #include <chrono>
 #include <algorithm>
+#include <utility>
 
+#ifndef SPEECHTRAINER_NATIVE_TEST
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "SpeechEngine", __VA_ARGS__)
+#else
+#define LOGE(...) ((void)0)
+#endif
+#ifndef SPEECHTRAINER_NATIVE_TEST
+class RealVoskApi final : public VoskApi {
+public:
+    VoskModel* modelNew(const char* p) override { return vosk_model_new(p); }
+    void modelFree(VoskModel* p) override { vosk_model_free(p); }
+    VoskRecognizer* recognizerNew(VoskModel* m,float r) override { return vosk_recognizer_new(m,r); }
+    void recognizerFree(VoskRecognizer* r) override { vosk_recognizer_free(r); }
+    void setMaxAlternatives(VoskRecognizer* r,int n) override { vosk_recognizer_set_max_alternatives(r,n); }
+    void setWords(VoskRecognizer* r,int n) override { vosk_recognizer_set_words(r,n); }
+    int acceptWaveform(VoskRecognizer* r,const short* d,int n) override { return vosk_recognizer_accept_waveform_s(r,d,n); }
+    const char* result(VoskRecognizer* r) override { return vosk_recognizer_result(r); }
+    const char* partialResult(VoskRecognizer* r) override { return vosk_recognizer_partial_result(r); }
+    const char* finalResult(VoskRecognizer* r) override { return vosk_recognizer_final_result(r); }
+    void reset(VoskRecognizer* r) override { vosk_recognizer_reset(r); }
+    void setLogLevel(int n) override { vosk_set_log_level(n); }
+};
+VoskApi& realVoskApi(){ static RealVoskApi api; return api; }
+#else
+VoskApi& realVoskApi(){ std::abort(); }
+#endif
 static long long monotonicMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -15,21 +43,28 @@ static std::string extractText(const char* json, const char* field) {
     auto b=s.find('\"',a+1); if(b==std::string::npos) return {};
     return s.substr(a+1,b-a-1);
 }
-SpeechEngine::SpeechEngine(std::string e,std::string s,ResultCallback cb):engineId_(std::move(e)),sessionId_(std::move(s)),callback_(cb){}
-SpeechEngine::~SpeechEngine(){ stop(); if(recognizer_) vosk_recognizer_free(recognizer_); if(model_) vosk_model_free(model_); }
+SpeechEngine::SpeechEngine(std::string e,std::string s,ResultCallback cb,VoskApi& api):engineId_(std::move(e)),sessionId_(std::move(s)),callback_(cb),api_(api){}
+SpeechEngine::~SpeechEngine(){ stop(); if(recognizer_) api_.recognizerFree(recognizer_); if(model_) api_.modelFree(model_); }
 bool SpeechEngine::start(const std::string& path) {
     std::lock_guard<std::mutex> l(inputMutex_);
     if(path.empty() || started_) return false;
-    model_=vosk_model_new(path.c_str()); if(!model_) return false;
-    recognizer_=vosk_recognizer_new(model_,16000.0f);
-    if(!recognizer_){vosk_model_free(model_);model_=nullptr;return false;}
-    vosk_recognizer_set_max_alternatives(recognizer_,0); vosk_recognizer_set_words(recognizer_,1);
-    audioBuffer_.clear(); recognition_.drainPending=false; recognition_.running=true; started_=true;
-    try { recognition_.worker=std::thread(&SpeechEngine::recognitionLoop,this); }
-    catch(...) { started_=false;recognition_.running=false;vosk_recognizer_free(recognizer_);recognizer_=nullptr;vosk_model_free(model_);model_=nullptr;return false; }
-    return true;
+    try {
+        model_=api_.modelNew(path.c_str()); if(!model_) return false;
+        recognizer_=api_.recognizerNew(model_,16000.0f);
+        if(!recognizer_){api_.modelFree(model_);model_=nullptr;return false;}
+        api_.setMaxAlternatives(recognizer_,0); api_.setWords(recognizer_,1);
+        audioBuffer_.clear(); recognition_.drainPending=false; recognition_.running=true; started_=true;
+        try { recognition_.worker=std::thread(&SpeechEngine::recognitionLoop,this); }
+        catch(...) { started_=false;recognition_.running=false;throw; }
+        return true;
+    } catch(...) {
+        started_=false;recognition_.running=false;
+        if(recognizer_){try{api_.recognizerFree(recognizer_);}catch(...){} recognizer_=nullptr;}
+        if(model_){try{api_.modelFree(model_);}catch(...){} model_=nullptr;}
+        return false;
+    }
 }
-void SpeechEngine::pushAudio(const int16_t* d,size_t n){ std::lock_guard<std::mutex> l(inputMutex_); if(started_ && recognition_.running) audioBuffer_.push(d,n); }
+void SpeechEngine::pushAudio(const int16_t* d,size_t n){ try { std::lock_guard<std::mutex> l(inputMutex_); if(started_ && recognition_.running) audioBuffer_.push(d,n); } catch(...) {} }
 void SpeechEngine::emit(const char* type,const std::string& text){if(!text.empty()&&callback_) callback_(engineId_.c_str(),sessionId_.c_str(),type,text.c_str(),false,0);}
 void SpeechEngine::stop(){
     std::lock_guard<std::mutex> l(inputMutex_);
@@ -40,30 +75,37 @@ void SpeechEngine::stop(){
         recognition_.drainPending=true; recognition_.running=false; recognition_.worker.join();
     }
     audioBuffer_.clear();
-    if(recognizer_){ emit("final",extractText(vosk_recognizer_final_result(recognizer_),"text")); vosk_recognizer_reset(recognizer_); }
+    if(recognizer_){
+        try { emit("final",extractText(api_.finalResult(recognizer_),"text")); } catch(...) {}
+        try { api_.reset(recognizer_); } catch(...) {}
+    }
 }
 void SpeechEngine::recognitionLoop(){
     int16_t tmp[4000]; std::string lastPartial;
-    while(recognition_.running || recognition_.drainPending){
+    try { while(recognition_.running || recognition_.drainPending){
         size_t n=audioBuffer_.pop(tmp,4000);
         if(n && recognizer_){
-            if(vosk_recognizer_accept_waveform_s(recognizer_,tmp,n)){emit("final",extractText(vosk_recognizer_result(recognizer_),"text"));lastPartial.clear();}
-            else {auto p=extractText(vosk_recognizer_partial_result(recognizer_),"partial");if(!p.empty()&&p!=lastPartial){lastPartial=p;emit("partial",p);}}
+            if(api_.acceptWaveform(recognizer_,tmp,static_cast<int>(n))){emit("final",extractText(api_.result(recognizer_),"text"));lastPartial.clear();}
+            else {auto p=extractText(api_.partialResult(recognizer_),"partial");if(!p.empty()&&p!=lastPartial){lastPartial=p;emit("partial",p);}}
         }
         if(!recognition_.running){if(audioBuffer_.size()==0){recognition_.drainPending=false;break;}if(monotonicMillis()>=recognition_.drainDeadlineMs){LOGE("Recognition queue drain timed out");recognition_.drainPending=false;break;}}
         if(!n) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
+    }} catch(...) { recognition_.running=false; recognition_.drainPending=false; }
 }
 std::string SpeechEngineRegistry::key(const std::string& e,const std::string& s){return std::to_string(e.size())+":"+e+s;}
-bool SpeechEngineRegistry::init(ResultCallback cb){std::lock_guard<std::mutex> l(mutex_);vosk_set_log_level(0);callback_=cb;initialized_=true;return true;}
+bool SpeechEngineRegistry::init(ResultCallback cb){std::unique_lock<std::mutex> l(mutex_);operationsDone_.wait(l,[this]{return !shuttingDown_;});api_.setLogLevel(0);callback_=cb;initialized_=true;return true;}
 bool SpeechEngineRegistry::start(const std::string& e,const std::string& s,const std::string& p){
     std::shared_ptr<SpeechEngine> session;
-    {std::lock_guard<std::mutex> l(mutex_);if(!initialized_)return false;auto k=key(e,s);if(sessions_.count(k))return false;session=std::make_shared<SpeechEngine>(e,s,callback_);sessions_[k]=session;}
-    if(session->start(p)) return true;
-    {std::lock_guard<std::mutex> l(mutex_);auto it=sessions_.find(key(e,s));if(it!=sessions_.end()&&it->second==session)sessions_.erase(it);} return false;
+    const auto k=key(e,s);
+    {std::lock_guard<std::mutex> l(mutex_);if(!initialized_||shuttingDown_||e.empty()||s.empty()||sessions_.count(k))return false;
+        try {session=std::make_shared<SpeechEngine>(e,s,callback_,api_);sessions_[k]=session;} catch(...) {return false;} ++inFlightOperations_;}
+    bool ok=false;try { ok=session->start(p); } catch(...) { ok=false; }
+    {std::lock_guard<std::mutex> l(mutex_);if(!ok){auto it=sessions_.find(k);if(it!=sessions_.end()&&it->second==session)sessions_.erase(it);}--inFlightOperations_;operationsDone_.notify_all();}
+    return ok;
 }
-void SpeechEngineRegistry::push(const std::string&e,const std::string&s,const int16_t*d,size_t n){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i!=sessions_.end())x=i->second;}if(x)x->pushAudio(d,n);}
-void SpeechEngineRegistry::stop(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i!=sessions_.end())x=i->second;}if(x)x->stop();}
-void SpeechEngineRegistry::destroy(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i!=sessions_.end()){x=i->second;sessions_.erase(i);}}if(x)x->stop();}
-void SpeechEngineRegistry::shutdown(){std::map<std::string,std::shared_ptr<SpeechEngine>> old;{std::lock_guard<std::mutex>l(mutex_);initialized_=false;old.swap(sessions_);}for(auto&x:old)x.second->stop();old.clear();}
+void SpeechEngineRegistry::push(const std::string&e,const std::string&s,const int16_t*d,size_t n){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(!initialized_||shuttingDown_||i==sessions_.end())return;x=i->second;++inFlightOperations_;}x->pushAudio(d,n);{std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
+void SpeechEngineRegistry::stop(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i==sessions_.end()||shuttingDown_)return;x=i->second;++inFlightOperations_;}try{x->stop();}catch(...){} {std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
+void SpeechEngineRegistry::destroy(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i==sessions_.end()||shuttingDown_)return;x=i->second;sessions_.erase(i);++inFlightOperations_;}try{x->stop();}catch(...){} x.reset();{std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
+void SpeechEngineRegistry::shutdown(){std::map<std::string,std::shared_ptr<SpeechEngine>> old;{std::unique_lock<std::mutex>l(mutex_);if(shuttingDown_){operationsDone_.wait(l,[this]{return !shuttingDown_;});return;}shuttingDown_=true;initialized_=false;operationsDone_.wait(l,[this]{return inFlightOperations_==0;});old.swap(sessions_);}for(auto&x:old){try{x.second->stop();}catch(...){}}old.clear();{std::lock_guard<std::mutex>l(mutex_);callback_=nullptr;shuttingDown_=false;operationsDone_.notify_all();}}
 bool SpeechEngineRegistry::isInitialized()const{std::lock_guard<std::mutex>l(mutex_);return initialized_;}
+size_t SpeechEngineRegistry::sessionCount()const{std::lock_guard<std::mutex>l(mutex_);return sessions_.size();}
