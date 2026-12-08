@@ -3,11 +3,11 @@
 #include "AudioBuffer.h"
 #include "Threading.h"
 #include "VoskApi.h"
-#include <atomic>
 #include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 using ResultCallback = void (*)(const char*, const char*, const char*, const char*, bool, int);
@@ -22,14 +22,17 @@ public:
     bool start(const std::string& modelPath);
     void pushAudio(const int16_t* data, size_t frames);
     void stop();
+    void destroy();
 private:
+    enum class Lifecycle { CREATED, RUNNING, STOPPED, DESTROYED };
+    void stopLocked();
     void recognitionLoop();
     void emit(const char* type, const std::string& text);
     std::string engineId_, sessionId_;
     ResultCallback callback_;
     VoskApi& api_;
     std::mutex inputMutex_;
-    std::atomic<bool> started_{false};
+    Lifecycle lifecycle_ = Lifecycle::CREATED;
     RecognitionThread recognition_;
     AudioBuffer audioBuffer_;
     VoskModel* model_ = nullptr;
@@ -55,6 +58,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable operationsDone_;
     std::map<std::string, std::shared_ptr<SpeechEngine>> sessions_;
+    std::set<std::string> destroyingIdentities_;
     VoskApi& api_;
     ResultCallback callback_ = nullptr;
     bool initialized_ = false;

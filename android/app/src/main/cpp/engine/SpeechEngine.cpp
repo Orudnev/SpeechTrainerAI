@@ -44,31 +44,33 @@ static std::string extractText(const char* json, const char* field) {
     return s.substr(a+1,b-a-1);
 }
 SpeechEngine::SpeechEngine(std::string e,std::string s,ResultCallback cb,VoskApi& api):engineId_(std::move(e)),sessionId_(std::move(s)),callback_(cb),api_(api){}
-SpeechEngine::~SpeechEngine(){ stop(); if(recognizer_) api_.recognizerFree(recognizer_); if(model_) api_.modelFree(model_); }
+SpeechEngine::~SpeechEngine(){ destroy(); }
 bool SpeechEngine::start(const std::string& path) {
     std::lock_guard<std::mutex> l(inputMutex_);
-    if(path.empty() || started_) return false;
+    if(path.empty() || lifecycle_ != Lifecycle::CREATED) return false;
     try {
         model_=api_.modelNew(path.c_str()); if(!model_) return false;
         recognizer_=api_.recognizerNew(model_,16000.0f);
-        if(!recognizer_){api_.modelFree(model_);model_=nullptr;return false;}
+        if(!recognizer_){api_.modelFree(model_);model_=nullptr;lifecycle_=Lifecycle::STOPPED;return false;}
         api_.setMaxAlternatives(recognizer_,0); api_.setWords(recognizer_,1);
-        audioBuffer_.clear(); recognition_.drainPending=false; recognition_.running=true; started_=true;
+        audioBuffer_.clear(); recognition_.drainPending=false; recognition_.running=true;
         try { recognition_.worker=std::thread(&SpeechEngine::recognitionLoop,this); }
-        catch(...) { started_=false;recognition_.running=false;throw; }
+        catch(...) { recognition_.running=false;throw; }
+        lifecycle_=Lifecycle::RUNNING;
         return true;
     } catch(...) {
-        started_=false;recognition_.running=false;
+        recognition_.running=false;lifecycle_=Lifecycle::STOPPED;
         if(recognizer_){try{api_.recognizerFree(recognizer_);}catch(...){} recognizer_=nullptr;}
         if(model_){try{api_.modelFree(model_);}catch(...){} model_=nullptr;}
         return false;
     }
 }
-void SpeechEngine::pushAudio(const int16_t* d,size_t n){ try { std::lock_guard<std::mutex> l(inputMutex_); if(started_ && recognition_.running) audioBuffer_.push(d,n); } catch(...) {} }
+void SpeechEngine::pushAudio(const int16_t* d,size_t n){ try { std::lock_guard<std::mutex> l(inputMutex_); if(lifecycle_ == Lifecycle::RUNNING && recognition_.running) audioBuffer_.push(d,n); } catch(...) {} }
 void SpeechEngine::emit(const char* type,const std::string& text){if(!text.empty()&&callback_) callback_(engineId_.c_str(),sessionId_.c_str(),type,text.c_str(),false,0);}
-void SpeechEngine::stop(){
-    std::lock_guard<std::mutex> l(inputMutex_);
-    if(!started_.exchange(false) && !recognition_.worker.joinable()) return;
+void SpeechEngine::stop(){ std::lock_guard<std::mutex> l(inputMutex_); stopLocked(); }
+void SpeechEngine::stopLocked(){
+    if(lifecycle_ == Lifecycle::STOPPED || lifecycle_ == Lifecycle::DESTROYED) return;
+    lifecycle_ = Lifecycle::STOPPED;
     if(recognition_.worker.joinable()) {
         auto queued=audioBuffer_.size();
         recognition_.drainDeadlineMs=monotonicMillis()+std::min<long long>(30000,2000+static_cast<long long>(queued)*3000/16000);
@@ -79,6 +81,14 @@ void SpeechEngine::stop(){
         try { emit("final",extractText(api_.finalResult(recognizer_),"text")); } catch(...) {}
         try { api_.reset(recognizer_); } catch(...) {}
     }
+}
+void SpeechEngine::destroy(){
+    std::lock_guard<std::mutex> l(inputMutex_);
+    if(lifecycle_ == Lifecycle::DESTROYED) return;
+    stopLocked();
+    if(recognizer_){try{api_.recognizerFree(recognizer_);}catch(...){} recognizer_=nullptr;}
+    if(model_){try{api_.modelFree(model_);}catch(...){} model_=nullptr;}
+    lifecycle_ = Lifecycle::DESTROYED;
 }
 void SpeechEngine::recognitionLoop(){
     int16_t tmp[4000]; std::string lastPartial;
@@ -97,7 +107,7 @@ bool SpeechEngineRegistry::init(ResultCallback cb){std::unique_lock<std::mutex> 
 bool SpeechEngineRegistry::start(const std::string& e,const std::string& s,const std::string& p){
     std::shared_ptr<SpeechEngine> session;
     const auto k=key(e,s);
-    {std::lock_guard<std::mutex> l(mutex_);if(!initialized_||shuttingDown_||e.empty()||s.empty()||sessions_.count(k))return false;
+    {std::lock_guard<std::mutex> l(mutex_);if(!initialized_||shuttingDown_||e.empty()||s.empty()||sessions_.count(k)||destroyingIdentities_.count(k))return false;
         try {session=std::make_shared<SpeechEngine>(e,s,callback_,api_);sessions_[k]=session;} catch(...) {return false;} ++inFlightOperations_;}
     bool ok=false;try { ok=session->start(p); } catch(...) { ok=false; }
     {std::lock_guard<std::mutex> l(mutex_);if(!ok){auto it=sessions_.find(k);if(it!=sessions_.end()&&it->second==session)sessions_.erase(it);}--inFlightOperations_;operationsDone_.notify_all();}
@@ -105,7 +115,15 @@ bool SpeechEngineRegistry::start(const std::string& e,const std::string& s,const
 }
 void SpeechEngineRegistry::push(const std::string&e,const std::string&s,const int16_t*d,size_t n){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(!initialized_||shuttingDown_||i==sessions_.end())return;x=i->second;++inFlightOperations_;}x->pushAudio(d,n);{std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
 void SpeechEngineRegistry::stop(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i==sessions_.end()||shuttingDown_)return;x=i->second;++inFlightOperations_;}try{x->stop();}catch(...){} {std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
-void SpeechEngineRegistry::destroy(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i==sessions_.end()||shuttingDown_)return;x=i->second;sessions_.erase(i);++inFlightOperations_;}try{x->stop();}catch(...){} x.reset();{std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
-void SpeechEngineRegistry::shutdown(){std::map<std::string,std::shared_ptr<SpeechEngine>> old;{std::unique_lock<std::mutex>l(mutex_);if(shuttingDown_){operationsDone_.wait(l,[this]{return !shuttingDown_;});return;}shuttingDown_=true;initialized_=false;operationsDone_.wait(l,[this]{return inFlightOperations_==0;});old.swap(sessions_);}for(auto&x:old){try{x.second->stop();}catch(...){}}old.clear();{std::lock_guard<std::mutex>l(mutex_);callback_=nullptr;shuttingDown_=false;operationsDone_.notify_all();}}
+void SpeechEngineRegistry::destroy(const std::string&e,const std::string&s){
+    const auto k=key(e,s);std::shared_ptr<SpeechEngine>x;
+    {std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(k);if(i==sessions_.end()||shuttingDown_)return;
+        try{destroyingIdentities_.insert(k);}catch(...){return;}
+        x=i->second;sessions_.erase(i);++inFlightOperations_;}
+    try{x->destroy();}catch(...){}
+    x.reset();
+    {std::lock_guard<std::mutex>l(mutex_);destroyingIdentities_.erase(k);--inFlightOperations_;operationsDone_.notify_all();}
+}
+void SpeechEngineRegistry::shutdown(){std::map<std::string,std::shared_ptr<SpeechEngine>> old;{std::unique_lock<std::mutex>l(mutex_);if(shuttingDown_){operationsDone_.wait(l,[this]{return !shuttingDown_;});return;}shuttingDown_=true;initialized_=false;operationsDone_.wait(l,[this]{return inFlightOperations_==0;});old.swap(sessions_);}for(auto&x:old){try{x.second->destroy();}catch(...){}}old.clear();{std::lock_guard<std::mutex>l(mutex_);callback_=nullptr;shuttingDown_=false;operationsDone_.notify_all();}}
 bool SpeechEngineRegistry::isInitialized()const{std::lock_guard<std::mutex>l(mutex_);return initialized_;}
 size_t SpeechEngineRegistry::sessionCount()const{std::lock_guard<std::mutex>l(mutex_);return sessions_.size();}

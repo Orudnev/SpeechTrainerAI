@@ -19,7 +19,7 @@ public:
         if (failModel || !path || !*path) return nullptr;
         auto* m=new VoskModel{++nextModel}; ++modelsCreated; ++modelsLive; return m;
     }
-    void modelFree(VoskModel* m) override { std::lock_guard<std::mutex> l(mutex); assert(m->children==0); --modelsLive; ++modelsFreed; delete m; }
+    void modelFree(VoskModel* m) override { std::unique_lock<std::mutex> l(mutex); assert(m->children==0); if(blockModelFree){enteredModelFree=true;cv.notify_all();cv.wait(l,[&]{return releaseModelFree;});} --modelsLive; ++modelsFreed; delete m; cv.notify_all(); }
     VoskRecognizer* recognizerNew(VoskModel* m,float rate) override { std::lock_guard<std::mutex> l(mutex); assert(rate==16000.0f); if(failRecognizer)return nullptr; auto* r=new VoskRecognizer{++nextRecognizer,m};++m->children;++recognizersCreated;++recognizersLive;return r; }
     void recognizerFree(VoskRecognizer* r) override { std::lock_guard<std::mutex> l(mutex); assert(activeByRecognizer[r->id]==0);--r->model->children;--recognizersLive;++recognizersFreed;delete r; }
     void setMaxAlternatives(VoskRecognizer*,int) override {}
@@ -38,6 +38,7 @@ public:
 
     std::mutex mutex; std::condition_variable cv;
     bool failModel=false,failRecognizer=false,blockModelCreate=false,enteredModelCreate=false,releaseModelCreate=false;
+    bool blockModelFree=false,enteredModelFree=false,releaseModelFree=false;
     bool blockAccept=false,enteredAccept=false,releaseAccept=false;
     int nextModel=0,nextRecognizer=0,modelsCreated=0,modelsFreed=0,modelsLive=0;
     int recognizersCreated=0,recognizersFreed=0,recognizersLive=0,activeCalls=0,resets=0;
@@ -112,4 +113,37 @@ static void concurrentPushStopAndShutdownDrain(){
     shutdowner.join();initializer.join();check(shutdownDone&&initDone&&api.activeCalls==0&&api.modelsLive==0&&api.recognizersLive==0,"shutdown completes before reinit and frees prior resources");r.shutdown();
 }
 
-int main(){independentSessionsAndStaleCalls();startDestroyAndShutdownRaces();failedInitializationAndRepeatedCycles();concurrentPushStopAndShutdownDrain();std::cout<<"All native Vosk lifecycle tests passed"<<std::endl;}
+static void stoppedEngineCannotRestart(){
+    FakeVosk api;SpeechEngineRegistry r(api);check(r.init(callback),"restart test registry init");
+    check(r.start("restart","session","model"),"restart test start");r.stop("restart","session");
+    const int modelsAfterStop=api.modelsCreated,recognizersAfterStop=api.recognizersCreated;
+    check(!r.start("restart","session","model"),"stopped registered identity cannot start again");
+    check(api.modelsCreated==modelsAfterStop&&api.recognizersCreated==recognizersAfterStop,"duplicate registry start allocates nothing");
+    r.destroy("restart","session");r.shutdown();
+    check(api.modelsCreated==api.modelsFreed&&api.recognizersCreated==api.recognizersFreed,"registry restart test balances allocations");
+
+    FakeVosk directApi;SpeechEngine oneShot("direct","one-shot",callback,directApi);
+    check(oneShot.start("model"),"direct SpeechEngine start");oneShot.stop();
+    const int directModels=directApi.modelsCreated,directRecognizers=directApi.recognizersCreated;
+    check(!oneShot.start("model"),"stopped SpeechEngine object is one-shot");
+    check(directApi.modelsCreated==directModels&&directApi.recognizersCreated==directRecognizers,"restart attempt does not overwrite resources");
+    oneShot.destroy();oneShot.stop();oneShot.destroy();
+    check(directApi.modelsCreated==directApi.modelsFreed&&directApi.recognizersCreated==directApi.recognizersFreed,"idempotent destroy frees each resource once");
+}
+
+static void identityStaysReservedUntilDestroyCleanup(){
+    FakeVosk api;SpeechEngineRegistry r(api);r.init(callback);check(r.start("same","identity","model"),"reserved identity initial start");
+    {std::lock_guard<std::mutex> l(api.mutex);api.blockModelFree=true;api.releaseModelFree=false;api.enteredModelFree=false;}
+    std::thread destroyer([&]{r.destroy("same","identity");});
+    {std::unique_lock<std::mutex> l(api.mutex);check(api.cv.wait_for(l,std::chrono::seconds(5),[&]{return api.enteredModelFree;}),"destroy reached blocked model cleanup");}
+    check(!r.start("same","identity","model"),"same identity rejected while destruction frees model");
+    check(api.modelsCreated==1&&api.modelsFreed==0,"identity reservation lasts through model cleanup");
+    {std::lock_guard<std::mutex> l(api.mutex);api.releaseModelFree=true;api.cv.notify_all();}
+    destroyer.join();
+    check(api.modelsLive==0&&api.recognizersLive==0,"destroy finished releasing old session resources");
+    check(r.start("same","identity","model"),"identity can be reused after destroy cleanup");
+    r.destroy("same","identity");r.shutdown();
+    check(api.modelsCreated==api.modelsFreed&&api.recognizersCreated==api.recognizersFreed,"destroy identity race balances allocations");
+}
+
+int main(){independentSessionsAndStaleCalls();startDestroyAndShutdownRaces();failedInitializationAndRepeatedCycles();concurrentPushStopAndShutdownDrain();stoppedEngineCannotRestart();identityStaysReservedUntilDestroyCleanup();std::cout<<"All native Vosk lifecycle tests passed"<<std::endl;}
