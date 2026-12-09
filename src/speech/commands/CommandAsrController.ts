@@ -22,6 +22,9 @@ export class CommandAsrController {
   private active = false;
   private generation = 0;
   private timeout: ReturnType<typeof setTimeout> | null = null;
+  private timeoutDeadline: number | null = null;
+  private suspended = false;
+  private remainingTimeoutMs: number | null = null;
   private readonly matcher = new CommandMatcher(defaultCommandRegistry);
   private readonly timeoutMs: number;
 
@@ -33,6 +36,8 @@ export class CommandAsrController {
 
   start(engineId: AsrEngineId, sessionId: string): void {
     this.clearTimeout();
+    this.suspended = false;
+    this.remainingTimeoutMs = null;
     this.generation += 1;
     this.engineId = engineId;
     this.sessionId = sessionId;
@@ -45,11 +50,33 @@ export class CommandAsrController {
     this.generation += 1;
     this.active = false;
     this.clearTimeout();
+    this.suspended = false;
+    this.remainingTimeoutMs = null;
     this.log('stopped', {engineId: this.engineId, sessionId: this.sessionId});
   }
 
+  /** Temporarily blocks result handling and freezes the wake-word timeout. */
+  suspend(): void {
+    if (this.suspended) return;
+    this.suspended = true;
+    if (this.timeout !== null) {
+      this.remainingTimeoutMs = Math.max(0, (this.timeoutDeadline ?? Date.now()) - Date.now());
+      this.clearTimeout();
+    }
+  }
+
+  /** Resumes result handling and the remaining command timeout after a pause. */
+  resume(): void {
+    if (!this.suspended) return;
+    this.suspended = false;
+    if (this.active && this.stateValue === 'RECOGNIZING_COMMAND' && this.timeout === null) {
+      this.armTimeout(this.remainingTimeoutMs ?? this.timeoutMs, this.generation);
+      this.remainingTimeoutMs = null;
+    }
+  }
+
   handleResult(event: AsrResultEvent): void {
-    if (!this.active || event.sessionRole !== 'command' || event.engineId !== this.engineId || event.sessionId !== this.sessionId) {
+    if (!this.active || this.suspended || event.sessionRole !== 'command' || event.engineId !== this.engineId || event.sessionId !== this.sessionId) {
       this.log('ignored event: inactive or session mismatch', {engineId: event.engineId, sessionId: event.sessionId, sessionRole: event.sessionRole});
       return;
     }
@@ -73,12 +100,7 @@ export class CommandAsrController {
       this.setState('RECOGNIZING_COMMAND');
       const generation = this.generation;
       this.log('wake word detected', {engineId: this.engineId, sessionId: this.sessionId});
-      this.timeout = setTimeout(() => {
-        this.timeout = null;
-        if (!this.isCurrent(generation) || this.stateValue !== 'RECOGNIZING_COMMAND') return;
-        this.log('command timeout', {engineId: this.engineId, sessionId: this.sessionId});
-        void this.runPostActions(generation, TIMEOUT_PROMPT);
-      }, this.timeoutMs);
+      this.armTimeout(this.timeoutMs, generation);
     }
     // Each partial is evaluated from scratch. If wake disappears, it cannot authorize a match.
   }
@@ -115,9 +137,21 @@ export class CommandAsrController {
   }
 
   private isCurrent(generation: number): boolean { return this.active && this.generation === generation; }
+  private armTimeout(delayMs: number, generation: number): void {
+    this.clearTimeout();
+    this.timeoutDeadline = Date.now() + delayMs;
+    this.timeout = setTimeout(() => {
+      this.timeout = null;
+      this.timeoutDeadline = null;
+      if (!this.isCurrent(generation) || this.suspended || this.stateValue !== 'RECOGNIZING_COMMAND') return;
+      this.log('command timeout', {engineId: this.engineId, sessionId: this.sessionId});
+      void this.runPostActions(generation, TIMEOUT_PROMPT);
+    }, delayMs);
+  }
   private clearTimeout(): void {
     if (this.timeout !== null) clearTimeout(this.timeout);
     this.timeout = null;
+    this.timeoutDeadline = null;
   }
   private setState(state: CommandAsrState): void {
     if (this.stateValue === state) return;

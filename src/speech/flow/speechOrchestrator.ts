@@ -1,6 +1,6 @@
 import { AsrEngineId } from "../asr/types";
-import { AsrService } from "../asr/AsrService";
-import { TtsService } from "../tts/TtsService";
+import { AsrService, AsrSessionIdentity } from "../asr/AsrService";
+import { TtsCoordinator } from "../tts/TtsCoordinator";
 
 /**
  * Core loop:
@@ -10,28 +10,25 @@ export async function speakAndListen(
   text: string,
   engineId: AsrEngineId,
   isCancelled: () => boolean = () => false,
-) {
+): Promise<AsrSessionIdentity | null> {
   console.log("🎤 Stopping ASR before speaking...");
   await AsrService.stopSession();
-  if (isCancelled()) return;
+  if (isCancelled()) return null;
 
   // Select the engine and establish external audio before the first prompt.
   await AsrService.prepareEngine(engineId);
-  if (isCancelled()) return;
+  if (isCancelled()) return null;
   if (!engineId.startsWith("android-")) {
     await AsrService.startAudioCapture();
-    if (isCancelled()) return;
+    if (isCancelled()) return null;
   }
 
   console.log("🔊 Speaking:", text);
-  const utteranceId = await TtsService.speak(text);
-
-  console.log("⏳ Waiting TTS finish...");
-  await TtsService.waitFinish(utteranceId);
-  if (isCancelled()) return;
+  await TtsCoordinator.speakAndWait(text);
+  if (isCancelled()) return null;
 
   console.log("🎤 Restarting ASR...");
-  await AsrService.startSession({ engineId });
+  return AsrService.startSession({ engineId });
 }
 
 

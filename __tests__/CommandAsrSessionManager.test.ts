@@ -1,0 +1,113 @@
+import {AsrServiceImpl, AsrSessionIdentity} from '../src/speech/asr/AsrService';
+import {AsrResultEvent} from '../src/speech/asr/types';
+import {CommandAsrSessionManager} from '../src/speech/commands/CommandAsrSessionManager';
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+};
+
+const identity: AsrSessionIdentity = {engineId: 'vosk-ru', sessionId: 'command-1', sessionRole: 'command'};
+const event = (text: string, overrides: Partial<AsrResultEvent> = {}): AsrResultEvent => ({
+  ...identity, type: 'partial', text, ...overrides,
+});
+
+describe('CommandAsrSessionManager', () => {
+  test('starts one Vosk command session and stops that exact role without touching Training', async () => {
+    const startSession = jest.fn().mockResolvedValue(identity);
+    const stopSession = jest.fn().mockResolvedValue(undefined);
+    const pauseSession = jest.fn().mockResolvedValue(undefined);
+    const resumeSession = jest.fn().mockResolvedValue(undefined);
+    const service = {startSession, stopSession, pauseSession, resumeSession} as unknown as AsrServiceImpl;
+    const participants: Array<{pause: () => Promise<void>; resume: () => Promise<void>}> = [];
+    const unregister = jest.fn();
+    const tts = {
+      speakAndWait: jest.fn().mockResolvedValue(undefined),
+      registerPauseParticipant: jest.fn((participant: (typeof participants)[number]) => {
+        participants.push(participant);
+        return unregister;
+      }),
+    } as any;
+    const manager = new CommandAsrSessionManager(service, tts);
+
+    await Promise.all([manager.activate(), manager.activate()]);
+    expect(startSession).toHaveBeenCalledTimes(1);
+    expect(startSession).toHaveBeenCalledWith({engineId: 'vosk-ru', sessionRole: 'command'});
+    expect(manager.activeSession).toEqual(identity);
+
+    const info = jest.spyOn(console, 'info').mockImplementation(() => {});
+    manager.handleResult(event('слушай пауза', {sessionId: 'stale'}));
+    manager.handleResult(event('слушай пауза', {sessionRole: 'training'}));
+    manager.handleResult(event('слушай пауза'));
+    await Promise.resolve();
+    expect(info).toHaveBeenCalledWith('[CommandAsr] Recognized command (handler deferred to Stage D2)', 'pause');
+    info.mockRestore();
+    expect(tts.registerPauseParticipant).toHaveBeenCalledTimes(1);
+    await participants[0].pause();
+    expect(pauseSession).toHaveBeenCalledWith('vosk-ru', 'command-1', 'command');
+    await participants[0].resume();
+    expect(resumeSession).toHaveBeenCalledWith('vosk-ru', 'command-1', 'command');
+
+    await manager.deactivate();
+    await manager.deactivate();
+    expect(unregister).toHaveBeenCalledTimes(1);
+    expect(stopSession).toHaveBeenCalledTimes(1);
+    expect(stopSession).toHaveBeenCalledWith('vosk-ru', 'command-1', 'command');
+    expect(manager.activeSession).toBeNull();
+  });
+
+  test('cleanup during asynchronous session creation stops the late session', async () => {
+    const starting = deferred<AsrSessionIdentity | null>();
+    const startSession = jest.fn(() => starting.promise);
+    const stopSession = jest.fn().mockResolvedValue(undefined);
+    const service = {startSession, stopSession} as unknown as AsrServiceImpl;
+    const manager = new CommandAsrSessionManager(service, {
+      speakAndWait: jest.fn().mockResolvedValue(undefined),
+      registerPauseParticipant: jest.fn(() => jest.fn()),
+    });
+
+    const activation = manager.activate();
+    const cleanup = manager.deactivate();
+    starting.resolve(identity);
+    await Promise.all([activation, cleanup]);
+
+    expect(stopSession).toHaveBeenCalledWith('vosk-ru', 'command-1', 'command');
+    expect(manager.activeSession).toBeNull();
+  });
+
+  test('a quick deactivate/reactivate does not lose the replacement session', async () => {
+    const first = deferred<AsrSessionIdentity | null>();
+    const startSession = jest.fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockResolvedValueOnce({...identity, sessionId: 'command-2'});
+    const stopSession = jest.fn().mockResolvedValue(undefined);
+    const service = {startSession, stopSession} as unknown as AsrServiceImpl;
+    const manager = new CommandAsrSessionManager(service, {
+      speakAndWait: jest.fn().mockResolvedValue(undefined),
+      registerPauseParticipant: jest.fn(() => jest.fn()),
+    });
+
+    const initialActivation = manager.activate();
+    const deactivation = manager.deactivate();
+    const replacementActivation = manager.activate();
+    first.resolve(identity);
+    await Promise.all([initialActivation, deactivation, replacementActivation]);
+
+    expect(startSession).toHaveBeenCalledTimes(2);
+    expect(stopSession).toHaveBeenCalledWith('vosk-ru', 'command-1', 'command');
+    expect(manager.activeSession).toEqual({...identity, sessionId: 'command-2'});
+    await manager.deactivate();
+  });
+
+  test('command startup failure is reported and does not escape into the caller', async () => {
+    const reportError = jest.fn();
+    const service = {startSession: jest.fn().mockRejectedValue(new Error('prepare failed'))} as unknown as AsrServiceImpl;
+    const manager = new CommandAsrSessionManager(service, undefined, reportError);
+
+    await expect(manager.activate()).resolves.toBeUndefined();
+    expect(reportError).toHaveBeenCalledWith(expect.objectContaining({message: 'prepare failed'}));
+    expect(manager.activeSession).toBeNull();
+  });
+});

@@ -41,6 +41,7 @@ final class PcmAudioRouter {
         final ArrayDeque<Chunk> queue = new ArrayDeque<>();
         final Thread worker;
         ConsumerState state = ConsumerState.ACCEPTING;
+        boolean paused;
         boolean processing;
         boolean workerExited;
         boolean deferredCleanupInvoked;
@@ -108,6 +109,41 @@ final class PcmAudioRouter {
         }
     }
 
+    /** Pauses one consumer, discards queued audio, and waits for its in-flight push to finish. */
+    boolean pause(String engineId, String sessionId) {
+        Consumer consumer;
+        synchronized (lock) { consumer = consumers.get(key(engineId, sessionId)); }
+        if (consumer == null) return false;
+        synchronized (consumer) {
+            if (consumer.state != ConsumerState.ACCEPTING) return false;
+            consumer.paused = true;
+            consumer.queue.clear();
+            consumer.notifyAll();
+            while (consumer.processing) {
+                try { consumer.wait(); }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /** Clears any residual chunks before allowing this consumer to accept audio again. */
+    boolean resume(String engineId, String sessionId) {
+        Consumer consumer;
+        synchronized (lock) { consumer = consumers.get(key(engineId, sessionId)); }
+        if (consumer == null) return false;
+        synchronized (consumer) {
+            if (consumer.state != ConsumerState.ACCEPTING) return false;
+            consumer.queue.clear();
+            consumer.paused = false;
+            consumer.notifyAll();
+            return true;
+        }
+    }
+
     /** Copies the capture buffer once; all consumer queues share this immutable-by-contract block. */
     void offer(short[] data, int frames) {
         if (frames <= 0) return;
@@ -118,7 +154,7 @@ final class PcmAudioRouter {
             Chunk chunk = new Chunk(copy, frames);
             for (Consumer consumer : consumers.values()) {
                 synchronized (consumer) {
-                    if (consumer.state != ConsumerState.ACCEPTING) continue;
+                    if (consumer.state != ConsumerState.ACCEPTING || consumer.paused) continue;
                     if (consumer.queue.size() == capacity) {
                         consumer.queue.removeFirst();
                         consumer.dropped++;
@@ -300,6 +336,7 @@ final class PcmAudioRouter {
                     }
                     if (!interrupted) {
                         if (consumer.queue.isEmpty() && consumer.state != ConsumerState.ACCEPTING) return;
+                        if (consumer.paused) continue;
                         chunk = consumer.queue.removeFirst();
                         consumer.processing = true;
                     }

@@ -273,6 +273,45 @@ public class PcmAudioRouterTest {
         assertEquals(2, (int) engine.values.get(1));
     }
 
+    @Test public void pauseWaitsForCurrentPushDropsQueuedAudioAndResumeStartsFresh() throws Exception {
+        PcmAudioRouter router = new PcmAudioRouter(4);
+        FakeEngine command = new FakeEngine(); command.block = true;
+        FakeEngine training = new FakeEngine();
+        router.register("vosk-ru", "command", command);
+        router.register("vosk-en", "training", training);
+        router.offer(new short[]{1}, 1);
+        await(command.firstEntered);
+        router.offer(new short[]{2}, 1);
+
+        java.util.concurrent.atomic.AtomicBoolean pauseResult = new java.util.concurrent.atomic.AtomicBoolean();
+        CountDownLatch pauseFinished = new CountDownLatch(1);
+        Thread pauser = new Thread(() -> {
+            pauseResult.set(router.pause("vosk-ru", "command"));
+            pauseFinished.countDown();
+        });
+        pauser.start();
+        assertFalse("pause must wait for the in-flight pushAudio call",
+                pauseFinished.await(100, TimeUnit.MILLISECONDS));
+        command.release.countDown();
+        assertTrue(pauseFinished.await(2, TimeUnit.SECONDS));
+        pauser.join();
+        assertTrue(pauseResult.get());
+
+        router.offer(new short[]{3}, 1);
+        awaitValue(training, 3);
+        assertEquals(Collections.singletonList(1), command.values);
+        assertTrue(router.resume("vosk-ru", "command"));
+        command.block = false;
+        router.offer(new short[]{4}, 1);
+        awaitValue(command, 4);
+        assertEquals("queued/pre-pause PCM must not be replayed", Collections.singletonList(1),
+                command.values.subList(0, 1));
+        assertFalse(command.values.contains(2));
+        assertFalse(command.values.contains(3));
+        assertEquals(PcmAudioRouter.DrainResult.DRAINED, router.drainAndRemove("vosk-ru", "command"));
+        assertEquals(PcmAudioRouter.DrainResult.DRAINED, router.drainAndRemove("vosk-en", "training"));
+    }
+
     @Test public void oldSessionChunksCannotReachNewSessionWithSameEngineId() throws Exception {
         PcmAudioRouter router = new PcmAudioRouter();
         FakeEngine oldSession = new FakeEngine();

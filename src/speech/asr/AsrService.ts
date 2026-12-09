@@ -31,6 +31,8 @@ export function getAsrEngineId(): AsrEngineId {
   return reverseMode ? 'android-ru' : 'android-en';
 }
 
+export type AsrSessionIdentity = {engineId: AsrEngineId; sessionId: string; sessionRole: SessionRole};
+
 /**
  * Центральный сервис управления ASR.
  */
@@ -106,31 +108,55 @@ export class AsrServiceImpl {
     this.selectedEngine = engineId;
   }
 
+  private async prepareCommandEngine(engineId: AsrEngineId): Promise<void> {
+    if (!engineId.startsWith("vosk-")) throw new Error("Command ASR requires a Vosk engine");
+    const modelPath = await RnJavaConnector.prepareModel(engineId);
+    await RnJavaConnector.loadModelForEngine(engineId, modelPath);
+    // Do not update the global Training engine selection for the command role.
+  }
+
   /**
    * Запуск ASR сессии
    */
   // AIR01: Entry point for an ASR session; AIR02 checks microphone permission below.
-  async startSession(cfg: AsrSessionConfig) {
+  async startSession(cfg: AsrSessionConfig): Promise<AsrSessionIdentity | null> {
     const sessionRole = cfg.sessionRole ?? "training";
+    if (sessionRole === "command" && !cfg.engineId.startsWith("vosk-")) {
+      throw new Error("Command ASR requires a Vosk engine");
+    }
     const previous = this.sessions.getActive(sessionRole);
     if (previous) await this.stopSession(previous.engineId, previous.sessionId, previous.sessionRole);
     const generation = ++this.sessionGeneration[sessionRole];
     const ok = await ensureAudioPermission();
-    if (generation !== this.sessionGeneration[sessionRole]) return;
+    if (generation !== this.sessionGeneration[sessionRole]) return null;
     if (!ok) throw new Error("Mic permission denied");
-    await this.prepareEngine(cfg.engineId);
-    if (generation !== this.sessionGeneration[sessionRole]) return;
+    if (sessionRole === "command") await this.prepareCommandEngine(cfg.engineId);
+    else await this.prepareEngine(cfg.engineId);
+    if (generation !== this.sessionGeneration[sessionRole]) return null;
     const sessionId: string | null = await RnJavaConnector.createRecognitionSession(cfg.engineId, sessionRole);
     if (!sessionId) throw new Error(`ASR session allocation failed: ${cfg.engineId}`);
     this.sessions.register(cfg.engineId, sessionId, sessionRole);
     if (generation !== this.sessionGeneration[sessionRole]) {
       this.sessions.markStopped(cfg.engineId, sessionId, sessionRole);
-      return;
+      return null;
     }
     if (!await RnJavaConnector.startRecognition(cfg.engineId, sessionId, sessionRole)) {
       this.sessions.markStopped(cfg.engineId, sessionId, sessionRole);
       throw new Error(`ASR engine failed to start: ${cfg.engineId}`);
     }
+    if (generation !== this.sessionGeneration[sessionRole]) {
+      await this.stopSession(cfg.engineId, sessionId, sessionRole);
+      return null;
+    }
+    return {engineId: cfg.engineId, sessionId, sessionRole};
+  }
+
+  async pauseSession(engineId: AsrEngineId, sessionId: string, sessionRole: SessionRole): Promise<void> {
+    await RnJavaConnector.pauseRecognitionSession(engineId, sessionId, sessionRole);
+  }
+
+  async resumeSession(engineId: AsrEngineId, sessionId: string, sessionRole: SessionRole): Promise<void> {
+    await RnJavaConnector.resumeRecognitionSession(engineId, sessionId, sessionRole);
   }
 
   /**

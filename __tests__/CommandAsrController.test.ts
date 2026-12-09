@@ -102,6 +102,34 @@ describe('CommandAsrController', () => {
     expect(controller.state).toBe('WAITING_WAKE_WORD');
   });
 
+  test('suspension freezes command timeout and ignores results until resumed', async () => {
+    const tts = deferred<void>();
+    const execute = jest.fn().mockResolvedValue(undefined);
+    const controller = new CommandAsrController({
+      executeCommand: execute,
+      speakAndWait: () => tts.promise,
+      timeoutMs: 5000,
+    });
+    controller.start('vosk-ru', 'session-1');
+    controller.handleResult(event('слушай'));
+    jest.advanceTimersByTime(2000);
+    controller.suspend();
+    jest.advanceTimersByTime(10000);
+    controller.handleResult(event('слушай пауза'));
+    expect(execute).not.toHaveBeenCalled();
+    expect(controller.state).toBe('RECOGNIZING_COMMAND');
+
+    controller.resume();
+    jest.advanceTimersByTime(2999);
+    expect(controller.state).toBe('RECOGNIZING_COMMAND');
+    jest.advanceTimersByTime(1);
+    expect(controller.state).toBe('POST_ACTIONS');
+    expect(tts.promise).toBeDefined();
+    tts.resolve();
+    await flush();
+    expect(controller.state).toBe('WAITING_WAKE_WORD');
+  });
+
   test('cancels timeout on match and ignores results while executing or in TTS', async () => {
     const execution = deferred<void>();
     const tts = deferred<void>();

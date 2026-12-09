@@ -13,8 +13,11 @@ import LinearGradient from 'react-native-linear-gradient';
 import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
 import { TtsService } from '../speech/tts/TtsService';
+import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
+import { CommandAsrSessionManager } from '../speech/commands/CommandAsrSessionManager';
 import { AsrResultEvent } from '../speech/asr/types';
+import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
 
 import {
@@ -76,6 +79,8 @@ export default function SpeechTrainerPhrase() {
   const ctx = useContext(AppContext);
   const trainerActiveRef = useRef(ctx?.currPage === 'main');
   trainerActiveRef.current = ctx?.currPage === 'main';
+  const commandSessionManagerRef = useRef<CommandAsrSessionManager | null>(null);
+  if (!commandSessionManagerRef.current) commandSessionManagerRef.current = new CommandAsrSessionManager();
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   
@@ -87,8 +92,11 @@ export default function SpeechTrainerPhrase() {
   itemsRef.current = items;
   const [phraseIndex, setPhraseIndex] = useState(0);
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('speaking');
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
   const [ttsInitialized, setTtsInitialized] = useState(false);
   const reverseMode = getAppSettingValue<boolean>('reverseMode');
+  const trainingEngineId = getAsrEngineId();
   const [showCurrentItem, setShowCurrentItem] = useState(false);
   const [openWordCounter, setOpenWordCounter] = useState(0); // Счетчик для принудительного обновления при открытии слова
   const [counterText,setCounterText] = useState("0/0");
@@ -133,6 +141,13 @@ export default function SpeechTrainerPhrase() {
   const handlingMatchRef = useRef(false);
   const stoppingAfterErrorRef = useRef(false);
   const compareEngineRef = useRef<SpeechCompareEngine>(new SpeechCompareEngine(''));
+
+  async function ensureCommandSession(trainingSession: Awaited<ReturnType<typeof AsrService.startSession>>) {
+    if (!trainingSession || !trainerActiveRef.current || !trainingSession.engineId.startsWith('vosk-')) return;
+    if (trainingSession.engineId !== getAsrEngineId()
+        || !AsrService.isActiveSession(trainingSession.engineId, trainingSession.sessionId, 'training')) return;
+    await commandSessionManagerRef.current?.activate();
+  }
 
   // ============================================================
   // Current phrase
@@ -184,16 +199,18 @@ export default function SpeechTrainerPhrase() {
 
   useEffect(() => () => {
     trainerActiveRef.current = false;
-    void TtsService.stop().catch(err => console.warn('Failed to stop TTS on trainer exit', err));
+    void commandSessionManagerRef.current?.deactivate();
+    void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS on trainer exit', err));
     void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR on trainer exit', err));
     void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture on trainer exit', err));
   }, []);
 
   useEffect(() => {
     if (ctx?.currPage !== 'main' || itemsRef.current.length === 0) {
+      void commandSessionManagerRef.current?.deactivate();
       if (ctx?.currPage !== 'main') {
         trainerActiveRef.current = false;
-        void TtsService.stop().catch(err => console.warn('Failed to stop TTS outside trainer', err));
+        void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS outside trainer', err));
       }
       void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR outside trainer', err));
       void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture outside trainer', err));
@@ -201,8 +218,9 @@ export default function SpeechTrainerPhrase() {
     }
 
     trainerActiveRef.current = true;
+    if (!trainingEngineId.startsWith('vosk-')) void commandSessionManagerRef.current?.deactivate();
     syncCurrentTaskItem(itemsRef.current);
-  }, [ctx?.currPage, reverseMode]);
+  }, [ctx?.currPage, reverseMode, trainingEngineId]);
 
   // ============================================================
   // TTS ready
@@ -222,39 +240,47 @@ export default function SpeechTrainerPhrase() {
   // ASR subscription (THE ONLY ONE)
   // ============================================================
   useEffect(() => {
-    return AsrService.subscribeResults(evt => {
-      handleTrainingAsrResult(evt, phase === 'listening', {
-        isActiveSession: (engineId, sessionId) => AsrService.isActiveSession(engineId, sessionId),
-        stopSession: (engineId, sessionId) => {
-          if (stoppingAfterErrorRef.current) return;
-          stoppingAfterErrorRef.current = true;
-          AsrService.stopSession(engineId, sessionId)
-            .catch(err => {
-              console.warn('Failed to stop ASR session after error', err);
-            })
-            .finally(() => {
-              stoppingAfterErrorRef.current = false;
+    const unsubscribe = AsrService.subscribeResults(evt => {
+      routeAsrResultByRole(evt, {
+        command: commandEvent => commandSessionManagerRef.current?.handleResult(commandEvent),
+        training: trainingEvent => handleTrainingAsrResult(trainingEvent, phaseRef.current === 'listening', {
+          isActiveSession: (engineId, sessionId) => AsrService.isActiveSession(engineId, sessionId),
+          stopSession: (engineId, sessionId) => {
+            if (stoppingAfterErrorRef.current) return;
+            stoppingAfterErrorRef.current = true;
+            AsrService.stopSession(engineId, sessionId)
+              .catch(err => {
+                console.warn('Failed to stop ASR session after error', err);
+              })
+              .finally(() => {
+                stoppingAfterErrorRef.current = false;
+              });
+          },
+          onError: () => {
+            setPhase('idle');
+            setListeningStartedAt(null);
+          },
+          onListeningResult: setLastAsrResult,
+          addPartialVariant: norm => setVariantBuffer(prev => {
+            const next = new Map(prev);
+            const v = next.get(norm);
+
+            next.set(norm, {
+              text: norm,
+              count: v ? v.count + 1 : 1,
             });
-        },
-        onError: () => {
-          setPhase('idle');
-          setListeningStartedAt(null);
-        },
-        onListeningResult: setLastAsrResult,
-        addPartialVariant: norm => setVariantBuffer(prev => {
-          const next = new Map(prev);
-          const v = next.get(norm);
 
-          next.set(norm, {
-            text: norm,
-            count: v ? v.count + 1 : 1,
-          });
-
-          return next;
+            return next;
+          }),
         }),
       });
     });
-  }, [phase]);
+    return () => {
+      // Invalidate command async work before removing the shared result subscription.
+      void commandSessionManagerRef.current?.deactivate();
+      unsubscribe();
+    };
+  }, []);
 
   // ============================================================
   // Reset variant buffer on new phrase
@@ -314,11 +340,12 @@ export default function SpeechTrainerPhrase() {
       if (cancelled) return;
       try {
         setPhase('speaking');
-        await speakAndListen(currentQuestion, getAsrEngineId(), () => cancelled || !trainerActiveRef.current);
+        const trainingSession = await speakAndListen(currentQuestion, getAsrEngineId(), () => cancelled || !trainerActiveRef.current);
         if (cancelled) {
           setPhase('idle');
           return;
         }
+        void ensureCommandSession(trainingSession).catch(err => console.warn('Failed to start Command ASR', err));
         setListeningStartedAt(Date.now());
         setPhase('listening');
       } catch (e) {
@@ -331,7 +358,7 @@ export default function SpeechTrainerPhrase() {
     return () => {
       cancelled = true;
       clearTimeout(timerId);
-      void TtsService.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
+      void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
     };
   }, [phraseIndex, ttsInitialized, hasData, currentQuestion, ctx?.currPage]);
 
@@ -395,10 +422,8 @@ export default function SpeechTrainerPhrase() {
       if (!resetStreakOnError) {
         console.log('✅ Phrase complete!');
         console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
-        const id = await TtsService.speak('Correct!');
-        console.log('[PhraseMatch] Confirmation TTS started', { utteranceId: id });
-        await TtsService.waitFinish(id);
-        console.log('[PhraseMatch] Confirmation TTS finished', { utteranceId: id });
+        await TtsCoordinator.speakAndWait('Correct!');
+        console.log('[PhraseMatch] Confirmation TTS finished');
         if (!trainerActiveRef.current) return;
       } else {
         addItemToErrorTask(rawItem);
@@ -494,7 +519,8 @@ export default function SpeechTrainerPhrase() {
     try {
       setPhase('listening');
       await AsrService.stopSession();
-      await AsrService.startSession({ engineId: getAsrEngineId() });
+      const trainingSession = await AsrService.startSession({ engineId: getAsrEngineId() });
+      void ensureCommandSession(trainingSession).catch(err => console.warn('Failed to start Command ASR', err));
       setListeningStartedAt(Date.now());
     } catch (e) {
       setPhase('idle');

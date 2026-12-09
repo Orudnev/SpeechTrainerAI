@@ -4,8 +4,12 @@
     init: jest.fn(async () => true),
     setOpenAiApiKey: jest.fn(async () => true),
     setCurrentEngine: jest.fn(async () => true),
+    prepareModel: jest.fn(async (engineId: string) => `/models/${engineId}`),
+    loadModelForEngine: jest.fn(async () => true),
     createRecognitionSession: jest.fn(),
     startRecognition: jest.fn(),
+    pauseRecognitionSession: jest.fn(async () => true),
+    resumeRecognitionSession: jest.fn(async () => true),
     stopRecognitionSession: jest.fn(async () => null),
     stopAudioCapture: jest.fn(async () => null),
     shutdown: jest.fn(async () => null),
@@ -90,25 +94,49 @@ describe("AsrService session lifecycle", () => {
   test("stopping one role leaves the other role active", async () => {
     bridge.createRecognitionSession.mockReset();
     bridge.createRecognitionSession.mockResolvedValueOnce("TRAINING").mockResolvedValueOnce("COMMAND");
-    await service.startSession({ engineId: "android-en", sessionRole: "training" });
-    await service.startSession({ engineId: "android-ru", sessionRole: "command" });
+    await service.startSession({ engineId: "vosk-en", sessionRole: "training" });
+    await service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
 
     await service.stopSession("training");
 
-    expect(service.isActiveSession("android-en", "TRAINING", "training")).toBe(false);
-    expect(service.isActiveSession("android-ru", "COMMAND", "command")).toBe(true);
-    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith("android-en", "TRAINING", "training");
+    expect(service.isActiveSession("vosk-en", "TRAINING", "training")).toBe(false);
+    expect(service.isActiveSession("vosk-ru", "COMMAND", "command")).toBe(true);
+    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith("vosk-en", "TRAINING", "training");
   });
 
   test("stopping training capture does not stop an active command audio stream", async () => {
     bridge.createRecognitionSession.mockReset();
     bridge.createRecognitionSession.mockResolvedValueOnce("TRAINING").mockResolvedValueOnce("COMMAND");
-    await service.startSession({ engineId: "android-en", sessionRole: "training" });
-    await service.startSession({ engineId: "openai-en", sessionRole: "command" });
+    await service.startSession({ engineId: "vosk-en", sessionRole: "training" });
+    await service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
 
     await service.stopAudioCapture("training");
 
-    expect(service.isActiveSession("openai-en", "COMMAND", "command")).toBe(true);
+    expect(service.isActiveSession("vosk-ru", "COMMAND", "command")).toBe(true);
     expect(bridge.stopAudioCapture).not.toHaveBeenCalled();
+  });
+
+  test("command Vosk preparation does not change the selected Training engine", async () => {
+    bridge.createRecognitionSession.mockResolvedValueOnce("TRAINING").mockResolvedValueOnce("COMMAND");
+    await service.startSession({ engineId: "vosk-en", sessionRole: "training" });
+    await service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
+
+    expect(bridge.setCurrentEngine).toHaveBeenCalledTimes(1);
+    expect(bridge.setCurrentEngine).toHaveBeenCalledWith("vosk-en");
+    expect(bridge.loadModelForEngine).toHaveBeenCalledWith("vosk-ru", "/models/vosk-ru");
+  });
+
+  test("pauses and resumes only the exact command session", async () => {
+    await service.pauseSession("vosk-ru", "COMMAND", "command");
+    await service.resumeSession("vosk-ru", "COMMAND", "command");
+    expect(bridge.pauseRecognitionSession).toHaveBeenCalledWith("vosk-ru", "COMMAND", "command");
+    expect(bridge.resumeRecognitionSession).toHaveBeenCalledWith("vosk-ru", "COMMAND", "command");
+  });
+
+  test("rejects non-Vosk command sessions before touching the Training engine", async () => {
+    await expect(service.startSession({ engineId: "android-ru", sessionRole: "command" }))
+      .rejects.toThrow("Command ASR requires a Vosk engine");
+    expect(bridge.createRecognitionSession).not.toHaveBeenCalled();
+    expect(bridge.setCurrentEngine).not.toHaveBeenCalled();
   });
 });

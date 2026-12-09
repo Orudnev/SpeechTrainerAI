@@ -689,6 +689,44 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @ReactMethod public void pauseRecognitionSession(String engineId, String sessionId, String sessionRole, Promise p) {
+        AsrSessionRuntimeRegistry.Runtime runtime;
+        synchronized (audioLock) {
+            AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
+            runtime = role == null ? null : sessionRuntimes.get(engineId, sessionId, role);
+            if (runtime == null || role != AsrSessionRuntimeRegistry.Role.COMMAND
+                    || runtime.state != AsrSessionRuntimeRegistry.State.ACTIVE
+                    || !runtime.engine.needsExternalAudio()) {
+                p.reject("SESSION_PAUSE_UNAVAILABLE", "Only an active external-audio command session can be paused");
+                return;
+            }
+        }
+        if (!pcmAudioRouter.pause(engineId, sessionId)) {
+            p.reject("SESSION_PAUSE_FAILED", "Could not pause the command PCM consumer");
+            return;
+        }
+        p.resolve(true);
+    }
+
+    @ReactMethod public void resumeRecognitionSession(String engineId, String sessionId, String sessionRole, Promise p) {
+        AsrSessionRuntimeRegistry.Runtime runtime;
+        synchronized (audioLock) {
+            AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
+            runtime = role == null ? null : sessionRuntimes.get(engineId, sessionId, role);
+            if (runtime == null || role != AsrSessionRuntimeRegistry.Role.COMMAND
+                    || runtime.state != AsrSessionRuntimeRegistry.State.ACTIVE
+                    || !runtime.engine.needsExternalAudio()) {
+                p.reject("SESSION_RESUME_UNAVAILABLE", "Only an active external-audio command session can be resumed");
+                return;
+            }
+        }
+        if (!pcmAudioRouter.resume(engineId, sessionId)) {
+            p.reject("SESSION_RESUME_FAILED", "Could not resume the command PCM consumer");
+            return;
+        }
+        p.resolve(true);
+    }
+
     @ReactMethod public void stopRecognition(String engineId, Promise p) {
         StopAction stopAction = null;
         synchronized (audioLock) {
