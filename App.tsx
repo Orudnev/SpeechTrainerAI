@@ -37,7 +37,9 @@ export default function App() {
   const isLandscape = screenSize.width > screenSize.height;
   useEffect(() => {
     AsrService.initAllEngines();
-    registerDebugApi();
+    if (__DEV__) {
+      registerDebugApi();
+    }
   }, []);
   const [currPage, setCurrPage] = useState<TPages>('main');
   const compactTrainerNav = isLandscape && currPage === 'main';

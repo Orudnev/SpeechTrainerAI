@@ -4,6 +4,7 @@ import com.facebook.react.ReactPackage;
 import com.facebook.react.bridge.NativeModule;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.uimanager.ViewManager;
+import com.speechtrainerai.BuildConfig;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -17,6 +18,14 @@ public class RnJavaConnectorPackage implements ReactPackage {
 
         List<NativeModule> modules = new ArrayList<>();
         modules.add(new RnJavaConnectorModule(reactContext));
+        if (BuildConfig.DEBUG) {
+            try {
+                Class<?> debugModule = Class.forName("com.speechtrainerai.asr.VoskGrammarDebugSession");
+                modules.add((NativeModule) debugModule.getConstructor(ReactApplicationContext.class).newInstance(reactContext));
+            } catch (Exception e) {
+                throw new IllegalStateException("Could not initialize the debug-only Vosk WAV test module.", e);
+            }
+        }
         return modules;
     }
 
@@ -26,4 +35,4 @@ public class RnJavaConnectorPackage implements ReactPackage {
         return Collections.emptyList();
     }
 }
- 
+

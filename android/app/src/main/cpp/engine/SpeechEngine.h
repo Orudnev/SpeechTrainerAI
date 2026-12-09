@@ -19,7 +19,10 @@ class SpeechEngine {
 public:
     SpeechEngine(std::string engineId, std::string sessionId, ResultCallback callback, VoskApi& api);
     ~SpeechEngine();
-    bool start(const std::string& modelPath, const std::string& grammar = {});
+    bool start(const std::string& modelPath);
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
+    bool startGrammar(const std::string& modelPath, const std::string& grammar);
+#endif
     void pushAudio(const int16_t* data, size_t frames);
     void stop();
     void destroy();
@@ -37,6 +40,7 @@ private:
     AudioBuffer audioBuffer_;
     VoskModel* model_ = nullptr;
     VoskRecognizer* recognizer_ = nullptr;
+    bool startInternal(const std::string& modelPath, const std::string* grammar);
 };
 
 class SpeechEngineRegistry {
@@ -44,7 +48,9 @@ public:
     explicit SpeechEngineRegistry(VoskApi& api = realVoskApi()) : api_(api) {}
     bool init(ResultCallback callback);
     bool start(const std::string& engineId, const std::string& sessionId, const std::string& modelPath);
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
     bool startGrammar(const std::string& engineId, const std::string& sessionId, const std::string& modelPath, const std::string& grammar);
+#endif
     void push(const std::string& engineId, const std::string& sessionId, const int16_t* data, size_t frames);
     void stop(const std::string& engineId, const std::string& sessionId);
     void destroy(const std::string& engineId, const std::string& sessionId);
@@ -65,4 +71,5 @@ private:
     bool initialized_ = false;
     bool shuttingDown_ = false;
     size_t inFlightOperations_ = 0;
+    bool startInternal(const std::string& engineId, const std::string& sessionId, const std::string& modelPath, const std::string* grammar);
 };

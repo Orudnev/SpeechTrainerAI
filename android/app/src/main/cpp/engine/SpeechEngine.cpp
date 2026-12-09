@@ -18,7 +18,9 @@ public:
     VoskModel* modelNew(const char* p) override { return vosk_model_new(p); }
     void modelFree(VoskModel* p) override { vosk_model_free(p); }
     VoskRecognizer* recognizerNew(VoskModel* m,float r) override { return vosk_recognizer_new(m,r); }
+#ifdef SPEECHTRAINER_GRAMMAR_DEBUG
     VoskRecognizer* recognizerNewGrammar(VoskModel* m,float r,const char* g) override { return vosk_recognizer_new_grm(m,r,g); }
+#endif
     void recognizerFree(VoskRecognizer* r) override { vosk_recognizer_free(r); }
     void setMaxAlternatives(VoskRecognizer* r,int n) override { vosk_recognizer_set_max_alternatives(r,n); }
     void setWords(VoskRecognizer* r,int n) override { vosk_recognizer_set_words(r,n); }
@@ -46,12 +48,20 @@ static std::string extractText(const char* json, const char* field) {
 }
 SpeechEngine::SpeechEngine(std::string e,std::string s,ResultCallback cb,VoskApi& api):engineId_(std::move(e)),sessionId_(std::move(s)),callback_(cb),api_(api){}
 SpeechEngine::~SpeechEngine(){ destroy(); }
-bool SpeechEngine::start(const std::string& path, const std::string& grammar) {
+bool SpeechEngine::start(const std::string& path) { return startInternal(path, nullptr); }
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
+bool SpeechEngine::startGrammar(const std::string& path, const std::string& grammar) { return startInternal(path, &grammar); }
+#endif
+bool SpeechEngine::startInternal(const std::string& path, const std::string* grammar) {
     std::lock_guard<std::mutex> l(inputMutex_);
     if(path.empty() || lifecycle_ != Lifecycle::CREATED) return false;
     try {
         model_=api_.modelNew(path.c_str()); if(!model_) return false;
-        recognizer_=grammar.empty() ? api_.recognizerNew(model_,16000.0f) : api_.recognizerNewGrammar(model_,16000.0f,grammar.c_str());
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
+        recognizer_=(grammar && !grammar->empty()) ? api_.recognizerNewGrammar(model_,16000.0f,grammar->c_str()) : api_.recognizerNew(model_,16000.0f);
+#else
+        recognizer_=api_.recognizerNew(model_,16000.0f);
+#endif
         if(!recognizer_){api_.modelFree(model_);model_=nullptr;lifecycle_=Lifecycle::STOPPED;return false;}
         api_.setMaxAlternatives(recognizer_,0); api_.setWords(recognizer_,1);
         audioBuffer_.clear(); recognition_.drainPending=false; recognition_.running=true;
@@ -106,14 +116,26 @@ void SpeechEngine::recognitionLoop(){
 std::string SpeechEngineRegistry::key(const std::string& e,const std::string& s){return std::to_string(e.size())+":"+e+s;}
 bool SpeechEngineRegistry::init(ResultCallback cb){std::unique_lock<std::mutex> l(mutex_);operationsDone_.wait(l,[this]{return !shuttingDown_;});api_.setLogLevel(0);callback_=cb;initialized_=true;return true;}
 bool SpeechEngineRegistry::start(const std::string& e,const std::string& s,const std::string& p){
-    return startGrammar(e,s,p,{});
+    return startInternal(e,s,p,nullptr);
 }
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
 bool SpeechEngineRegistry::startGrammar(const std::string& e,const std::string& s,const std::string& p,const std::string& grammar){
+    return startInternal(e,s,p,&grammar);
+}
+#endif
+bool SpeechEngineRegistry::startInternal(const std::string& e,const std::string& s,const std::string& p,const std::string* grammar){
     std::shared_ptr<SpeechEngine> session;
     const auto k=key(e,s);
     {std::lock_guard<std::mutex> l(mutex_);if(!initialized_||shuttingDown_||e.empty()||s.empty()||sessions_.count(k)||destroyingIdentities_.count(k))return false;
         try {session=std::make_shared<SpeechEngine>(e,s,callback_,api_);sessions_[k]=session;} catch(...) {return false;} ++inFlightOperations_;}
-    bool ok=false;try { ok=session->start(p,grammar); } catch(...) { ok=false; }
+    bool ok=false;
+    try {
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
+        ok=grammar ? session->startGrammar(p,*grammar) : session->start(p);
+#else
+        ok=session->start(p);
+#endif
+    } catch(...) { ok=false; }
     {std::lock_guard<std::mutex> l(mutex_);if(!ok){auto it=sessions_.find(k);if(it!=sessions_.end()&&it->second==session)sessions_.erase(it);}--inFlightOperations_;operationsDone_.notify_all();}
     return ok;
 }

@@ -66,7 +66,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     public static native boolean nativeIsInitialized();
     public static native boolean nativeStartRecognition(String engineId, String sessionId, String modelPath);
-    public static native boolean nativeStartGrammarRecognition(String engineId, String sessionId, String modelPath, String grammarJson);
     public static native void nativeStopRecognition(String engineId, String sessionId);
     public static native void nativeDestroySession(String engineId, String sessionId);
     public static native void nativePushAudio(String engineId, String sessionId, short[] data, int frames);

@@ -22,6 +22,11 @@ target_include_directories(
         ${CMAKE_SOURCE_DIR}/third_party/vosk/include
 )
 
+# Grammar/WAV diagnostics are compiled only into debug variants.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_definitions(speechtrainer_jni PRIVATE SPEECHTRAINER_GRAMMAR_DEBUG)
+endif()
+
 # ------------------------------------------------------------
 # 3) Import prebuilt libvosk.so
 # ------------------------------------------------------------

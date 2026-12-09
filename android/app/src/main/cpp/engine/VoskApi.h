@@ -8,7 +8,9 @@ public:
     virtual VoskModel* modelNew(const char* path) = 0;
     virtual void modelFree(VoskModel* model) = 0;
     virtual VoskRecognizer* recognizerNew(VoskModel* model, float sampleRate) = 0;
+#if defined(SPEECHTRAINER_GRAMMAR_DEBUG) || defined(SPEECHTRAINER_NATIVE_TEST)
     virtual VoskRecognizer* recognizerNewGrammar(VoskModel* model, float sampleRate, const char* grammar) = 0;
+#endif
     virtual void recognizerFree(VoskRecognizer* recognizer) = 0;
     virtual void setMaxAlternatives(VoskRecognizer* recognizer, int alternatives) = 0;
     virtual void setWords(VoskRecognizer* recognizer, int words) = 0;
