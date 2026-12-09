@@ -1,4 +1,4 @@
-import {CommandRegistry, defaultCommandRegistry} from '../src/speech/commands/CommandRegistry';
+import {CommandRegistry, defaultCommandRegistry, WAKE_WORD} from '../src/speech/commands/CommandRegistry';
 import {CommandMatcher} from '../src/speech/commands/CommandMatcher';
 
 describe('CommandRegistry and CommandMatcher', () => {
@@ -16,9 +16,9 @@ describe('CommandRegistry and CommandMatcher', () => {
 
   test.each([
     ['повтори последнее слово', 'wake_word_missing'],
-    ['слушай повтори последнее', 'no_command'],
+    ['слушай повтори последнее', 'wake_word_detected'],
     ['повтори последнее слово слушай', 'no_command'],
-    ['слушай пожалуйста следующее слово', 'no_command'],
+    ['слушай пожалуйста следующее слово', 'wake_word_detected'],
     ['пожалуйста слушай повтори последнее слово', 'no_command'],
   ])('rejects %s', (text, status) => expect(matcher.match(text).status).toBe(status));
 
@@ -30,6 +30,14 @@ describe('CommandRegistry and CommandMatcher', () => {
     expect(matcher.match('Слушай!')).toEqual({status: 'wake_word_detected'});
   });
 
+  test.each(['слушай пожалуйста', 'слушай повтори', 'слушай неизвестная фраза'])('recognizes a leading wake word in an incomplete hypothesis: %s', text => {
+    expect(matcher.match(text)).toEqual({status: 'wake_word_detected'});
+  });
+
+  test.each(['повтори последнее слово слушай', 'пожалуйста слушай', 'ну слушай пауза'])('rejects a wake word outside the hypothesis start: %s', text => {
+    expect(matcher.match(text).status).toBe('no_command');
+  });
+
   test('exposes phrases and commands by id and rejects prefix collisions', () => {
     expect(defaultCommandRegistry.getById('pause')?.phrases).toEqual(['слушай пауза']);
     expect(defaultCommandRegistry.getGrammarPhrases()).toHaveLength(5);
@@ -37,5 +45,10 @@ describe('CommandRegistry and CommandMatcher', () => {
       {id: 'pause', phrases: ['слушай пауза']},
       {id: 'next_word', phrases: ['слушай пауза потом']},
     ])).toThrow(/prefix collision/);
+  });
+
+  test('all registered phrases start with the configured wake word', () => {
+    expect(defaultCommandRegistry.getCommands().flatMap(command => command.phrases)
+      .every(phrase => phrase.toLocaleLowerCase('ru-RU').startsWith(WAKE_WORD))).toBe(true);
   });
 });

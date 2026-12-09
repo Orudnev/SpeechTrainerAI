@@ -1,4 +1,4 @@
-import {COMMAND_WAKE_WORD, CommandId, CommandRegistry} from './CommandRegistry';
+import {CommandId, CommandRegistry, WAKE_WORD} from './CommandRegistry';
 
 export type CommandMatchResult =
   | {status: 'wake_word_detected'; commandId?: never}
@@ -22,16 +22,19 @@ export class CommandMatcher {
 
   match(text: string): CommandMatchResult {
     const tokens = normalizeAsrText(text);
-    const wakeWordDetected = tokens.includes(COMMAND_WAKE_WORD);
-    if (!wakeWordDetected) return {status: 'wake_word_missing'};
+    if (tokens[0] !== WAKE_WORD) {
+      return tokens.includes(WAKE_WORD)
+        ? {status: 'no_command'}
+        : {status: 'wake_word_missing'};
+    }
 
     for (const command of this.registry.getCommands()) {
       if (command.normalizedPhrases.some(phrase => containsSequence(tokens, phrase))) {
         return {status: 'matched', commandId: command.id};
       }
     }
-    return tokens.length === 1 && tokens[0] === COMMAND_WAKE_WORD
-      ? {status: 'wake_word_detected'}
-      : {status: 'no_command'};
+    // A leading wake word with an incomplete or unknown command still starts the
+    // command window. Full commands are returned above before this branch.
+    return {status: 'wake_word_detected'};
   }
 }

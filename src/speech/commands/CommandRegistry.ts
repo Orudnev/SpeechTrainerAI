@@ -6,7 +6,7 @@ export const COMMAND_IDS = [
 ] as const;
 
 export type CommandId = typeof COMMAND_IDS[number];
-export const COMMAND_WAKE_WORD = 'слушай';
+export const WAKE_WORD = 'слушай';
 
 export type RegisteredCommand = Readonly<{
   id: CommandId;
@@ -29,8 +29,8 @@ export class CommandRegistry {
       ids.add(definition.id);
       if (definition.phrases.length === 0) throw new Error(`Command has no phrases: ${definition.id}`);
       const normalizedPhrases = definition.phrases.map(phrase => normalizePhrase(phrase));
-      if (normalizedPhrases.some(tokens => tokens.length === 0 || tokens[0] !== COMMAND_WAKE_WORD)) {
-        throw new Error(`Every command phrase must start with wake word "${COMMAND_WAKE_WORD}": ${definition.id}`);
+      if (normalizedPhrases.some(tokens => tokens.length === 0 || tokens[0] !== WAKE_WORD)) {
+        throw new Error(`Every command phrase must start with wake word "${WAKE_WORD}": ${definition.id}`);
       }
       return Object.freeze({
         id: definition.id,
@@ -61,8 +61,8 @@ export class CommandRegistry {
 }
 
 export const defaultCommandRegistry = new CommandRegistry([
-  {id: 'repeat_last_word', phrases: ['слушай повтори последнее слово', 'слушай пожалуйста повтори последнее слово']},
-  {id: 'next_word', phrases: ['слушай следующее слово']},
-  {id: 'previous_word', phrases: ['слушай предыдущее слово']},
-  {id: 'pause', phrases: ['слушай пауза']},
+  {id: 'repeat_last_word', phrases: [`${WAKE_WORD} повтори последнее слово`, `${WAKE_WORD} пожалуйста повтори последнее слово`]},
+  {id: 'next_word', phrases: [`${WAKE_WORD} следующее слово`]},
+  {id: 'previous_word', phrases: [`${WAKE_WORD} предыдущее слово`]},
+  {id: 'pause', phrases: [`${WAKE_WORD} пауза`]},
 ]);

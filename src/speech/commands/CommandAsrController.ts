@@ -1,6 +1,6 @@
 import {AsrEngineId, AsrResultEvent} from '../asr/types';
 import {CommandId, defaultCommandRegistry} from './CommandRegistry';
-import {CommandMatcher, normalizeAsrText} from './CommandMatcher';
+import {CommandMatcher} from './CommandMatcher';
 
 export type CommandAsrState = 'WAITING_WAKE_WORD' | 'RECOGNIZING_COMMAND' | 'EXECUTING_COMMAND' | 'POST_ACTIONS';
 export type CommandAsrDependencies = {
@@ -69,9 +69,7 @@ export class CommandAsrController {
       void this.runCommand(result.commandId, this.generation);
       return;
     }
-    if ((result.status === 'wake_word_detected'
-      || (result.status === 'no_command' && normalizeAsrText(event.text).includes('слушай')))
-      && this.stateValue === 'WAITING_WAKE_WORD') {
+    if (result.status === 'wake_word_detected' && this.stateValue === 'WAITING_WAKE_WORD') {
       this.setState('RECOGNIZING_COMMAND');
       const generation = this.generation;
       this.log('wake word detected', {engineId: this.engineId, sessionId: this.sessionId});

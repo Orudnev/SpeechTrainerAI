@@ -43,6 +43,48 @@ describe('CommandAsrController', () => {
     expect(controller.state).toBe('RECOGNIZING_COMMAND');
   });
 
+  test.each(['повтори последнее слово слушай', 'пожалуйста слушай'])('does not start timeout for misplaced wake word: %s', phrase => {
+    const controller = new CommandAsrController({executeCommand: jest.fn(), speakAndWait: jest.fn(), timeoutMs: 10});
+    controller.start('vosk-ru', 'session-1');
+    controller.handleResult(event(phrase));
+    jest.advanceTimersByTime(20);
+    expect(controller.state).toBe('WAITING_WAKE_WORD');
+  });
+
+  test('starts timeout for a leading but incomplete wake hypothesis and executes a complete first hypothesis immediately', async () => {
+    const tts = jest.fn().mockResolvedValue(undefined);
+    const execute = jest.fn().mockResolvedValue(undefined);
+    const controller = new CommandAsrController({executeCommand: execute, speakAndWait: tts, timeoutMs: 10});
+    controller.start('vosk-ru', 'session-1');
+    controller.handleResult(event('слушай пожалуйста'));
+    expect(controller.state).toBe('RECOGNIZING_COMMAND');
+    controller.stop();
+    controller.start('vosk-ru', 'session-2');
+    controller.handleResult(event('слушай повтори последнее слово', 'partial', {sessionId: 'session-2'}));
+    expect(execute).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(controller.state).toBe('WAITING_WAKE_WORD');
+  });
+
+  test('requires wake word in each complete hypothesis throughout partial and final updates', async () => {
+    const execute = jest.fn().mockResolvedValue(undefined);
+    const controller = new CommandAsrController({executeCommand: execute, speakAndWait: jest.fn().mockResolvedValue(undefined)});
+    controller.start('vosk-ru', 'session-1');
+    for (const text of ['слушай', 'повтори', 'повтори последнее', 'повтори последнее слово']) {
+      controller.handleResult(event(text));
+    }
+    controller.handleResult(event('повтори последнее слово', 'final'));
+    expect(execute).not.toHaveBeenCalled();
+
+    controller.start('vosk-ru', 'session-2');
+    for (const text of ['слушай', 'слушай повтори', 'слушай повтори последнее']) {
+      controller.handleResult(event(text, 'partial', {sessionId: 'session-2'}));
+    }
+    controller.handleResult(event('слушай повтори последнее слово', 'partial', {sessionId: 'session-2'}));
+    controller.handleResult(event('слушай повтори последнее слово', 'final', {sessionId: 'session-2'}));
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   test('timeout starts once after wake, partials do not extend it, then waits for TTS', async () => {
     const tts = deferred<void>();
     const speak = jest.fn(() => tts.promise);
