@@ -38,6 +38,7 @@ const emitter = DeviceEventEmitter as any;
 describe("AsrService session lifecycle", () => {
   let service: AsrServiceImpl;
   beforeEach(() => {
+    jest.useFakeTimers();
     jest.clearAllMocks();
     emitter.__reset();
     service = new AsrServiceImpl();
@@ -45,6 +46,11 @@ describe("AsrService session lifecycle", () => {
     bridge.createRecognitionSession.mockResolvedValueOnce("A").mockResolvedValueOnce("B");
     bridge.startRecognition.mockReset();
     bridge.startRecognition.mockResolvedValue(true);
+  });
+
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
   });
 
   test("registers a session before native start can emit its first result", async () => {
