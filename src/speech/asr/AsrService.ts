@@ -135,20 +135,34 @@ export class AsrServiceImpl {
     if (generation !== this.sessionGeneration[sessionRole]) return null;
     const sessionId: string | null = await RnJavaConnector.createRecognitionSession(cfg.engineId, sessionRole);
     if (!sessionId) throw new Error(`ASR session allocation failed: ${cfg.engineId}`);
-    this.sessions.register(cfg.engineId, sessionId, sessionRole);
     if (generation !== this.sessionGeneration[sessionRole]) {
-      this.sessions.markStopped(cfg.engineId, sessionId, sessionRole);
+      await this.cleanupCancelledSession(cfg.engineId, sessionId, sessionRole);
       return null;
     }
-    if (!await RnJavaConnector.startRecognition(cfg.engineId, sessionId, sessionRole)) {
+    this.sessions.register(cfg.engineId, sessionId, sessionRole);
+    if (generation !== this.sessionGeneration[sessionRole]) {
+      await this.cleanupCancelledSession(cfg.engineId, sessionId, sessionRole);
+      return null;
+    }
+    const started = await RnJavaConnector.startRecognition(cfg.engineId, sessionId, sessionRole);
+    if (generation !== this.sessionGeneration[sessionRole]) {
+      await this.cleanupCancelledSession(cfg.engineId, sessionId, sessionRole);
+      return null;
+    }
+    if (!started) {
       this.sessions.markStopped(cfg.engineId, sessionId, sessionRole);
       throw new Error(`ASR engine failed to start: ${cfg.engineId}`);
     }
-    if (generation !== this.sessionGeneration[sessionRole]) {
-      await this.stopSession(cfg.engineId, sessionId, sessionRole);
-      return null;
-    }
     return {engineId: cfg.engineId, sessionId, sessionRole};
+  }
+
+  private async cleanupCancelledSession(
+    engineId: AsrEngineId,
+    sessionId: string,
+    sessionRole: SessionRole,
+  ): Promise<void> {
+    this.sessions.markStopped(engineId, sessionId, sessionRole);
+    await RnJavaConnector.stopRecognitionSession(engineId, sessionId, sessionRole);
   }
 
   async pauseSession(engineId: AsrEngineId, sessionId: string, sessionRole: SessionRole): Promise<void> {

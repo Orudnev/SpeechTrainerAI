@@ -39,6 +39,16 @@ import { AsrServiceImpl } from "../src/speech/asr/AsrService";
 const bridge = (NativeModules as any).RnJavaConnector;
 const emitter = DeviceEventEmitter as any;
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return {promise, resolve, reject};
+}
+
 describe("AsrService session lifecycle", () => {
   let service: AsrServiceImpl;
   beforeEach(() => {
@@ -138,5 +148,136 @@ describe("AsrService session lifecycle", () => {
       .rejects.toThrow("Command ASR requires a Vosk engine");
     expect(bridge.createRecognitionSession).not.toHaveBeenCalled();
     expect(bridge.setCurrentEngine).not.toHaveBeenCalled();
+  });
+
+  test("cancellation during command preparation does not create a native session", async () => {
+    const modelPrepared = deferred<string>();
+    const preparationEntered = deferred<void>();
+    bridge.prepareModel.mockImplementationOnce(() => {
+      preparationEntered.resolve();
+      return modelPrepared.promise;
+    });
+
+    const starting = service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
+    await preparationEntered.promise;
+    await service.stopSession("command");
+    modelPrepared.resolve("/models/vosk-ru");
+
+    await expect(starting).resolves.toBeNull();
+    expect(bridge.createRecognitionSession).not.toHaveBeenCalled();
+  });
+
+  test("cancellation during native creation cleans up that exact Command session", async () => {
+    await service.startSession({ engineId: "vosk-en", sessionRole: "training" });
+    const allocation = deferred<string>();
+    const creationEntered = deferred<void>();
+    bridge.createRecognitionSession.mockReset();
+    bridge.createRecognitionSession.mockImplementationOnce((_engineId: string, _role: string) => {
+      creationEntered.resolve();
+      return allocation.promise;
+    });
+
+    const starting = service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
+    await creationEntered.promise;
+    await service.stopSession("command");
+    allocation.resolve("CANCELLED-COMMAND");
+
+    await expect(starting).resolves.toBeNull();
+    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith(
+      "vosk-ru", "CANCELLED-COMMAND", "command",
+    );
+    expect(service.isActiveSession("vosk-en", "A", "training")).toBe(true);
+    expect(service.isActiveSession("vosk-ru", "CANCELLED-COMMAND", "command")).toBe(false);
+    expect(bridge.startRecognition).not.toHaveBeenCalledWith(
+      "vosk-ru", "CANCELLED-COMMAND", "command",
+    );
+  });
+
+  test("cancellation during Training creation uses the Training identity only", async () => {
+    await service.startSession({ engineId: "vosk-en", sessionRole: "command" });
+    const allocation = deferred<string>();
+    const creationEntered = deferred<void>();
+    bridge.createRecognitionSession.mockReset();
+    bridge.createRecognitionSession.mockImplementationOnce(() => {
+      creationEntered.resolve();
+      return allocation.promise;
+    });
+
+    const starting = service.startSession({ engineId: "vosk-ru", sessionRole: "training" });
+    await creationEntered.promise;
+    await service.stopSession("training");
+    allocation.resolve("CANCELLED-TRAINING");
+
+    await expect(starting).resolves.toBeNull();
+    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith(
+      "vosk-ru", "CANCELLED-TRAINING", "training",
+    );
+    expect(service.isActiveSession("vosk-en", "A", "command")).toBe(true);
+  });
+
+  test("a cancelled allocation cannot interfere with a newer session of the same role", async () => {
+    const allocation = deferred<string>();
+    const creationEntered = deferred<void>();
+    bridge.createRecognitionSession.mockReset();
+    bridge.createRecognitionSession.mockImplementationOnce(() => {
+      creationEntered.resolve();
+      return allocation.promise;
+    }).mockResolvedValueOnce("COMMAND-NEW");
+
+    const cancelledStart = service.startSession({ engineId: "vosk-en", sessionRole: "command" });
+    await creationEntered.promise;
+    await service.stopSession("command");
+
+    await expect(service.startSession({ engineId: "vosk-en", sessionRole: "command" }))
+      .resolves.toEqual({ engineId: "vosk-en", sessionId: "COMMAND-NEW", sessionRole: "command" });
+    allocation.resolve("COMMAND-OLD");
+
+    await expect(cancelledStart).resolves.toBeNull();
+    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith("vosk-en", "COMMAND-OLD", "command");
+    expect(service.isActiveSession("vosk-en", "COMMAND-NEW", "command")).toBe(true);
+  });
+
+  test("native cleanup failure is propagated and leaves neither old JS identity active nor replacement invalidated", async () => {
+    const startup = deferred<boolean>();
+    const startEntered = deferred<void>();
+    bridge.createRecognitionSession.mockReset().mockResolvedValueOnce("COMMAND-OLD").mockResolvedValueOnce("COMMAND-NEW");
+    bridge.startRecognition.mockImplementationOnce(() => {
+      startEntered.resolve();
+      return startup.promise;
+    }).mockResolvedValue(true);
+    const cleanupError = new Error("native cleanup failed");
+    bridge.stopRecognitionSession.mockResolvedValueOnce(null).mockRejectedValueOnce(cleanupError);
+
+    const starting = service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
+    await startEntered.promise;
+    await service.stopSession("command");
+    await service.startSession({ engineId: "vosk-ru", sessionRole: "command" });
+    startup.resolve(true);
+
+    await expect(starting).rejects.toBe(cleanupError);
+    expect(service.isActiveSession("vosk-ru", "COMMAND-OLD", "command")).toBe(false);
+    expect(service.isActiveSession("vosk-ru", "COMMAND-NEW", "command")).toBe(true);
+    expect(bridge.stopRecognitionSession).toHaveBeenLastCalledWith("vosk-ru", "COMMAND-OLD", "command");
+  });
+
+  test("cancellation after registration cleans up the old identity without invalidating its replacement", async () => {
+    const startup = deferred<boolean>();
+    const startEntered = deferred<void>();
+    bridge.createRecognitionSession.mockReset().mockResolvedValueOnce("COMMAND-OLD").mockResolvedValueOnce("COMMAND-NEW");
+    bridge.startRecognition.mockImplementationOnce(() => {
+      startEntered.resolve();
+      return startup.promise;
+    }).mockResolvedValue(true);
+
+    const oldStart = service.startSession({ engineId: "vosk-en", sessionRole: "command" });
+    await startEntered.promise;
+    await service.stopSession("command");
+    await expect(service.startSession({ engineId: "vosk-en", sessionRole: "command" }))
+      .resolves.toEqual({ engineId: "vosk-en", sessionId: "COMMAND-NEW", sessionRole: "command" });
+    startup.resolve(true);
+
+    await expect(oldStart).resolves.toBeNull();
+    expect(bridge.stopRecognitionSession).toHaveBeenCalledWith("vosk-en", "COMMAND-OLD", "command");
+    expect(service.isActiveSession("vosk-en", "COMMAND-NEW", "command")).toBe(true);
   });
 });
