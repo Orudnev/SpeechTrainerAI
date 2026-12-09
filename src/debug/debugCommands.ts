@@ -169,14 +169,23 @@ export async function test(){
   //let allItems = (await loadAllPhrases()).filter(itm=>itm.topic == 'IntrvAnsw');
   //let allItems = (await loadAllPhrases());
   //console.log(allItems); 
-  await SiwcTest();
+  //await SiwcTest();
   // const tl = getAppSettingValue<LearnTask[]>('taskList');
   // const newTaskList = tl.filter(t=>t.name !== ErrorItemsTask);
   // setAppSettingValue('taskList',newTaskList);
   //console.log(newTaskList);
   // await saveAppSettingsToDb();
   //console.log(getAppSettingValue<LearnTask[]>('taskList'));
+  await testGrammar();
 }
+
+async function testGrammar(){
+  const result = await require('react-native')
+  .NativeModules.VoskGrammarDebug.runWavTests();
+
+  console.log(JSON.stringify(result, null, 2));
+}
+
 
 export async function testSiwcRefresh(bypassEarliestRefreshAt = false) {
   await SiwcTest({ refreshScenario: true, bypassEarliestRefreshAt });
