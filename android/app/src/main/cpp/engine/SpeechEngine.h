@@ -19,7 +19,7 @@ class SpeechEngine {
 public:
     SpeechEngine(std::string engineId, std::string sessionId, ResultCallback callback, VoskApi& api);
     ~SpeechEngine();
-    bool start(const std::string& modelPath);
+    bool start(const std::string& modelPath, const std::string& grammar = {});
     void pushAudio(const int16_t* data, size_t frames);
     void stop();
     void destroy();
@@ -44,6 +44,7 @@ public:
     explicit SpeechEngineRegistry(VoskApi& api = realVoskApi()) : api_(api) {}
     bool init(ResultCallback callback);
     bool start(const std::string& engineId, const std::string& sessionId, const std::string& modelPath);
+    bool startGrammar(const std::string& engineId, const std::string& sessionId, const std::string& modelPath, const std::string& grammar);
     void push(const std::string& engineId, const std::string& sessionId, const int16_t* data, size_t frames);
     void stop(const std::string& engineId, const std::string& sessionId);
     void destroy(const std::string& engineId, const std::string& sessionId);

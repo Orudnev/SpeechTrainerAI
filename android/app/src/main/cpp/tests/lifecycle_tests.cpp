@@ -21,6 +21,7 @@ public:
     }
     void modelFree(VoskModel* m) override { std::unique_lock<std::mutex> l(mutex); assert(m->children==0); if(blockModelFree){enteredModelFree=true;cv.notify_all();cv.wait(l,[&]{return releaseModelFree;});} --modelsLive; ++modelsFreed; delete m; cv.notify_all(); }
     VoskRecognizer* recognizerNew(VoskModel* m,float rate) override { std::lock_guard<std::mutex> l(mutex); assert(rate==16000.0f); if(failRecognizer)return nullptr; auto* r=new VoskRecognizer{++nextRecognizer,m};++m->children;++recognizersCreated;++recognizersLive;return r; }
+    VoskRecognizer* recognizerNewGrammar(VoskModel* m,float rate,const char* grammar) override { std::lock_guard<std::mutex> l(mutex); assert(rate==16000.0f); assert(grammar && *grammar); ++grammarCreates; if(failRecognizer)return nullptr; auto* r=new VoskRecognizer{++nextRecognizer,m};++m->children;++recognizersCreated;++recognizersLive;return r; }
     void recognizerFree(VoskRecognizer* r) override { std::lock_guard<std::mutex> l(mutex); assert(activeByRecognizer[r->id]==0);--r->model->children;--recognizersLive;++recognizersFreed;delete r; }
     void setMaxAlternatives(VoskRecognizer*,int) override {}
     void setWords(VoskRecognizer*,int) override {}
@@ -41,6 +42,7 @@ public:
     bool blockModelFree=false,enteredModelFree=false,releaseModelFree=false;
     bool blockAccept=false,enteredAccept=false,releaseAccept=false;
     int nextModel=0,nextRecognizer=0,modelsCreated=0,modelsFreed=0,modelsLive=0;
+    int grammarCreates=0;
     int recognizersCreated=0,recognizersFreed=0,recognizersLive=0,activeCalls=0,resets=0;
     std::unordered_map<int,std::vector<short>> acceptedSamples;
     std::unordered_map<int,int> activeByRecognizer;
@@ -68,6 +70,26 @@ static void independentSessionsAndStaleCalls(){
     r.push("train","A",a,16000);r.stop("train","A");settle();int acceptedAfter=0;for(const auto& it:api.acceptedSamples)acceptedAfter+=static_cast<int>(it.second.size());check(acceptedBefore==acceptedAfter,"stale calls ignored");
     r.destroy("command","B");r.shutdown();check(api.modelsLive==0&&api.recognizersLive==0,"all resources released");
     check(api.modelsCreated==api.modelsFreed&&api.recognizersCreated==api.recognizersFreed,"balanced resources");
+}
+
+static void grammarRecognizerIsSeparateFromTraining(){
+    FakeVosk api; SpeechEngineRegistry r(api); check(r.init(callback),"grammar init");
+    check(r.start("train","training","model"),"training recognizer starts through default API");
+    check(api.grammarCreates==0,"training recognizer did not use grammar API");
+    const std::string grammar="[\"listen repeat last word\",\"listen next word\",\"listen previous word\",\"listen pause\"]";
+    check(r.startGrammar("command-debug","command","model",grammar),"separate grammar recognizer starts");
+    check(api.grammarCreates==1,"command recognizer used grammar API");
+    check(r.sessionCount()==2,"training and command recognizers are independent sessions");
+    r.destroy("command-debug","command");
+    check(api.recognizersLive==1&&api.modelsLive==1,"command resources released without stopping training");
+    r.destroy("train","training"); r.shutdown();
+    check(api.recognizersLive==0&&api.modelsLive==0,"all grammar test resources released");
+
+    FakeVosk failingApi; failingApi.failRecognizer=true;
+    SpeechEngineRegistry failingRegistry(failingApi); check(failingRegistry.init(callback),"grammar failure init");
+    check(!failingRegistry.startGrammar("command-debug","failed","model",grammar),"failed grammar recognizer is rejected");
+    check(failingRegistry.sessionCount()==0&&failingApi.modelsLive==0,"model released when grammar recognizer creation fails");
+    failingRegistry.shutdown();
 }
 
 static void startDestroyAndShutdownRaces(){
@@ -146,4 +168,4 @@ static void identityStaysReservedUntilDestroyCleanup(){
     check(api.modelsCreated==api.modelsFreed&&api.recognizersCreated==api.recognizersFreed,"destroy identity race balances allocations");
 }
 
-int main(){independentSessionsAndStaleCalls();startDestroyAndShutdownRaces();failedInitializationAndRepeatedCycles();concurrentPushStopAndShutdownDrain();stoppedEngineCannotRestart();identityStaysReservedUntilDestroyCleanup();std::cout<<"All native Vosk lifecycle tests passed"<<std::endl;}
+int main(){independentSessionsAndStaleCalls();grammarRecognizerIsSeparateFromTraining();startDestroyAndShutdownRaces();failedInitializationAndRepeatedCycles();concurrentPushStopAndShutdownDrain();stoppedEngineCannotRestart();identityStaysReservedUntilDestroyCleanup();std::cout<<"All native Vosk lifecycle tests passed"<<std::endl;}
