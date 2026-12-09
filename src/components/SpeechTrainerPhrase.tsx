@@ -16,6 +16,11 @@ import { TtsService } from '../speech/tts/TtsService';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
 import { CommandAsrSessionManager } from '../speech/commands/CommandAsrSessionManager';
+import {
+  createTrainerCommandActions,
+  executeTrainerCommand,
+  TrainerCommandActions,
+} from '../speech/commands/TrainerCommandExecutor';
 import { AsrResultEvent } from '../speech/asr/types';
 import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
@@ -77,10 +82,29 @@ function getTaskItemIndex(
 
 export default function SpeechTrainerPhrase() {
   const ctx = useContext(AppContext);
-  const trainerActiveRef = useRef(ctx?.currPage === 'main');
-  trainerActiveRef.current = ctx?.currPage === 'main';
+  const trainerPageActive = ctx?.currPage === 'main';
+  const trainerActiveRef = useRef(trainerPageActive);
+  const previousTrainerPageActiveRef = useRef(trainerPageActive);
+  const trainerLifecycleGenerationRef = useRef(0);
+  if (previousTrainerPageActiveRef.current !== trainerPageActive) {
+    previousTrainerPageActiveRef.current = trainerPageActive;
+    trainerLifecycleGenerationRef.current += 1;
+  }
+  trainerActiveRef.current = trainerPageActive;
+  const commandActionGeneration = trainerLifecycleGenerationRef.current;
+  const commandActionsRef = useRef<TrainerCommandActions>({
+    repeatLastWord: async () => {},
+    nextWord: async () => {},
+  });
   const commandSessionManagerRef = useRef<CommandAsrSessionManager | null>(null);
-  if (!commandSessionManagerRef.current) commandSessionManagerRef.current = new CommandAsrSessionManager();
+  if (!commandSessionManagerRef.current) {
+    commandSessionManagerRef.current = new CommandAsrSessionManager(
+      AsrService,
+      TtsCoordinator,
+      undefined,
+      commandId => executeTrainerCommand(commandId, commandActionsRef.current),
+    );
+  }
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   
@@ -159,6 +183,14 @@ export default function SpeechTrainerPhrase() {
     return reverseMode ? toReverse(rawItem) : rawItem;
   }, [rawItem, reverseMode]);
   const currentQuestion = currentItem?.q ?? '';
+
+  commandActionsRef.current = createTrainerCommandActions({
+    getCurrentQuestion: () => currentQuestion,
+    getTrainingEngineId: getAsrEngineId,
+    isTrainerActive: () => trainerActiveRef.current
+      && trainerLifecycleGenerationRef.current === commandActionGeneration,
+    handleNextPhrase: isCancelled => handleNextPhrasePress(isCancelled),
+  });
 
   const currentAnswer = currentItem?.a ?? '';
   const perAnswerVariants: Tvariant[] = useMemo(
@@ -528,8 +560,8 @@ export default function SpeechTrainerPhrase() {
     }
   }
 
-  async function handleNextPhrasePress() {
-    if (!hasData) return;
+  async function handleNextPhrasePress(isCancelled: () => boolean = () => false) {
+    if (isCancelled() || !hasData) return;
 
     if (!rawItem) {
       return;
@@ -545,6 +577,7 @@ export default function SpeechTrainerPhrase() {
     await saveAppSettingsToDb().catch(err => {
       console.warn('Failed to persist task progress', err);
     });
+    if (isCancelled()) return;
     updateCounterText(currTask);
     const nextIndex = getTaskItemIndex(items, currTask, reverseMode);
     if (nextIndex < 0) {

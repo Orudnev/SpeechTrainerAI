@@ -1,6 +1,7 @@
 import {AsrService, AsrServiceImpl, AsrSessionIdentity} from '../asr/AsrService';
 import {AsrResultEvent} from '../asr/types';
 import {CommandAsrController} from './CommandAsrController';
+import {CommandId} from './CommandRegistry';
 import {TtsCoordinator} from '../tts/TtsCoordinator';
 
 /** Owns one command session without changing the training role. */
@@ -16,6 +17,9 @@ export class CommandAsrSessionManager {
     private readonly tts: Pick<typeof TtsCoordinator, 'speakAndWait' | 'registerPauseParticipant'> = TtsCoordinator,
     private readonly reportError: (error: unknown) => void = error => {
       console.warn('[CommandAsr] Session lifecycle failed', error);
+    },
+    private readonly executeCommand: (commandId: CommandId) => Promise<void> = async commandId => {
+      console.info('[CommandAsr] No handler configured for command', commandId);
     },
   ) {}
 
@@ -87,9 +91,7 @@ export class CommandAsrSessionManager {
     }
 
     const controller = new CommandAsrController({
-      executeCommand: async commandId => {
-        console.info('[CommandAsr] Recognized command (handler deferred to Stage D2)', commandId);
-      },
+      executeCommand: commandId => this.executeCommand(commandId),
       speakAndWait: text => this.tts.speakAndWait(text),
       log: (message, details) => console.log(message, details),
     });

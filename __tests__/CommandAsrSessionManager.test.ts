@@ -1,6 +1,7 @@
 import {AsrServiceImpl, AsrSessionIdentity} from '../src/speech/asr/AsrService';
 import {AsrResultEvent} from '../src/speech/asr/types';
 import {CommandAsrSessionManager} from '../src/speech/commands/CommandAsrSessionManager';
+import {executeTrainerCommand} from '../src/speech/commands/TrainerCommandExecutor';
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -13,6 +14,7 @@ const identity: AsrSessionIdentity = {engineId: 'vosk-ru', sessionId: 'command-1
 const event = (text: string, overrides: Partial<AsrResultEvent> = {}): AsrResultEvent => ({
   ...identity, type: 'partial', text, ...overrides,
 });
+const flushPromises = async () => { for (let index = 0; index < 10; index += 1) await Promise.resolve(); };
 
 describe('CommandAsrSessionManager', () => {
   test('starts one Vosk command session and stops that exact role without touching Training', async () => {
@@ -42,7 +44,7 @@ describe('CommandAsrSessionManager', () => {
     manager.handleResult(event('слушай пауза', {sessionRole: 'training'}));
     manager.handleResult(event('слушай пауза'));
     await Promise.resolve();
-    expect(info).toHaveBeenCalledWith('[CommandAsr] Recognized command (handler deferred to Stage D2)', 'pause');
+    expect(info).toHaveBeenCalledWith('[CommandAsr] No handler configured for command', 'pause');
     info.mockRestore();
     expect(tts.registerPauseParticipant).toHaveBeenCalledTimes(1);
     await participants[0].pause();
@@ -109,5 +111,90 @@ describe('CommandAsrSessionManager', () => {
     await expect(manager.activate()).resolves.toBeUndefined();
     expect(reportError).toHaveBeenCalledWith(expect.objectContaining({message: 'prepare failed'}));
     expect(manager.activeSession).toBeNull();
+  });
+
+  test('routes repeat and next through the controller once and leaves previous/pause unimplemented', async () => {
+    const phraseHistory = ['Текущая фраза'];
+    const spoken: string[] = [];
+    const actions = {
+      repeatLastWord: async () => { spoken.push(phraseHistory[phraseHistory.length - 1]); },
+      nextWord: async () => { phraseHistory.push('Следующая фраза'); },
+    };
+    const service = {
+      startSession: jest.fn().mockResolvedValue(identity),
+      stopSession: jest.fn().mockResolvedValue(undefined),
+    } as unknown as AsrServiceImpl;
+    const manager = new CommandAsrSessionManager(service, undefined, undefined,
+      commandId => executeTrainerCommand(commandId, actions));
+    await manager.activate();
+
+    manager.handleResult(event('слушай повтори последнее слово'));
+    manager.handleResult(event('слушай повтори последнее слово', {type: 'final'}));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(spoken).toEqual(['Текущая фраза']);
+    expect(phraseHistory).toEqual(['Текущая фраза']);
+
+    manager.handleResult(event('слушай следующее слово'));
+    manager.handleResult(event('слушай следующее слово', {type: 'final'}));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(phraseHistory).toEqual(['Текущая фраза', 'Следующая фраза']);
+
+    manager.handleResult(event('слушай предыдущее слово'));
+    manager.handleResult(event('слушай пауза'));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(phraseHistory).toEqual(['Текущая фраза', 'Следующая фраза']);
+    expect(spoken).toEqual(['Текущая фраза']);
+    await manager.deactivate();
+  });
+
+  test('handler failure does not wedge command dispatch and cleanup blocks late state changes', async () => {
+    const lateAction = deferred<void>();
+    const actionStarted = deferred<void>();
+    let trainerActive = true;
+    let successfulActionCount = 0;
+    let failFirstRepeat = true;
+    const actions = {
+      repeatLastWord: async () => {
+        if (failFirstRepeat) {
+          failFirstRepeat = false;
+          throw new Error('repeat failed');
+        }
+        actionStarted.resolve();
+        await lateAction.promise;
+        if (trainerActive) successfulActionCount += 1;
+      },
+      nextWord: async () => { successfulActionCount += 1; },
+    };
+    const speakAndWait = jest.fn().mockResolvedValue(undefined);
+    const service = {
+      startSession: jest.fn().mockResolvedValue(identity),
+      stopSession: jest.fn().mockResolvedValue(undefined),
+    } as unknown as AsrServiceImpl;
+    const manager = new CommandAsrSessionManager(service, {
+      speakAndWait,
+      registerPauseParticipant: jest.fn(() => jest.fn()),
+    }, undefined, commandId => executeTrainerCommand(commandId, actions));
+    await manager.activate();
+
+    manager.handleResult(event('слушай повтори последнее слово'));
+    await flushPromises();
+    expect(speakAndWait).toHaveBeenCalled();
+
+    manager.handleResult(event('слушай повтори последнее слово'));
+    await actionStarted.promise;
+    trainerActive = false;
+    await manager.deactivate();
+    lateAction.resolve();
+    await flushPromises();
+
+    expect(successfulActionCount).toBe(0);
+    expect(manager.activeSession).toBeNull();
+    expect(service.startSession).toHaveBeenCalledTimes(1);
   });
 });
