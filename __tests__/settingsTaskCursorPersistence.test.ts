@@ -1,0 +1,164 @@
+jest.mock('../src/db/speechDb', () => {
+  const mockDb = {executeSql: jest.fn(), transaction: jest.fn()};
+  return {
+    initSpeechDb: jest.fn(async () => undefined),
+    openSpeechDb: jest.fn(async () => mockDb),
+    __mockDb: mockDb,
+  };
+});
+
+import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
+import {saveTaskCursorProjectionToDb} from '../src/db/settings';
+import {advanceTaskCursorIfActive, LearnTask} from '../src/helpers/getNextItemUid';
+
+type Query = {
+  sql: string;
+  params: unknown[];
+  success?: (transaction: any, result: unknown) => void;
+};
+type TransactionControl = {resolve: () => void; reject: (error: unknown) => void};
+const db = (require('../src/db/speechDb') as any).__mockDb;
+
+const task: LearnTask = {
+  name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
+  itemUids: ['first', 'second'], indf: 0, indr: 0,
+};
+
+describe('task cursor settings persistence', () => {
+  let queries: Query[];
+  let tx: any;
+  let control: TransactionControl;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    queries = [];
+    tx = {
+      executeSql: jest.fn((sql: string, params: unknown[] = [], success?: Query['success']) => {
+        queries.push({sql, params, success});
+      }),
+    };
+    db.transaction.mockImplementation((callback: (transaction: any) => void, onError: (error: unknown) => void, onSuccess: () => void) => {
+      let resolvePromise!: () => void;
+      let rejectPromise!: (error: unknown) => void;
+      const promise = new Promise<void>((resolve, reject) => {
+        resolvePromise = resolve;
+        rejectPromise = reject;
+      });
+      callback(tx);
+      control = {
+        resolve: () => { onSuccess?.(); resolvePromise(); },
+        reject: error => { onError?.(error); rejectPromise(error); },
+      };
+      return promise;
+    });
+    setAppSettingValue('taskList', [{...task}]);
+  });
+
+  test('aborts the transaction before inserting a projected cursor when cancelled during DELETE', async () => {
+    let cancelled = false;
+    const projected = [{...task, indf: 1}];
+    const saving = saveTaskCursorProjectionToDb(projected, () => cancelled);
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(queries[0].sql).toBe('DELETE FROM appSettings;');
+    cancelled = true;
+    queries[0].success?.(tx, {});
+    expect(queries[1].sql).toContain('__cancelled_task_cursor_write__');
+    expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
+    control.reject(new Error('transaction rolled back'));
+
+    await expect(saving).resolves.toBe(false);
+  });
+
+  test('integrated cancellation during save leaves both live and persisted cursor at the old position', async () => {
+    let cancelled = false;
+    const liveTask = getAppSettingValue<LearnTask[]>('taskList')[0];
+    const advancing = advanceTaskCursorIfActive(
+      liveTask,
+      false,
+      () => cancelled,
+      saveTaskCursorProjectionToDb,
+      error => { throw error; },
+    );
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(queries[0].sql).toBe('DELETE FROM appSettings;');
+    expect(liveTask.indf).toBe(0);
+    cancelled = true;
+    queries[0].success?.(tx, {});
+    expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
+    control.reject(new Error('transaction rolled back'));
+
+    await expect(advancing).resolves.toBeNull();
+    expect(liveTask.indf).toBe(0);
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+  });
+
+  test('aborts if cancellation arrives while the projected INSERT is pending', async () => {
+    let cancelled = false;
+    const projected = [{...task, indf: 1}];
+    const saving = saveTaskCursorProjectionToDb(projected, () => cancelled);
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    queries[0].success?.(tx, {});
+    expect(queries[1].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
+    cancelled = true;
+    queries[1].success?.(tx, {});
+    expect(queries[2].sql).toContain('__cancelled_task_cursor_write__');
+    control.reject(new Error('transaction rolled back'));
+
+    await expect(saving).resolves.toBe(false);
+  });
+
+  test('commits the projected settings snapshot when the transition remains active', async () => {
+    const saving = saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    queries[0].success?.(tx, {});
+    const insert = queries[1];
+    expect(insert.sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
+    const payload = JSON.parse(String(insert.params[0]));
+    expect(payload.taskList[0].indf).toBe(1);
+    insert.success?.(tx, {});
+    control.resolve();
+
+    await expect(saving).resolves.toBe(true);
+  });
+
+  test('restores the old cursor if cancellation races the native commit callback', async () => {
+    let cancelled = false;
+    const firstQueries: Query[] = [];
+    let firstTransaction: any;
+    db.transaction.mockImplementationOnce((callback: (transaction: any) => void) => new Promise<void>((resolve, reject) => {
+      const transaction = {
+        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
+          firstQueries.push({sql, params, success});
+        },
+      };
+      firstTransaction = transaction;
+      callback(transaction);
+      control = {resolve, reject};
+    })).mockImplementationOnce((callback: (transaction: any) => void) => {
+      const rollbackQueries: Query[] = [];
+      const transaction = {
+        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
+          rollbackQueries.push({sql, params, success});
+        },
+      };
+      callback(transaction);
+      rollbackQueries[0].success?.(transaction, {});
+      const rollbackInsert = rollbackQueries[1];
+      expect(JSON.parse(String(rollbackInsert.params[0])).taskList[0].indf).toBe(0);
+      rollbackInsert.success?.(transaction, {});
+      return Promise.resolve();
+    });
+
+    const saving = saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    firstQueries[0].success?.(firstTransaction, {});
+    firstQueries[1].success?.(firstTransaction, {});
+    cancelled = true;
+    control.resolve();
+
+    await expect(saving).resolves.toBe(false);
+  });
+});

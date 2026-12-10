@@ -84,10 +84,69 @@ export type LearnTask = {
   indr: number;
 }
 
+export function getNextTaskCursor(task: LearnTask, isReverse: boolean): number {
+  const currentIndex = isReverse ? task.indr : task.indf;
+  return currentIndex + 1 < task.itemUids.length ? currentIndex + 1 : 0;
+}
+
+/** Creates a persisted task-list projection without mutating the live cursor. */
+export function projectTaskCursor(
+  taskList: LearnTask[],
+  task: LearnTask,
+  isReverse: boolean,
+  cursor: number,
+): LearnTask[] {
+  return taskList.map(candidate => {
+    if (candidate !== task) return candidate;
+    return isReverse ? {...candidate, indr: cursor} : {...candidate, indf: cursor};
+  });
+}
+
+/** Applies a previously persisted cursor to the in-memory task state. */
+export function setTaskCursor(task: LearnTask, isReverse: boolean, cursor: number): void {
+  if (isReverse) task.indr = cursor;
+  else task.indf = cursor;
+  setAppSettingValue('taskList', getAppSettingValue<LearnTask[]>('taskList'));
+}
+
+export async function advanceTaskCursorIfActive(
+  task: LearnTask,
+  isReverse: boolean,
+  isCancelled: () => boolean,
+  persistProjection: (taskList: LearnTask[], isCancelled: () => boolean) => Promise<boolean>,
+  onPersistenceError: (error: unknown) => void,
+): Promise<LearnTask | null> {
+  if (isCancelled()) return null;
+  const nextCursor = getNextTaskCursor(task, isReverse);
+  const projectedTaskList = projectTaskCursor(
+    getAppSettingValue<LearnTask[]>('taskList'),
+    task,
+    isReverse,
+    nextCursor,
+  );
+
+  try {
+    if (!await persistProjection(projectedTaskList, isCancelled)) return null;
+  } catch (error) {
+    onPersistenceError(error);
+    if (isCancelled()) return null;
+  }
+
+  if (isCancelled()) return null;
+  setTaskCursor(task, isReverse, nextCursor);
+  return task;
+}
+
 export function GetLearnTaskUid(task:LearnTask,isReverse:boolean):string{
   const idx = isReverse?task.indr:task.indf;
   const uid = task.itemUids[idx];
   return uid;
+}
+
+export function getTaskItemIndex(allItems: SpItem[], task: LearnTask, isReverse: boolean): number {
+  const itemUid = GetLearnTaskUid(task, isReverse);
+  if (!itemUid) return -1;
+  return allItems.findIndex(item => item.uid === itemUid);
 }
 
 export function getItemType(item: SpItem, isReverse: boolean, now: number): TItemType {
@@ -178,7 +237,6 @@ export function getItemUid(
   if (!selectedTaskData) {
     throw Error(`Task ${selectedTaskName} not found`);
   }
-  const indGet = () => isReverse ? selectedTaskData.indr : selectedTaskData.indf;
   const indSet = (newValue: number) => {
     if (isReverse) {
       selectedTaskData.indr = newValue;
@@ -192,11 +250,7 @@ export function getItemUid(
     return selectedTaskData;
   }
 
-  if (indGet() + 1 < selectedTaskData.itemUids.length) {
-    indSet(indGet() + 1);
-  } else {
-    indSet(0);
-  }
+  indSet(getNextTaskCursor(selectedTaskData, isReverse));
   return selectedTaskData;
 }
 

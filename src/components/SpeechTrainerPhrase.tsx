@@ -47,8 +47,15 @@ import {
   getAppSettingValue,
   loadAppSettingsFromDb,
   saveAppSettingsToDb,
+  saveTaskCursorProjectionToDb,
 } from '../db/settings';
-import { getItemUid, GetLearnTaskUid, LearnTask } from '../helpers/getNextItemUid';
+import {
+  getItemUid,
+  GetLearnTaskUid,
+  advanceTaskCursorIfActive,
+  getTaskItemIndex,
+  LearnTask,
+} from '../helpers/getNextItemUid';
 import { buildResultUpdate } from '../helpers/buildResultUpdate';
 import { getAsrEngineId } from '../speech/asr/AsrService';
 import Svg from 'react-native-svg';
@@ -63,22 +70,6 @@ export type VariantStat = {
   text: string;
   count: number;
 };
-
-function getTaskItemIndex(
-  allItems: SpItem[],
-  task: LearnTask,
-  isReverse: boolean,
-) {
-  const itemUid = GetLearnTaskUid(task, isReverse);
-  if (!itemUid) {
-    return -1;
-  }
-
-  return allItems.findIndex(item => item.uid === itemUid);
-}
-
-
-
 
 export default function SpeechTrainerPhrase() {
   const ctx = useContext(AppContext);
@@ -163,6 +154,7 @@ export default function SpeechTrainerPhrase() {
     null,
   );
   const handlingMatchRef = useRef(false);
+  const nextPhraseTransitionRef = useRef(false);
   const stoppingAfterErrorRef = useRef(false);
   const compareEngineRef = useRef<SpeechCompareEngine>(new SpeechCompareEngine(''));
 
@@ -561,34 +553,37 @@ export default function SpeechTrainerPhrase() {
   }
 
   async function handleNextPhrasePress(isCancelled: () => boolean = () => false) {
-    if (isCancelled() || !hasData) return;
+    if (isCancelled() || nextPhraseTransitionRef.current || !hasData) return;
 
     if (!rawItem) {
       return;
     }
 
-    // const historyLimit = Math.max(3, Math.min(8, Math.floor(items.length / 2)));
-    // const nextIndex = pickNextPhraseIndex(
-    //   items,
-    //   rawItem.uid,
-    //   reverseMode,
-    // );
-    const currTask = getItemUid('next');
-    await saveAppSettingsToDb().catch(err => {
-      console.warn('Failed to persist task progress', err);
-    });
-    if (isCancelled()) return;
-    updateCounterText(currTask);
-    const nextIndex = getTaskItemIndex(items, currTask, reverseMode);
-    if (nextIndex < 0) {
-      setListeningStartedAt(null);
-      setPhase('idle');
-      await AsrService.stopAudioCapture();
-      return;
-    }
+    nextPhraseTransitionRef.current = true;
+    try {
+      const currTask = getItemUid('current');
+      const advancedTask = await advanceTaskCursorIfActive(
+        currTask,
+        reverseMode,
+        isCancelled,
+        saveTaskCursorProjectionToDb,
+        err => console.warn('Failed to persist task progress', err),
+      );
+      if (!advancedTask) return;
+      updateCounterText(currTask);
+      const nextIndex = getTaskItemIndex(items, currTask, reverseMode);
+      if (nextIndex < 0) {
+        setListeningStartedAt(null);
+        setPhase('idle');
+        await AsrService.stopAudioCapture();
+        return;
+      }
 
-    setListeningStartedAt(null);
-    setPhraseIndex(nextIndex);
+      setListeningStartedAt(null);
+      setPhraseIndex(nextIndex);
+    } finally {
+      nextPhraseTransitionRef.current = false;
+    }
   }
   const openWordDisabled = phase !== 'listening';
   const styles = isLandscape ? lStyles : pStyles;

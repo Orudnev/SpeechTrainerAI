@@ -1,4 +1,5 @@
 import {initSpeechDb, openSpeechDb} from './speechDb';
+import {SQLiteDatabase, SQLiteTransaction} from 'react-native-sqlite-storage';
 import { TDiagramPeriodName } from '../helpers/statistics';
 import { LearnTask } from '../helpers/getNextItemUid';
 import { dataRows } from '../debug/testPhraseData';
@@ -268,11 +269,11 @@ export function applyAppSettingsPayload(payload: unknown) {
   applySettingsFromObject({});
 }
 
-function buildSettingsObjectFromMemory(): Record<TSettingName, any> {
+function buildSettingsObjectFromMemory(taskListOverride?: LearnTask[]): Record<TSettingName, any> {
   const nextPayload = {} as Record<TSettingName, any>;
   const taskListSetting = getAppSettingOrFail('taskList');
   const normalizedTaskList = normalizeTaskList(
-    taskListSetting.value,
+    taskListOverride ?? taskListSetting.value,
     taskListSetting.defaultValue as LearnTask[],
   );
 
@@ -332,6 +333,70 @@ export async function saveAppSettingsToDb() {
   await db.executeSql(`INSERT INTO appSettings(settings) VALUES(?);`, [
     JSON.stringify(payload),
   ]);
+}
+
+const CANCELLED_SETTINGS_TRANSACTION_QUERY = 'SELECT * FROM __cancelled_task_cursor_write__';
+
+async function writeSettingsSnapshot(
+  db: SQLiteDatabase,
+  payload: Record<TSettingName, any>,
+  isCancelled: () => boolean = () => false,
+): Promise<{committed: boolean; cancelled: boolean}> {
+  let abortedForCancellation = false;
+  const abortForCancellation = (transaction: SQLiteTransaction) => {
+    abortedForCancellation = true;
+    transaction.executeSql(CANCELLED_SETTINGS_TRANSACTION_QUERY);
+  };
+
+  try {
+    await db.transaction(transaction => {
+      if (isCancelled()) {
+        abortForCancellation(transaction);
+        return;
+      }
+      transaction.executeSql('DELETE FROM appSettings;', [], currentTransaction => {
+        if (isCancelled()) {
+          abortForCancellation(currentTransaction);
+          return;
+        }
+        currentTransaction.executeSql(
+          'INSERT INTO appSettings(settings) VALUES(?);',
+          [JSON.stringify(payload)],
+          insertedTransaction => {
+            if (isCancelled()) abortForCancellation(insertedTransaction);
+          },
+        );
+      });
+    });
+  } catch (error) {
+    if (abortedForCancellation) return {committed: false, cancelled: true};
+    throw error;
+  }
+
+  return {committed: true, cancelled: isCancelled()};
+}
+
+/** Saves a projected task cursor without changing the in-memory settings first. */
+export async function saveTaskCursorProjectionToDb(
+  projectedTaskList: LearnTask[],
+  isCancelled: () => boolean,
+): Promise<boolean> {
+  await initSpeechDb();
+  const db = await openSpeechDb();
+  if (isCancelled()) return false;
+
+  const previousTaskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({...task}));
+  const projectedPayload = buildSettingsObjectFromMemory(projectedTaskList);
+  const result = await writeSettingsSnapshot(db, projectedPayload, isCancelled);
+  if (result.cancelled) {
+    if (result.committed) {
+      // Cancellation raced the native COMMIT callback. Restore the still-current
+      // in-memory cursor before returning so the cancelled transition stays old.
+      await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(previousTaskList));
+    }
+    return false;
+  }
+  return result.committed;
 }
 
 export function getSelectedTaskTopics(): string[] {
