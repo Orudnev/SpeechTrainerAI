@@ -17,6 +17,7 @@ function containsSequence(hypothesis: readonly string[], phrase: readonly string
 }
 
 /** Exact, contiguous matching against the current complete ASR hypothesis. */
+// C03_03: Сопоставляет текущую гипотезу с точными непрерывными фразами команд.
 export class CommandMatcher {
   constructor(private readonly registry: CommandRegistry) {}
 

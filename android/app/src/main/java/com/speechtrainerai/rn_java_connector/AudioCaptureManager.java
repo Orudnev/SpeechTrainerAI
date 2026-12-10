@@ -159,6 +159,8 @@ final class AudioCaptureManager {
     }
 
     // AIR09/AIR10: Read PCM continuously; forwardingGate gates chunks on active ASR.
+    // C01_04: Единственный AudioRecord reader формирует PCM16 mono 16 kHz для общего router.
+    // C02_09: AudioRecord reader converts captured frames into the chunks offered to the router.
     private void readLoop(AudioRecord activeRecord, long token) {
         short[] buffer = new short[4000];
         boolean firstCaptureFrame = true;

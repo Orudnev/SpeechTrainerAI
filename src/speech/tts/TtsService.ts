@@ -2,6 +2,7 @@ import { NativeModules, DeviceEventEmitter } from "react-native";
 
 const { RnJavaConnector } = NativeModules;
 
+// C03_08: Bridges utterance completion, errors, and stop events from native TTS.
 class TtsServiceImpl {
   private ready = false;
   private waiting: Promise<void> | null = null;

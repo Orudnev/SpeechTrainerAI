@@ -18,6 +18,7 @@ function normalizePhrase(text: string): string[] {
   return text.toLocaleLowerCase('ru-RU').replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().split(/\s+/u).filter(Boolean);
 }
 
+// C03_02: Хранит wake word и зарегистрированные фразы команд с проверкой коллизий.
 export class CommandRegistry {
   private readonly commands: readonly RegisteredCommand[];
   private readonly byId: ReadonlyMap<CommandId, RegisteredCommand>;

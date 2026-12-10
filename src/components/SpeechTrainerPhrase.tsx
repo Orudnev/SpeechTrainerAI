@@ -71,6 +71,7 @@ export type VariantStat = {
   count: number;
 };
 
+// C01_01: Экран тренировки включает Command ASR только после запуска Training Vosk.
 export default function SpeechTrainerPhrase() {
   const ctx = useContext(AppContext);
   const trainerPageActive = ctx?.currPage === 'main';
@@ -158,6 +159,7 @@ export default function SpeechTrainerPhrase() {
   const stoppingAfterErrorRef = useRef(false);
   const compareEngineRef = useRef<SpeechCompareEngine>(new SpeechCompareEngine(''));
 
+  // C02_01: Gate запуска отдельной command-сессии по активности экрана и Training Vosk.
   async function ensureCommandSession(trainingSession: Awaited<ReturnType<typeof AsrService.startSession>>) {
     if (!trainingSession || !trainerActiveRef.current || !trainingSession.engineId.startsWith('vosk-')) return;
     if (trainingSession.engineId !== getAsrEngineId()
@@ -264,6 +266,7 @@ export default function SpeechTrainerPhrase() {
   // ASR subscription (THE ONLY ONE)
   // ============================================================
   useEffect(() => {
+    // C02_12: Keeps Training events on the response-comparison path, separate from commands.
     const unsubscribe = AsrService.subscribeResults(evt => {
       routeAsrResultByRole(evt, {
         command: commandEvent => commandSessionManagerRef.current?.handleResult(commandEvent),
@@ -552,6 +555,7 @@ export default function SpeechTrainerPhrase() {
     }
   }
 
+  // C03_01: Переход команды next_word через штатное сохранение курсора и смену фразы.
   async function handleNextPhrasePress(isCancelled: () => boolean = () => false) {
     if (isCancelled() || nextPhraseTransitionRef.current || !hasData) return;
 

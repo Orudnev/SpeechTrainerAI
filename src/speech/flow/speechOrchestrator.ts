@@ -6,6 +6,7 @@ import { TtsCoordinator } from "../tts/TtsCoordinator";
  * Core loop:
  * Stop ASR → Speak prompt → Restart ASR
  */
+// C02_07: Останавливает Training ASR перед TTS и запускает его заново после utterance.
 export async function speakAndListen(
   text: string,
   engineId: AsrEngineId,

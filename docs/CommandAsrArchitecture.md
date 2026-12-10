@@ -1,409 +1,216 @@
-# Command ASR Architecture
+# Архитектура Command Voice Interface
 
-## 1. Цель
+Документ описывает код на HEAD репозитория. Узлы с одинаковым ID на разных схемах обозначают тот же логический модуль; комментарий с ID находится рядом с основной реализацией. Production Command ASR сейчас использует отдельную Vosk session, но не включает Grammar.
 
-Добавить в SpeechTrainerAI распознавание голосовых команд во время тренировки, не нарушая существующий сценарий распознавания произносимых пользователем учебных слов и фраз.
 
-Приложение должно одновременно использовать не более двух независимых ASR-сессий:
 
-- **Training ASR** — распознаёт ответ пользователя в текущем упражнении.
-- **Command ASR** — распознаёт голосовые команды управления тренировкой.
 
-Обе сессии получают один и тот же аудиопоток от общего захвата микрофона. Результаты, ошибки и жизненные циклы сессий изолированы друг от друга.
 
-## 2. Текущая инфраструктура
 
-В проекте уже реализованы следующие базовые механизмы:
 
-- Один `AudioCaptureManager` владеет `AudioRecord`, маршрутизацией Bluetooth и потоком чтения PCM.
-- Аудио захватывается в формате PCM 16 kHz, mono, 16-bit.
-- `PcmAudioRouter` раздаёт каждый PCM chunk независимым ASR-потребителям.
-- Для каждого потребителя используется отдельная ограниченная очередь (capacity 8) и worker thread.
-- При переполнении очереди применяется `DROP_OLDEST`.
-- Остановка сессии прекращает приём новых PCM-данных и дожидается обработки уже принятых chunks (drain), после чего останавливает движок.
-- Для Vosk используются независимые Java- и native-сессии: отдельные recognizer, audio buffer, worker и callback identity.
-- ASR-события содержат идентификаторы движка и сессии. События закрытых или устаревших сессий должны отбрасываться.
-- В TypeScript предусмотрена роль сессии `training` или `command`.
 
-Это существующая основа. Реализация Command ASR должна использовать её, а не создавать второй захват микрофона или отдельный аудиоконвейер.
-
-## 3. Основные архитектурные решения
-
-1. Одновременно работают максимум две ASR-сессии: Training и Command.
-2. Для Command ASR используется отдельная Vosk-сессия с ограниченной Grammar.
-3. Training ASR остаётся движком, выбранным для распознавания ответа в упражнении.
-4. Обе внешние ASR-сессии получают PCM из одного `AudioCaptureManager` через существующий fan-out.
-5. Каждая сессия имеет собственную очередь и worker. Очереди не разделяются.
-6. Для каждой Vosk-сессии пока создаётся отдельный экземпляр native `SpeechEngine` и recognizer. Общий cache Vosk model можно рассматривать отдельно, только если будет подтверждена потокобезопасность соответствующего API и модели.
-7. Android `SpeechRecognizer` использует микрофон эксклюзивно. Одновременная работа Android SpeechRecognizer и AudioRecord не гарантируется и не входит в целевую параллельную конфигурацию.
-8. Command ASR запускается и останавливается вместе с тренировочной сессией, а не на каждый вызов `speakAndListen()`.
-9. Обработка команд не должна останавливать Training ASR, очищать общий PCM buffer или менять жизненный цикл Training-сессии.
-10. Command PCM consumer приостанавливается на время TTS; общий `AudioCaptureManager` и Training ASR продолжают свой штатный lifecycle. Очередь Command PCM очищается при паузе/возобновлении.
-11. Во время обработки одной команды новые команды не ставятся в очередь и игнорируются контроллером. PCM при этом продолжает поступать в Command ASR.
-
-## 4. Общий аудиоконвейер
-
-Ожидаемая схема:
-
-```text
-                   AudioRecord
-                       |
-                AudioCaptureManager
-                       |
-                   PCM chunks
-                       |
-                  PcmAudioRouter
-                    /       \
-                   /         \
-        Training queue     Command queue
-              |                  |
-        Training worker     Command worker
-              |                  |
-        Training Vosk       Command Vosk
-              |                  |
-        Training events     Command events
-              |                  |
-        SpeechCompare       CommandAsrController
+```mermaid
+flowchart LR
+    UI["C01_01 SpeechTrainerPhrase"] -->|starts after Training Vosk| MGR["C01_02 CommandAsrSessionManager"]
+    MGR -->|role command, vosk-ru| ASR["C01_03 AsrService"]
+    CAP["C01_04 AudioCaptureManager"] --> ROUTER["C01_05 PcmAudioRouter"]
+    ROUTER -->|independent queues/workers| VOSK["C01_07 Vosk sessions"]
+    ASR --> NATIVE["C01_06 Native session runtime"]
+    NATIVE --> ROUTER
+    VOSK -->|session-tagged events| ASR
+    ASR --> EVENT["C02_04 Role event router"]
+    EVENT -->|training| UI
+    EVENT -->|command| CTRL["C02_05 CommandAsrController"]
+    CTRL --> MATCH["C03_03 CommandMatcher"]
+    MATCH --> REG["C03_02 CommandRegistry"]
+    CTRL --> EXEC["C02_06 TrainerCommandExecutor"]
+    EXEC --> UI
+    TTS["C02_08 TtsCoordinator"] -->|pauses/resumes| MGR
+    UI -->|speakAndListen| FLOW["C02_07 speechOrchestrator"]
+    FLOW --> ASR
 ```
 
-PCM chunk передаётся каждому активному потребителю независимо. Обработка одного потребителя не должна блокировать или изменять данные другого потребителя.
 
-Параметры очередей сохраняются общими для текущей реализации:
+## C01 — взаимодействие модулей
 
-- capacity: 8 chunks;
-- overflow policy: `DROP_OLDEST`;
-- отдельный worker на каждую сессию.
+Верхняя схема показывает основной поток. Экран тренировки сначала запускает выбранный Training ASR через `speakAndListen()`. После успешного старта и только для Training Vosk он активирует менеджер Command ASR. Оба внешних Vosk consumers получают PCM от одного захвата через независимые очереди. События возвращаются с идентификаторами движка и сессии и разделяются по роли до обработки результата тренировки или командного контроллера.
 
-Остановка сессии должна сохранять существующую drain-семантику: сначала перестать принимать новые chunks, затем обработать уже принятые, затем остановить ASR engine и завершить сессию. Должны сохраняться действующие механизмы timeout и deferred cleanup.
+| ID | Назначение и реализация |
+|---|---|
+| C01_01 | Экран тренировки; включает командную сессию после Training Vosk, отключает при уходе со страницы/смене движка и связывает действия команд с текущим заданием. `src/components/SpeechTrainerPhrase.tsx` |
+| C01_02 | Владеет командной сессией, контроллером и TTS pause participant. `src/speech/commands/CommandAsrSessionManager.ts` |
+| C01_03 | Создание, подготовка, остановка, идентификация сессий и доставка native событий в JS. `src/speech/asr/AsrService.ts` |
+| C01_04 | Единственный `AudioRecord`, чтение PCM16 mono 16 kHz и передача блоков в router. `android/app/src/main/java/com/speechtrainerai/rn_java_connector/AudioCaptureManager.java` |
+| C01_05 | Fan-out с независимой очередью/worker на consumer. Очередь capacity 8, при переполнении отбрасывается самый старый chunk. `.../PcmAudioRouter.java` |
+| C01_06 | Native Java runtime registry и мост создания/запуска session. `.../AsrSessionRuntimeRegistry.java`, `.../RnJavaConnectorModule.java` |
+| C01_07 | Java адаптер Vosk передаёт блоки через JNI и завершает native сессию. `android/app/src/main/java/com/speechtrainerai/asr/VoskAsrEngine.java`; native recognizer хранится по engine/session identity. |
+
+## C02 — жизненный цикл Training и Command ASR
 
-## 5. Идентификация сессий и маршрутизация событий
-
-Каждое ASR-событие должно быть привязано к конкретной сессии и её роли.
-
-Минимальный набор полей:
-
-- `engineId`;
-- `sessionId`;
-- `sessionRole`: `training` или `command`;
-- `type`;
-- `text`;
-- `isError`;
-- `errorCode` (если применимо).
-
-TypeScript не должен подменять идентификатор сессии или роль значениями от «текущего» движка. Источником идентичности являются данные самого события.
-
-Правила маршрутизации:
-
-- Training events обрабатываются тренировочным сценарием и `SpeechCompareEngine`.
-- Command events передаются только в `CommandAsrController`.
-- `SpeechTrainerPhrase` не должен реагировать на Command events как на результат произнесённого учебного ответа.
-- События после закрытия сессии или от предыдущего поколения сессии игнорируются.
-- Ошибка одной сессии не должна автоматически завершать вторую сессию.
-
-## 6. CommandAsrController
-
-Добавляется отдельный контроллер команд — `CommandAsrController`.
-
-Его ответственность:
-
-- принимать только события Command ASR;
-- отслеживать состояние распознавания команды;
-- обнаруживать wake word;
-- сопоставлять распознанный текст с зарегистрированными командами;
-- запускать обработчик найденной команды;
-- управлять timeout и TTS-обратной связью;
-- не допускать параллельного выполнения нескольких команд;
-- возвращаться в режим ожидания wake word после завершения текущего цикла.
-
-Контроллер не владеет микрофоном, AudioRecord, PCM очередями или Vosk recognizer. Это логический компонент верхнего уровня.
-
-## 7. Модель взаимодействия с пользователем
-
-Используется одна непрерывная фраза, например:
-
-> «Слушай, повтори последнее слово».
-
-Wake word и команда произносятся в рамках одного высказывания и распознаются одной непрерывно работающей Command ASR-сессией. Не создаётся отдельный wake-word recognizer, и после обнаружения wake word recognizer не перезапускается.
-
-Wake word является частью Grammar наряду с допустимыми командами.
-
-## 8. Grammar для Command ASR
-
-Command ASR использует отдельную ограниченную Vosk Grammar, содержащую:
-
-- wake word;
-- допустимые команды;
-- необходимые варианты формулировок, если они предусмотрены реестром команд.
-
-Training ASR продолжает использовать обычный режим распознавания без этой Grammar.
-
-Важное ограничение: фактическое поведение Vosk Grammar при произнесении wake word и команды в одной фразе, при наличии слов-паразитов, пауз и посторонних слов необходимо проверить экспериментально на используемой версии Vosk и модели. Нельзя считать заранее доказанным, что перечисление фраз в Grammar обеспечивает произвольную конкатенацию wake word и команды или устойчиво игнорирует слова вне Grammar.
-
-Training ASR использует обычный `vosk_recognizer_new()`. Для Debug-эксперимента есть отдельный путь `vosk_recognizer_new_grm()`; он не меняет Training ASR и компилируется только для Debug native variant. Фактическое поведение русской модели требуется подтвердить аудиотестами.
-
-## 9. Реестр команд и ограничения формулировок
-
-Команды регистрируются как набор известных фраз, связанных с обработчиками приложения.
-
-Для первой версии принимается ограничение: ни одна команда не должна быть префиксом другой команды. Это исключает неоднозначность, когда одна корректная команда является началом другой.
-
-Реестр должен позволять:
-
-- хранить нормализованную последовательность слов команды;
-- связывать фразу с конкретным действием;
-- формировать список фраз для Grammar;
-- тестировать сопоставление частичных и финальных результатов.
-
-Примеры команд и их обработчиков должны определяться отдельно при реализации конкретного набора функций.
-
-## 10. Сопоставление partial results
-
-Vosk partial result обычно является обновлённой гипотезой распознавания всего текущего высказывания, а не потоком новых слов. Поэтому нельзя безусловно дописывать текст каждого partial result к предыдущему.
-
-Для каждого нового partial result алгоритм сопоставления пересчитывается с начала по актуальному тексту гипотезы.
-
-Предлагаемый алгоритм:
-
-1. После обнаружения wake word контроллер начинает цикл обработки команды.
-2. Для каждой зарегистрированной команды проверяется последовательность её слов.
-3. Первое слово команды ищется последовательно среди слов partial result.
-4. Если слово найдено, оно считается сопоставленным; следующие слова команды ищутся среди последующих слов partial result.
-5. Несовпадающие слова partial result пропускаются как шум.
-6. Если все слова текущего partial result исчерпаны, а команда ещё не завершена, контроллер ожидает следующий partial result.
-7. При следующем partial result сопоставление каждой команды пересчитывается с начала по новой полной гипотезе, а не продолжается по тексту предыдущего partial result.
-8. Несколько команд могут иметь частичное совпадение одновременно.
-9. Когда все слова одной команды сопоставлены, команда может быть запущена без ожидания final result.
-
-Поскольку partial hypothesis может изменяться, запуск команды должен быть защищён от повторного срабатывания. После выбора команды контроллер фиксирует её как текущую и игнорирует последующие partial/final события для запуска других команд до завершения текущего цикла.
-
-Этот подход является согласованным компромиссом для первой версии. Его точность и устойчивость к ложным совпадениям должны быть проверены тестами на реальных Vosk partial results. В частности, нужно проверить, не приводит ли пропуск произвольных слов к слишком permissive matching.
-
-Final result может использоваться как дополнительная возможность сопоставления, если команда не была обнаружена по partial results, либо для завершения неуспешной попытки распознавания.
-
-## 11. Последовательный жизненный цикл команды
-
-В каждый момент времени контроллер обрабатывает не более одной команды.
-
-Состояния:
-
-1. **WAITING_WAKE_WORD** — ожидание wake word.
-2. **RECOGNIZING_COMMAND** — wake word обнаружен, выполняется сопоставление команды.
-3. **EXECUTING_COMMAND** — найденная команда выполняется.
-4. **POST_ACTIONS** — выполняются пост-действия, например TTS-ответ и ожидание завершения TTS.
-5. Возврат в **WAITING_WAKE_WORD**.
-
-Правила:
-
-- Пока текущий цикл команды не завершён, новые команды не принимаются.
-- Новые команды не буферизуются и не ставятся в очередь.
-- PCM продолжает поступать в Command ASR.
-- Training ASR продолжает работать независимо.
-- Во время TTS-обратной связи контроллер не должен начинать обработку новой команды.
-- Ошибка команды или post-action не должна оставлять контроллер навсегда в занятом состоянии: после обработки ошибки он должен завершить текущий цикл и вернуться в ожидание, если сессия ещё активна.
-
-## 12. Timeout и обратная связь TTS
-
-Для первой версии предусматриваются timeout ожидания команды после wake word и понятные голосовые ответы.
-
-Примеры:
-
-- Wake word распознан, но команда не поступила до timeout:  
-  «Я слушаю. Какую команду выполнить?»
-- Команду не удалось сопоставить с зарегистрированными фразами:  
-  «Не удалось распознать команду. Повторите, пожалуйста».
-- Команда распознана, но её выполнение завершилось ошибкой:  
-  «Не удалось выполнить команду».
-
-TTS-ответ является частью состояния POST_ACTIONS. Возврат к WAITING_WAKE_WORD происходит только после завершения TTS и связанных пост-действий.
-
-### «Команда не распознана» и «Команда не поддерживается»
-
-Это разные понятия:
-
-- **Команда не распознана** — ASR не дал гипотезу, которую удалось сопоставить с зарегистрированной командой.
-- **Команда не поддерживается** — пользовательская фраза была распознана как произнесённая команда, но для неё нет реализованного действия.
-
-При ограниченной Grammar, содержащей только известные команды, Vosk может вообще не вернуть текст произнесённой фразы, которой нет в Grammar. Поэтому надёжно отличить неизвестную команду от ошибки распознавания может быть невозможно.
-
-Для первой версии следует использовать только практически различимые исходы: команда распознана и запущена либо команда не распознана. Отдельный исход «команда не поддерживается» имеет смысл вводить, если архитектура позднее будет распознавать произвольные фразы вне ограниченной Grammar.
-
-## 13. Жизненный цикл ASR-сессий
-
-- Training ASR запускается и останавливается по существующим правилам тренировочного сценария.
-- Command ASR запускается при старте тренировочной сессии и работает на протяжении тренировки.
-- Command ASR останавливается при завершении тренировки или штатном shutdown.
-- Обнаружение wake word не останавливает Training ASR.
-- Начало и завершение команды не должны очищать общий PCM buffer или перезапускать Command recognizer.
-- При остановке Command ASR должны применяться общие правила drain, timeout, deferred cleanup и защиты от stale events.
-- После завершения тренировки обе сессии должны быть корректно закрыты, а ресурсы освобождены.
-
-## 14. Обработка ошибок и восстановление
-
-Необходимо разделять ошибки:
-
-- захвата аудио;
-- маршрутизации PCM;
-- очереди/worker конкретной сессии;
-- Vosk конкретной сессии;
-- логики сопоставления команды;
-- выполнения обработчика команды;
-- TTS post-action.
-
-Ошибка Command ASR не должна приводить к ошибочной обработке или остановке Training ASR. Аналогично, ошибка Training ASR не должна автоматически уничтожать Command ASR, если общий захват аудио остаётся работоспособным.
-
-Все callback и отложенные действия должны проверять идентичность активной сессии. Нельзя применять результат старой сессии к новому тренировочному циклу.
-
-## 15. Проверки и тестирование
-
-### Unit tests для сопоставления команд
-
-Проверить:
-
-- точное совпадение команды;
-- wake word и команда в одном partial result;
-- команда разбита между несколькими обновлениями partial hypothesis;
-- partial hypothesis меняется и удаляет ранее распознанные слова;
-- слова-шум до, между и после слов команды;
-- несколько одновременно частично совпавших кандидатов;
-- отсутствие повторного запуска команды при повторяющихся partial/final events;
-- отсутствие запуска команды, которая является только частичным совпадением;
-- ограничения, связанные с отсутствием prefix-команд.
-
-### Unit tests для CommandAsrController
-
-Проверить:
-
-- переходы между всеми состояниями;
-- timeout после wake word;
-- игнорирование новых команд во время EXECUTING_COMMAND и POST_ACTIONS;
-- ожидание завершения TTS до возврата к ожиданию wake word;
-- корректный возврат в WAITING_WAKE_WORD после ошибки;
-- закрытие сессии во время распознавания или выполнения команды;
-- отбрасывание событий старой сессии.
-
-### Native/Vosk tests
-
-Проверить:
-
-- создание Command recognizer с Grammar;
-- сохранение обычного recognizer для Training ASR;
-- поведение Grammar при фразе «wake word + команда»;
-- partial и final results на реальном аудио;
-- влияние пауз, filler words и посторонних слов;
-- корректное закрытие независимых Vosk-сессий.
-
-### Integration tests
-
-Проверить совместную работу двух Vosk-сессий на одном PCM потоке:
-
-- Training и Command получают один и тот же входной поток;
-- медленный потребитель не блокирует другого;
-- переполнение одной очереди не портит данные второй;
-- остановка одной сессии не останавливает другую;
-- Command events не попадают в `SpeechCompareEngine`;
-- Training events не попадают в `CommandAsrController`;
-- stale events после stop/restart не влияют на новую сессию.
-
-Отдельно провести ручные проверки с реальным микрофоном и Bluetooth-гарнитурой.
-
-## 16. Этапы реализации
-
-### Этап A. Grammar в native Vosk
-
-- Добавлена отдельная native-сессия Grammar, создаваемая через `vosk_recognizer_new_grm()`.
-- Обычные Training-сессии продолжают вызывать `vosk_recognizer_new()`.
-- Диагностический WAV runner доступен только в Debug build. Результаты на русской модели ещё требуют запуска на Android устройстве.
-
-### Debug-проверка Grammar на WAV
-
-В Android Debug build вызов `require('react-native').NativeModules.VoskGrammarDebug.runWavTests()` из React Native Debug Console открывает системный выбор WAV-файлов. Выбранные записи последовательно запускаются сначала в NORMAL, затем в GRAMMAR режиме. WAV читается с SAF URI, проверяются RIFF/fmt/data chunks и формат PCM16 mono; дополнительные chunks пропускаются. Файлы с частотой 24 kHz перед отправкой в Vosk передискретизируются к 16 kHz.
-
-В каждый тест создаётся и освобождается отдельная нативная сессия. PCM передаётся существующим JNI `nativePushAudio()` блоками по 30 ms; остановка native session дожидается drain очереди и отправляет final result. Сводка и partial/final события возвращаются вызову Debug API и пишутся в Logcat с именем файла, режимом, моделью, идентификаторами сессии и примерной позицией аудио. WAV-файлы не добавляются в assets или APK.
-
-### Этап B. Реестр команд и matcher
-
-- Создать модель зарегистрированной команды.
-- Реализовать нормализацию текста и сопоставление partial/final hypotheses.
-- Добавить unit tests для алгоритма.
-- Проверить поведение при изменяющихся partial hypotheses.
-
-### Этап C. CommandAsrController
-
-- Реализовать состояния контроллера.
-- Подключить только Command events.
-- Реализовать timeout, защиту от повторного выполнения и последовательную обработку.
-- Добавить тесты переходов и ошибок.
-
-### Этап D1. Инфраструктурная интеграция
-
-- Command ASR запускается отдельной `vosk-ru` сессией с ролью `command` только после успешного запуска Training Vosk.
-- Подготовка command модели не меняет глобально выбранный Training engine. Training может независимо использовать `vosk-en` или `vosk-ru`.
-- Training Vosk и Command Vosk используют общий AudioRecord capture с независимыми Vosk recognizers и PCM consumers.
-- Command ASR останавливается при выходе из тренировки или выборе Android/OpenAI Training ASR; повторный вход создаёт новую command session.
-- Одна `AsrService.subscribeResults()` подписка маршрутизирует Training events в `handleTrainingAsrResult`, Command events — в привязанный `CommandAsrController`.
-- TTS вызовы тренировки и Command ASR сериализуются через `TtsCoordinator`. На время utterance приостанавливается только Command PCM consumer, его очередь очищается, а Command timeout замораживается.
-- Реальные обработчики четырёх команд не подключены: D1 только журналирует распознанный `CommandId`.
-
-### Этап D2. Действия команд
-
-- Подключить обработчики повтора, переходов и паузы к существующим операциям тренировочного сценария.
-- Определить безопасное поведение на границах текущего задания и сериализацию действий с завершением ответа.
-
-### Этап E. Интеграционные и ручные проверки
-
-- Проверить параллельную работу двух Vosk-сессий.
-- Проверить Bluetooth и длительную работу.
-- Проверить остановку, повторный запуск и обработку stale events.
-- Проверить Grammar и matching на реальных фразах.
-
-## 17. Открытые вопросы для технической проверки
-
-Следующие пункты не считаются доказанными архитектурными свойствами и должны быть проверены прототипом:
-
-1. Подключить Grammar к production Command session; сейчас Grammar API используется только debug WAV runner.
-2. Как Grammar ведёт себя при словах-паразитах, паузах и словах вне словаря.
-3. Насколько устойчив partial-result matcher к изменению гипотезы и насколько безопасно запускать команду до final result.
-4. Как определить границу нового высказывания после завершения команды, если recognizer не перезапускается.
-5. Нужно ли дополнительное ограничение/окно времени после wake word, чтобы исключить случайное срабатывание.
-
-## Реализация этапов B, C и D1
-
-Этапы B (реестр и matcher), C (логический контроллер) и D1 (инфраструктурная интеграция) реализованы. D2 — обработчики команд — остаётся будущей работой.
-
-### `CommandRegistry`
-
-`WAKE_WORD` — единственное определение wake word, расположенное в `src/speech/commands/CommandRegistry.ts`. Чтобы изменить wake word, измените эту константу; registry проверит, что все зарегистрированные фразы начинаются с её актуального значения. `CommandId` — union из `repeat_last_word`, `next_word`, `previous_word` и `pause`. `CommandRegistry` принимает определения команд, проверяет уникальность ID, наличие фраз, обязательный wake word в начале каждой фразы и отсутствие префиксных коллизий нормализованных полных фраз. Методы: `getCommands()`, `getById(id)` и `getGrammarPhrases()`. `defaultCommandRegistry` содержит заданные фразы; дополнительная фраза с «пожалуйста» предусмотрена только у повтора.
-
-### `CommandMatcher`
-
-`normalizeAsrText(text)` приводит к нижнему регистру, заменяет пунктуацию пробелами, схлопывает пробелы и возвращает токены. `CommandMatcher.match(text)` возвращает `matched` с `commandId`, `wake_word_detected`, `wake_word_missing` либо `no_command`. Для регистрации wake word он использует только начало нормализованной текущей гипотезы. Если полная команда не совпала, но гипотеза начинается с `WAKE_WORD`, возвращается `wake_word_detected`; wake word в конце/середине и ведущие посторонние слова дают `no_command`. Сравниваются только точные непрерывные последовательности зарегистрированных токенов. Слова между wake word и командой допустимы только в явно зарегистрированном варианте. Fuzzy matching и накопление partial-гипотез отсутствуют.
-
-### `CommandAsrController`
-
-Конструктор принимает `executeCommand(commandId)`, `speakAndWait(text)`, необязательный `timeoutMs` (по умолчанию 5000), `log` и `onStateChange`. `start(engineId, sessionId)` привязывает контроллер к конкретной сессии; `handleResult(event)` принимает только события `command` с совпадающими engine/session ID; `stop()` идемпотентно инвалидирует незавершённый цикл и очищает timeout. Переход в `RECOGNIZING_COMMAND` разрешён только когда matcher возвращает `wake_word_detected`. Команда при этом всё равно должна совпасть целиком с wake word в той же текущей гипотезе. Контроллер начинает отсчёт при первом актуальном partial/final с wake word, не продлевает его следующими partial и отменяет при полном совпадении. По timeout он переходит в `POST_ACTIONS`, ожидает TTS «Я слушаю. Какую команду выполнить?», затем возвращается в ожидание. Ошибка выполнения также проходит через `POST_ACTIONS` и ожидает TTS «Не удалось выполнить команду». Ошибка TTS логируется, состояние освобождается.
-
-Каждое новое ASR событие сопоставляется независимо, без слияния partial. Выполняется максимум одна команда одновременно; события во время `EXECUTING_COMMAND` и `POST_ACTIONS` игнорируются. Generation token защищает от завершения устаревших async операций после `stop()` или повторного `start()`. После `stop()` флаг активности становится `false`, таймер отменяется, а `state` сохраняет последнее состояние; повторный `start()` сбрасывает его в `WAITING_WAKE_WORD`. Компоненты не управляют микрофоном, recognizer или жизненным циклом ASR-сессии.
-
-`SpeechTrainerPhrase` запускает `CommandAsrSessionManager` только после того, как `speakAndListen()` успешно запустил выбранную Training Vosk session. Менеджер идемпотентен к повторным эффектам, инвалидирует незавершённый запуск при cleanup и останавливает точные engine/session ID с ролью `command`. Command start preparation использует `loadModelForEngine()` и не меняет глобальный Training engine. Android и OpenAI Training варианты оставляют Command ASR выключенным.
-
-Training и Command events маршрутизируются раздельно через единый callback `AsrService.subscribeResults()`. Контроллер дополнительно сверяет роль, engine ID и session ID. При TTS координатор сначала suspend-ит Command controller и приостанавливает command consumer в `PcmAudioRouter`, дожидаясь завершения текущего push и очищая очередь. После utterance consumer возобновляется, а controller продолжает оставшееся время timeout. Training PCM consumer не затрагивается.
-
-На D1 временный executor только журналирует распознанную команду. Продуктовые обработчики остаются на D2. Android-сборка и unit tests не заменяют проверку на реальном устройстве.
-
-Ограничение: production session path `VoskAsrEngine.startRecognition()` вызывает обычный `nativeStartRecognition()` без Grammar. Grammar API сейчас подключён только к debug WAV runner/native debug entry point. Поэтому фактическое grammar-constrained распознавание Command session ещё не подтверждено и должно быть подключено/проверено отдельной задачей; текущий JS matcher всё равно принимает только точные команды с wake word.
-
-Эти вопросы должны решаться измерениями и тестами на фактической версии Vosk, а не предположениями.
-
-## 18. Критерии готовности первой версии
-
-Первая версия считается готовой, когда:
-
-- Training ASR работает по прежнему сценарию без регрессий.
-- Command ASR работает как отдельная Vosk-сессия с Grammar.
-- Обе сессии получают PCM от одного AudioCaptureManager.
-- Команды распознаются и выполняются последовательно, не более одной одновременно.
-- Командные события не влияют на распознавание учебного ответа.
-- TTS feedback и timeout работают предсказуемо.
-- Ошибка или остановка одной ASR-сессии не вызывает некорректного завершения другой.
-- Остановка тренировки освобождает ресурсы обеих сессий.
-- Unit, native и integration tests покрывают критические сценарии.
+```mermaid
+flowchart TD
+    UI["C01_01 SpeechTrainerPhrase"] --> ORCH["C02_07 speakAndListen"]
+    ORCH -->|остановить Training, подготовить движок, TTS| ASR["C01_03 AsrService"]
+    ASR -->|возвращает training identity| GATE["C02_01 Проверка training session"]
+    GATE -->|только активный Training Vosk| MGR["C01_02 CommandAsrSessionManager"]
+    MGR --> PREP["C02_02 Подготовка command Vosk без выбора Training engine"]
+    PREP --> REGISTRY["C02_03 Реестр session role и lifecycle"]
+    REGISTRY --> ASR
+    MGR --> CTRL["C02_05 CommandAsrController"]
+    UI -->|cleanup, выход, смена движка| MGR
+```
+
+`getAsrEngineId()` выбирает Training движок из настроек; `ensureCommandSession()` требует, чтобы стартовавшая Training session оставалась активной, соответствовала выбранному движку и была `vosk-*`. Command всегда создаётся как `vosk-ru` с ролью `command`. Подготовка вызывает `prepareModel()` и `loadModelForEngine()`, не меняя глобально выбранный движок Training.
+
+`AsrSessionRegistry` индексирует сессии по session ID и хранит не более одной active session каждой роли. Сессии переходят через `active`, `draining`, `stopped`; во время drain допускается final, но не partial. `AsrService` использует generation счётчик по каждой роли: остановка инвалидирует отложенный старт, а полученная после отмены native session очищается. `CommandAsrSessionManager` дополнительно поддерживает `desired`, собственный generation и ожидание незавершённого старта; деактивация останавливает конкретную принадлежащую ему identity.
+
+При размонтировании, уходе со страницы либо выборе Android/OpenAI командная сессия деактивируется. Cleanup экрана отменяет TTS и Training session/capture. Отложенные действия команд проверяют активность страницы и generation перехода; контроллер также инвалидирует async действия своим generation в `stop()`.
+
+## C02 — общий Android audio pipeline
+
+```mermaid
+flowchart LR
+    RECORD["C02_09 AudioRecord"] --> CAP["C01_04 AudioCaptureManager"]
+    CAP -->|PCM16 mono 16 kHz chunks| ROUTER["C01_05 PcmAudioRouter"]
+    ROUTER --> TQ["C02_10 Training consumer queue/worker"]
+    ROUTER --> CQ["C02_11 Command consumer queue/worker"]
+    TQ --> TV["C01_07 Training Vosk session"]
+    CQ --> CV["C01_07 Command Vosk session"]
+```
+
+**Примечание по traceability:** `C02_09`, `C02_10`, `C02_11` — отдельные аспекты тех же реализаций захвата/router, для которых кодовые якоря указаны ниже через соседние методы `AudioCaptureManager.readLoop` и `PcmAudioRouter`. Чтобы каждый диаграммный ID имел буквальный кодовый якорь, дополнительные комментарии стоят непосредственно у методов регистрации, паузы и worker loop.
+
+`AudioCaptureManager` владеет одним `AudioRecord`, читает PCM mono 16 kHz/16-bit и передаёт считанные кадры router-у. `PcmAudioRouter` копирует capture buffer один раз и делит immutable-by-contract chunk между очередями. Каждый consumer получает свой worker `AsrPcm-<sessionId>`; блокирующая обработка одного Vosk recognizer не удерживает worker другого.
+
+Capacity каждой очереди — 8 chunks; на переполнении удаляется oldest. При pause одного consumer его очередь очищается, текущий `pushAudio` завершается, новые chunks ему не ставятся; resume очищает остаток ещё раз. При остановке consumer перестаёт принимать PCM и worker дренирует принятые chunks; штатный предел ожидания worker drain — 2000 ms, после timeout предусмотрен deferred cleanup после завершения in-flight push. Native session адресуется engine ID и session ID; Java runtime дополнительно хранит роль. Vosk не владеет микрофоном, поэтому Training и Command могут потреблять один capture через отдельные recognizers.
+
+Android `SpeechRecognizer` использует эксклюзивный microphone mode. Native bridge останавливает AudioRecord перед запуском такого движка и не разрешает удерживать этот режим вместе с внешним capture. В любом случае экран не создаёт Command ASR при Android Training; то же верно для OpenAI/Whisper Training.
+
+## C02 — маршрутизация ASR событий
+
+```mermaid
+flowchart LR
+    NATIVE["C01_06 Native session runtime"] -->|engineId, sessionId, sessionRole| SERVICE["C01_03 AsrService"]
+    SERVICE -->|валидирует поля и актуальность| SESS["C02_03 Реестр session role и lifecycle"]
+    SESS --> ROUTE["C02_04 Role event router"]
+    ROUTE -->|training only| TRAIN["C02_12 handleTrainingAsrResult / SpeechCompare"]
+    ROUTE -->|command only| MGR["C01_02 CommandAsrSessionManager"]
+    MGR --> CTRL["C02_05 CommandAsrController"]
+```
+
+Тип события несёт `engineId`, `sessionId`, `sessionRole`, `partial/final`, текст и необязательные ошибку/code. `subscribeResults()` валидирует поля, а Registry отбрасывает неизвестные, остановленные и несвоевременные события. Ошибки захвата приходят отдельным событием, преобразуются в session-tagged error и проверяются той же Registry. Завершение помечает указанную session остановленной.
+
+Экран имеет одну подписку. `routeAsrResultByRole()` отправляет `training` только в `handleTrainingAsrResult`, а `command` только в manager/controller. Кроме этого, менеджер и контроллер сверяют роль, engine ID и session ID со своей текущей session. Поэтому Command hypothesis не попадает в Training `SpeechCompare` и не засчитывается как произнесённый ответ.
+
+## C03 — matcher и state machine контроллера
+
+```mermaid
+flowchart LR
+    WAIT["C03_09 WAITING_WAKE_WORD"] -->|leading wake word| RECOG["C03_10 RECOGNIZING_COMMAND"]
+    WAIT -->|full exact match| EXEC["C03_11 EXECUTING_COMMAND"]
+    RECOG -->|full exact match| EXEC
+    RECOG -->|timeout| POST["C03_12 POST_ACTIONS"]
+    EXEC -->|completion or failure| POST
+    POST -->|post-actions finished| WAIT
+```
+
+```mermaid
+flowchart TD
+    HYP["C03_06 Current partial/final hypothesis"] --> MATCH["C03_03 CommandMatcher"]
+    MATCH --> REG["C03_02 CommandRegistry"]
+    MATCH -->|matched / wake_word_detected / other| CTRL["C02_05 CommandAsrController"]
+    CTRL -->|single command at a time| EXEC["C02_06 TrainerCommandExecutor"]
+    CTRL -->|timeout or execution failure prompt| TTS["C02_08 TtsCoordinator"]
+```
+
+Controller принимает только активной session события роли `command` с точными engine/session ID. Ошибочное ASR-событие логируется, но не завершает цикл и не останавливает session. Каждый partial/final обрабатывается самостоятельно: гипотезы не конкатенируются. При `matched` запускается команда немедленно, в том числе на partial; во время `EXECUTING_COMMAND` и `POST_ACTIONS` все результаты игнорируются. Timeout по умолчанию 5000 ms начинается при первом leading wake word, последующие partial его не продлевают. На паузе TTS сохраняется остаток времени; после возобновления таймер продолжается. `stop()` сбрасывает таймер и инвалидирует незавершённые async операции.
+
+Matcher нормализует Unicode буквы/цифры в нижний регистр, пунктуацию заменяет пробелами, затем сравнивает точную непрерывную последовательность токенов, начиная с позиции 0. Wake word внутри/в конце или после ведущего постороннего слова не активирует команду: это `no_command`, если wake word присутствует, иначе `wake_word_missing`. Leading wake word без полной команды — `wake_word_detected`; полная команда с разрешённым продолжением после неё — `matched`. Неизвестная/неполная команда с leading wake word остаётся в окне ожидания до timeout. Fuzzy matching и пропуск шумовых слов отсутствуют.
+
+Registry задаёт `WAKE_WORD = "слушай"`; фразы: «слушай повтори последнее слово», «слушай пожалуйста повтори последнее слово», «слушай следующее слово», «слушай предыдущее слово», «слушай пауза». Все зарегистрированные варианты должны начинаться с wake word; registry отклоняет повторяющиеся ID, пустые фразы и prefix collisions нормализованных фраз. `getGrammarPhrases()` возвращает фразы, но production путь его сейчас не вызывает.
+
+## C02 — выполнение команд и переход к следующей фразе
+
+```mermaid
+flowchart LR
+    CTRL["C02_05 CommandAsrController"] --> EXEC["C02_06 TrainerCommandExecutor"]
+    EXEC -->|repeat_last_word| REPEAT["C03_07 speakAndListen(current question)"]
+    EXEC -->|next_word| NEXT["C03_01 handleNextPhrasePress"]
+    NEXT --> CURSOR["C03_05 advanceTaskCursorIfActive"]
+    CURSOR --> DB["C03_04 saveTaskCursorProjectionToDb"]
+    NEXT --> UI["C01_01 SpeechTrainerPhrase state / next phrase"]
+```
+
+`repeat_last_word` проверяет активность тренировки и вызывает `speakAndListen()` с текущим вопросом и Training engine ID. `next_word` проверяет active страницу, флаг защиты от повторного перехода и наличие текущего элемента. Затем выбирается следующее значение `indf` либо `indr`, при конце списка cursor становится 0. Строится копия task list с projected cursor и сохраняется через `saveTaskCursorProjectionToDb()` до изменения live cursor. Если отмена обнаружена до commit, переход прекращается. Ошибка записи логируется, после чего helper всё равно применяет cursor в памяти, если операция не отменена. После успешного advance экран ищет индекс следующего задания, сбрасывает listening state и меняет phrase index; если индекс не найден, останавливает тренировочный audio capture. `finally` снимает guard.
+
+`previous_word` и `pause` зарегистрированы в Registry, но `executeTrainerCommand()` возвращается без действия для них. Их нельзя считать реализованными командами.
+
+## C02 — TTS и пауза Command ASR
+
+```mermaid
+sequenceDiagram
+    participant FLOW as C02_07 speechOrchestrator
+    participant COORD as C02_08 TtsCoordinator
+    participant MGR as C01_02 CommandAsrSessionManager
+    participant CTRL as C02_05 CommandAsrController
+    participant ASR as C01_03 AsrService
+    participant TTS as C03_08 TtsService/native TTS
+    FLOW->>ASR: stop Training session
+    FLOW->>COORD: speakAndWait(training prompt)
+    COORD->>MGR: pause participant
+    MGR->>CTRL: suspend; freeze command timeout
+    MGR->>ASR: pause command session/consumer
+    COORD->>TTS: speak and await utterance completion
+    TTS-->>COORD: finished/error
+    COORD->>MGR: resume participant
+    MGR->>ASR: resume command consumer
+    MGR->>CTRL: resume remaining timeout
+    FLOW->>ASR: start Training session
+```
+
+Все utterances проходят через `TtsCoordinator`, который ставит их в последовательную promise chain. Перед каждым utterance он по очереди вызывает `pause()` зарегистрированных участников; после завершения/ошибки возобновляет успешно приостановленных в обратном порядке. Manager suspend-ит controller и просит native router приостановить конкретный command consumer: его очередь очищается и in-flight push дожидается завершения. На resume очередь снова очищается и прием PCM продолжается; controller возобновляет оставшуюся часть timeout. Training consumer и общий AudioCapture остаются запущены во время этого pause. `speechOrchestrator.speakAndListen()` отдельно останавливает Training session перед фразой TTS, готовит выбранный Training engine, для не-Android движка включает capture, произносит prompt и запускает Training session заново. Это штатный lifecycle Training, отдельный от TTS-паузы Command consumer.
+
+## Реализации и ограничения
+
+- Command ASR включается только для активной Training Vosk session. Конфигурация Command — `vosk-ru`, роль `command`; подготовка модели не переключает Training engine. Android SpeechRecognizer и OpenAI/Whisper Training не запускают Command ASR.
+- Захват общий для внешних движков; очереди и worker threads consumers независимы. Training и Command Vosk имеют отдельные runtime/session identities и recognizers.
+- Production `VoskAsrEngine.startRecognition()` вызывает `nativeStartRecognition(engineId, sessionId, modelPath)` без Grammar. Grammar JNI/debug WAV API присутствует, registry отдаёт фразы для Grammar, но production session path не передаёт их. JS matcher — фактический фильтр команд. Нельзя заявлять, что Command распознаётся с Grammar.
+- Реально подключённые команды: `repeat_last_word`, `next_word`. `previous_word` и `pause` только зарегистрированы.
+- Ошибки capture/router/engine привязаны к session, однако восстановление Command после ошибки само по себе не запускается: controller только пишет ошибку, внешний lifecycle решает дальнейшие действия.
+- Успешная сборка и unit tests не подтверждают поведение на реальном Android устройстве или микрофоне. В рамках этого изменения фактическое поведение устройства не проверялось.
+
+## Traceability ID → production комментарии
+
+| ID | Файл |
+|---|---|
+| C01_01 | `src/components/SpeechTrainerPhrase.tsx` |
+| C01_02 | `src/speech/commands/CommandAsrSessionManager.ts` |
+| C01_03 | `src/speech/asr/AsrService.ts` |
+| C01_04 | `android/app/src/main/java/com/speechtrainerai/rn_java_connector/AudioCaptureManager.java` |
+| C01_05 | `android/app/src/main/java/com/speechtrainerai/rn_java_connector/PcmAudioRouter.java` |
+| C01_06 | `android/app/src/main/java/com/speechtrainerai/rn_java_connector/RnJavaConnectorModule.java` |
+| C01_07 | `android/app/src/main/java/com/speechtrainerai/asr/VoskAsrEngine.java` |
+| C02_01 | `src/components/SpeechTrainerPhrase.tsx` |
+| C02_02 | `src/speech/asr/AsrService.ts` |
+| C02_03 | `src/speech/asr/AsrSessionRegistry.ts` |
+| C02_04 | `src/speech/asr/AsrEventRouter.ts` |
+| C02_05 | `src/speech/commands/CommandAsrController.ts` |
+| C02_06 | `src/speech/commands/TrainerCommandExecutor.ts` |
+| C02_07 | `src/speech/flow/speechOrchestrator.ts` |
+| C02_08 | `src/speech/tts/TtsCoordinator.ts` |
+| C02_09 | `android/app/src/main/java/com/speechtrainerai/rn_java_connector/AudioCaptureManager.java` |
+| C02_10 | `android/app/src/main/java/com/speechtrainerai/rn_java_connector/PcmAudioRouter.java` |
+| C02_11 | `android/app/src/main/java/com/speechtrainerai/rn_java_connector/PcmAudioRouter.java` |
+| C02_12 | `src/components/SpeechTrainerPhrase.tsx` |
+| C03_01 | `src/components/SpeechTrainerPhrase.tsx` |
+| C03_02 | `src/speech/commands/CommandRegistry.ts` |
+| C03_03 | `src/speech/commands/CommandMatcher.ts` |
+| C03_04 | `src/db/settings.ts` |
+| C03_05 | `src/helpers/getNextItemUid.ts` |
+| C03_06 | `src/speech/commands/CommandAsrController.ts` |
+| C03_07 | `src/speech/commands/TrainerCommandExecutor.ts` |
+| C03_08 | `src/speech/tts/TtsService.ts` |
+| C03_09 | `src/speech/commands/CommandAsrController.ts` |
+| C03_10 | `src/speech/commands/CommandAsrController.ts` |
+| C03_11 | `src/speech/commands/CommandAsrController.ts` |
+| C03_12 | `src/speech/commands/CommandAsrController.ts` |

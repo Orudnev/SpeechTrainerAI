@@ -2,6 +2,10 @@ import {AsrEngineId, AsrResultEvent} from '../asr/types';
 import {CommandId, defaultCommandRegistry} from './CommandRegistry';
 import {CommandMatcher} from './CommandMatcher';
 
+// C03_09: WAITING_WAKE_WORD — принимает гипотезы в поиске wake word.
+// C03_10: RECOGNIZING_COMMAND — ждёт полное совпадение до timeout.
+// C03_11: EXECUTING_COMMAND — выполняет одну выбранную команду.
+// C03_12: POST_ACTIONS — ждёт завершающие TTS-действия перед новым циклом.
 export type CommandAsrState = 'WAITING_WAKE_WORD' | 'RECOGNIZING_COMMAND' | 'EXECUTING_COMMAND' | 'POST_ACTIONS';
 export type CommandAsrDependencies = {
   executeCommand: (commandId: CommandId) => Promise<void>;
@@ -15,6 +19,7 @@ const TIMEOUT_PROMPT = 'Я слушаю. Какую команду выполн�
 const EXECUTION_ERROR_PROMPT = 'Не удалось выполнить команду';
 
 /** Handles one explicitly started command ASR session. It never owns the recognizer or microphone. */
+// C02_05: Реализует цикл ожидания wake word, команды, её выполнения и post-actions.
 export class CommandAsrController {
   private stateValue: CommandAsrState = 'WAITING_WAKE_WORD';
   private engineId: AsrEngineId | null = null;
@@ -75,6 +80,7 @@ export class CommandAsrController {
     }
   }
 
+  // C03_06: Evaluates each complete partial/final hypothesis independently against the matcher.
   handleResult(event: AsrResultEvent): void {
     if (!this.active || this.suspended || event.sessionRole !== 'command' || event.engineId !== this.engineId || event.sessionId !== this.sessionId) {
       this.log('ignored event: inactive or session mismatch', {engineId: event.engineId, sessionId: event.sessionId, sessionRole: event.sessionRole});

@@ -36,6 +36,7 @@ export type AsrSessionIdentity = {engineId: AsrEngineId; sessionId: string; sess
 /**
  * Центральный сервис управления ASR.
  */
+// C01_03: Управляет ASR-сессиями по ролям, подготовкой движков и событийным мостом.
 export class AsrServiceImpl {
   private readonly sessions = new AsrSessionRegistry();
   private selectedEngine: AsrEngineId | null = null;
@@ -108,6 +109,7 @@ export class AsrServiceImpl {
     this.selectedEngine = engineId;
   }
 
+  // C02_02: Подготавливает Vosk для роли command, не меняя выбранный Training engine.
   private async prepareCommandEngine(engineId: AsrEngineId): Promise<void> {
     if (!engineId.startsWith("vosk-")) throw new Error("Command ASR requires a Vosk engine");
     const modelPath = await RnJavaConnector.prepareModel(engineId);

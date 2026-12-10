@@ -5,6 +5,7 @@ import {CommandId} from './CommandRegistry';
 import {TtsCoordinator} from '../tts/TtsCoordinator';
 
 /** Owns one command session without changing the training role. */
+// C01_02: Владеет отдельной command ASR session и связывает её с контроллером и TTS.
 export class CommandAsrSessionManager {
   private generation = 0;
   private desired = false;

@@ -523,6 +523,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
+    // C01_06: Создаёт role-aware native runtime и связывает его с engine/session identity.
     @ReactMethod public void createRecognitionSession(String engineId, String sessionRole, Promise p) {
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
