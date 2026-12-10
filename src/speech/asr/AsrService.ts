@@ -59,7 +59,7 @@ export class AsrServiceImpl {
       console.log("📦 Initial Vosk model prepared:", asrModelId, defaultModelPath);
 
       console.log("📥 Loading initial model into native layer:", defaultModelPath);
-      await RnJavaConnector.loadModel(defaultModelPath);
+      await RnJavaConnector.loadModelForEngine(asrModelId, defaultModelPath);
     }
 
     console.log("✅ ASR engines ready:", SupportedEngines);

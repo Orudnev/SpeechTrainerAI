@@ -87,7 +87,7 @@ final class PcmAudioRouter {
         this.workerExitListener = workerExitListener;
     }
 
-    // C02_10: Registers an independent Training consumer queue and worker for one session.
+    // C02_10: Registers an independent per-session consumer queue and worker.
     boolean register(String engineId, String sessionId, AsrEngine engine) {
         String key = key(engineId, sessionId);
         synchronized (lock) {
