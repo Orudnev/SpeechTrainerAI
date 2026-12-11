@@ -41,6 +41,13 @@ export class AsrServiceImpl {
   private selectedEngine: AsrEngineId | null = null;
   private readonly sessionGeneration: Record<SessionRole, number> = { training: 0, command: 0 };
 
+  getActiveSessionIdentity(sessionRole: SessionRole = "training"): AsrSessionIdentity | null {
+    const session = this.sessions.getActive(sessionRole);
+    return session
+      ? {engineId: session.engineId, sessionId: session.sessionId, sessionRole: session.sessionRole}
+      : null;
+  }
+
   isActiveSession(engineId: AsrEngineId, sessionId: string, sessionRole?: SessionRole) {
     return this.sessions.isActive(engineId, sessionId, sessionRole);
   }

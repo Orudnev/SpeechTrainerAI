@@ -32,7 +32,6 @@ import { ErrorItemsTask } from "../components/TaskEditor";
 import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
 import { TrainerActions } from "../speech/actions/TrainerActions";
 import { SoundEffectsService } from "../speech/sound/SoundEffectsService";
-import { AsrResultEvent } from "../speech/asr/types";
 
 export async function dropPhrasesTable() {
   const db = await openSpeechDb();
@@ -134,11 +133,19 @@ export async function listc(predicate?:()=>boolean) {
   listimpl(predicate,false);
 }
 
-export function fireSpeechResultEvent(
-  event: Pick<AsrResultEvent, "engineId" | "sessionId" | "sessionRole" | "type" | "text">,
-) {
+export function fireSpeechResultEvent(recognizedText: string) {
+  const activeSession = AsrService.getActiveSessionIdentity("training");
+  if (!activeSession) {
+    console.warn("Cannot fire synthetic SpeechResult: no active training session");
+    return;
+  }
+  console.log("fireSpeechResultEvent");
   DeviceEventEmitter.emit("SpeechResult", JSON.stringify({
-    ...event,
+    engineId: activeSession.engineId,
+    sessionId: activeSession.sessionId,
+    sessionRole: "training",
+    type: "partial",
+    text: recognizedText,
     isError: false,
   }));
 }
