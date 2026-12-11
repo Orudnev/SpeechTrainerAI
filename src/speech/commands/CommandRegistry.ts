@@ -6,7 +6,7 @@ export const COMMAND_IDS = [
 ] as const;
 
 export type CommandId = typeof COMMAND_IDS[number];
-export const WAKE_WORD = 'слушай';
+export const WAKE_WORD = 'эхо';
 
 export type CommandExecutionContext = {
   actions: import('../actions/TrainerActions').TrainerActions;
@@ -76,8 +76,11 @@ export class CommandRegistry {
 }
 
 export const defaultCommandRegistry = new CommandRegistry([
-  {id: 'repeat_last_word', phrases: [`${WAKE_WORD} повтори последнее слово`, `${WAKE_WORD} пожалуйста повтори последнее слово`], runHandler: async ({actions, isCancelled}) => actions.repeatLastWord(isCancelled)},
-  {id: 'next_word', phrases: [`${WAKE_WORD} следующее слово`], runHandler: async ({actions, isCancelled}) => actions.nextPhrase(isCancelled)},
+  {id: 'repeat_last_word', phrases: [`${WAKE_WORD} повтор`], 
+          runHandler: async ({actions, isCancelled}) => actions.repeatLastWord(isCancelled)},
+  {id: 'next_word', phrases: [
+          `${WAKE_WORD} следующее слово`], 
+          runHandler: async ({actions, isCancelled}) => actions.nextPhrase(isCancelled)},
   {id: 'previous_word', phrases: [`${WAKE_WORD} предыдущее слово`]},
   {id: 'pause', phrases: [`${WAKE_WORD} пауза`]},
 ]);
