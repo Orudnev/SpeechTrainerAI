@@ -1,5 +1,6 @@
 import {AsrEngineId} from '../asr/types';
 import {speakAndListen} from '../flow/speechOrchestrator';
+import {SoundEffectsService} from '../sound/SoundEffectsService';
 
 export type TrainerActionsDependencies = {
   getCurrentQuestion: () => string;
@@ -7,6 +8,7 @@ export type TrainerActionsDependencies = {
   isActive: () => boolean;
   repeatQuestion: (question: string, engineId: AsrEngineId, isCancelled: () => boolean) => Promise<unknown>;
   nextPhrase: (isCancelled: () => boolean) => Promise<void>;
+  playSound: (soundUid: string) => Promise<void>;
 };
 
 /** Stable, React-independent API for actions shared by the trainer UI and voice commands. */
@@ -26,13 +28,21 @@ export class TrainerActions {
     if (isCancelled()) return;
     await this.dependencies.nextPhrase(isCancelled);
   }
+
+  async playSound(soundUid: string, isExecutionCancelled: () => boolean = () => false): Promise<void> {
+    const isCancelled = () => !this.dependencies.isActive() || isExecutionCancelled();
+    if (isCancelled()) return;
+    await this.dependencies.playSound(soundUid);
+  }
 }
 
-export function createTrainerActions(dependencies: Omit<TrainerActionsDependencies, 'repeatQuestion'> & {
+export function createTrainerActions(dependencies: Omit<TrainerActionsDependencies, 'repeatQuestion' | 'playSound'> & {
   repeatQuestion?: TrainerActionsDependencies['repeatQuestion'];
+  playSound?: TrainerActionsDependencies['playSound'];
 }): TrainerActions {
   return new TrainerActions({
     ...dependencies,
     repeatQuestion: dependencies.repeatQuestion ?? speakAndListen,
+    playSound: dependencies.playSound ?? (uid => SoundEffectsService.play(uid)),
   });
 }

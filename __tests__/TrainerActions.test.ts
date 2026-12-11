@@ -50,4 +50,36 @@ describe('TrainerActions', () => {
     expect(firstRenderHandler).not.toHaveBeenCalled();
     expect(loadedStateHandler).toHaveBeenCalledTimes(1);
   });
+
+  test('plays a sound by UID and waits for the playback service promise', async () => {
+    let finish!: () => void;
+    const playSound = jest.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const actions = createTrainerActions({
+      getCurrentQuestion: () => '', getTrainingEngineId: () => 'vosk-ru', isActive: () => true,
+      nextPhrase: async () => {}, repeatQuestion: jest.fn(), playSound,
+    });
+    let completed = false;
+    const pending = actions.playSound('correct').then(() => { completed = true; });
+    await Promise.resolve();
+    expect(playSound).toHaveBeenCalledWith('correct');
+    expect(completed).toBe(false);
+    finish();
+    await pending;
+    expect(completed).toBe(true);
+  });
+
+  test('does not play a sound when cancelled or inactive and forwards service errors', async () => {
+    let active = false;
+    const playSound = jest.fn().mockRejectedValue(new Error('native failure'));
+    const actions = createTrainerActions({
+      getCurrentQuestion: () => '', getTrainingEngineId: () => 'vosk-ru', isActive: () => active,
+      nextPhrase: async () => {}, repeatQuestion: jest.fn(), playSound,
+    });
+    await actions.playSound('correct', () => true);
+    await actions.playSound('correct');
+    expect(playSound).not.toHaveBeenCalled();
+    active = true;
+    await expect(actions.playSound('correct')).rejects.toThrow('native failure');
+    expect(playSound).toHaveBeenCalledTimes(1);
+  });
 });

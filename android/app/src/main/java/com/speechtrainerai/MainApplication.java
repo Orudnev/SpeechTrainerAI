@@ -11,6 +11,7 @@ import com.facebook.soloader.SoLoader;
 import java.util.List;
 import com.speechtrainerai.rn_java_connector.RnJavaConnectorPackage;
 import com.speechtrainerai.siwc.SiwcPackage;
+import com.speechtrainerai.sound.SoundEffectsPackage;
 
 public class MainApplication extends Application implements ReactApplication {
 
@@ -29,6 +30,7 @@ public class MainApplication extends Application implements ReactApplication {
           // packages.add(new MyReactNativePackage());
           packages.add(new RnJavaConnectorPackage());
           packages.add(new SiwcPackage());
+          packages.add(new SoundEffectsPackage());
           return packages;
         }
 
