@@ -31,4 +31,23 @@ describe('TrainerActions', () => {
     await actions.nextPhrase();
     expect(nextPhrase).toHaveBeenCalledTimes(1);
   });
+
+  test('uses the latest next phrase handler through a stable ref-backed adapter', async () => {
+    const firstRenderHandler = jest.fn(async () => {});
+    const loadedStateHandler = jest.fn(async () => {});
+    let currentHandler = firstRenderHandler;
+    const actions = createTrainerActions({
+      getCurrentQuestion: () => '',
+      getTrainingEngineId: () => 'vosk-ru',
+      isActive: () => true,
+      nextPhrase: isCancelled => currentHandler(isCancelled),
+      repeatQuestion: jest.fn(),
+    });
+
+    currentHandler = loadedStateHandler;
+    await actions.nextPhrase();
+
+    expect(firstRenderHandler).not.toHaveBeenCalled();
+    expect(loadedStateHandler).toHaveBeenCalledTimes(1);
+  });
 });

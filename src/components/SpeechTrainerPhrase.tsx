@@ -162,13 +162,15 @@ export default function SpeechTrainerPhrase() {
   const currentQuestion = currentItem?.q ?? '';
   const currentQuestionRef = useRef(currentQuestion);
   currentQuestionRef.current = currentQuestion;
+  const nextPhraseHandlerRef = useRef(handleNextPhrasePress);
+  nextPhraseHandlerRef.current = handleNextPhrasePress;
 
   const trainerActionsRef = useRef<TrainerActions | null>(null);
   if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
     getCurrentQuestion: () => currentQuestionRef.current,
     getTrainingEngineId: getAsrEngineId,
     isActive: () => trainerActiveRef.current,
-    nextPhrase: isCancelled => handleNextPhrasePress(isCancelled),
+    nextPhrase: isCancelled => nextPhraseHandlerRef.current(isCancelled),
   });
   if (!commandSessionManagerRef.current) {
     commandSessionManagerRef.current = new CommandAsrSessionManager(
