@@ -1,7 +1,8 @@
 import {AsrServiceImpl, AsrSessionIdentity} from '../src/speech/asr/AsrService';
 import {AsrResultEvent} from '../src/speech/asr/types';
 import {CommandAsrSessionManager} from '../src/speech/commands/CommandAsrSessionManager';
-import {executeTrainerCommand} from '../src/speech/commands/TrainerCommandExecutor';
+import {CommandExecutor} from '../src/speech/commands/CommandExecutor';
+import {TrainerActions} from '../src/speech/actions/TrainerActions';
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -43,7 +44,7 @@ describe('CommandAsrSessionManager', () => {
     manager.handleResult(event('слушай пауза', {sessionId: 'stale'}));
     manager.handleResult(event('слушай пауза', {sessionRole: 'training'}));
     manager.handleResult(event('слушай пауза'));
-    await Promise.resolve();
+    await flushPromises();
     expect(info).toHaveBeenCalledWith('[CommandAsr] No handler configured for command', 'pause');
     info.mockRestore();
     expect(tts.registerPauseParticipant).toHaveBeenCalledTimes(1);
@@ -125,22 +126,18 @@ describe('CommandAsrSessionManager', () => {
       stopSession: jest.fn().mockResolvedValue(undefined),
     } as unknown as AsrServiceImpl;
     const manager = new CommandAsrSessionManager(service, undefined, undefined,
-      commandId => executeTrainerCommand(commandId, actions));
+      new CommandExecutor({repeatLastWord: actions.repeatLastWord, nextPhrase: actions.nextWord} as unknown as TrainerActions));
     await manager.activate();
 
     manager.handleResult(event('слушай повтори последнее слово'));
     manager.handleResult(event('слушай повтори последнее слово', {type: 'final'}));
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushPromises();
     expect(spoken).toEqual(['Текущая фраза']);
     expect(phraseHistory).toEqual(['Текущая фраза']);
 
     manager.handleResult(event('слушай следующее слово'));
     manager.handleResult(event('слушай следующее слово', {type: 'final'}));
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushPromises();
     expect(phraseHistory).toEqual(['Текущая фраза', 'Следующая фраза']);
 
     manager.handleResult(event('слушай предыдущее слово'));
@@ -179,7 +176,7 @@ describe('CommandAsrSessionManager', () => {
     const manager = new CommandAsrSessionManager(service, {
       speakAndWait,
       registerPauseParticipant: jest.fn(() => jest.fn()),
-    }, undefined, commandId => executeTrainerCommand(commandId, actions));
+    }, undefined, new CommandExecutor({repeatLastWord: actions.repeatLastWord, nextPhrase: actions.nextWord} as unknown as TrainerActions));
     await manager.activate();
 
     manager.handleResult(event('слушай повтори последнее слово'));

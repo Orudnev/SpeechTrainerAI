@@ -16,11 +16,8 @@ import { TtsService } from '../speech/tts/TtsService';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
 import { CommandAsrSessionManager } from '../speech/commands/CommandAsrSessionManager';
-import {
-  createTrainerCommandActions,
-  executeTrainerCommand,
-  TrainerCommandActions,
-} from '../speech/commands/TrainerCommandExecutor';
+import { CommandExecutor } from '../speech/commands/CommandExecutor';
+import { createTrainerActions, TrainerActions } from '../speech/actions/TrainerActions';
 import { AsrResultEvent } from '../speech/asr/types';
 import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
@@ -82,20 +79,7 @@ export default function SpeechTrainerPhrase() {
     trainerLifecycleGenerationRef.current += 1;
   }
   trainerActiveRef.current = trainerPageActive;
-  const commandActionGeneration = trainerLifecycleGenerationRef.current;
-  const commandActionsRef = useRef<TrainerCommandActions>({
-    repeatLastWord: async () => {},
-    nextWord: async () => {},
-  });
   const commandSessionManagerRef = useRef<CommandAsrSessionManager | null>(null);
-  if (!commandSessionManagerRef.current) {
-    commandSessionManagerRef.current = new CommandAsrSessionManager(
-      AsrService,
-      TtsCoordinator,
-      undefined,
-      commandId => executeTrainerCommand(commandId, commandActionsRef.current),
-    );
-  }
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   
@@ -176,14 +160,25 @@ export default function SpeechTrainerPhrase() {
     return reverseMode ? toReverse(rawItem) : rawItem;
   }, [rawItem, reverseMode]);
   const currentQuestion = currentItem?.q ?? '';
+  const currentQuestionRef = useRef(currentQuestion);
+  currentQuestionRef.current = currentQuestion;
 
-  commandActionsRef.current = createTrainerCommandActions({
-    getCurrentQuestion: () => currentQuestion,
+  const trainerActionsRef = useRef<TrainerActions | null>(null);
+  if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
+    getCurrentQuestion: () => currentQuestionRef.current,
     getTrainingEngineId: getAsrEngineId,
-    isTrainerActive: () => trainerActiveRef.current
-      && trainerLifecycleGenerationRef.current === commandActionGeneration,
-    handleNextPhrase: isCancelled => handleNextPhrasePress(isCancelled),
+    isActive: () => trainerActiveRef.current,
+    nextPhrase: isCancelled => handleNextPhrasePress(isCancelled),
   });
+  if (!commandSessionManagerRef.current) {
+    commandSessionManagerRef.current = new CommandAsrSessionManager(
+      AsrService,
+      TtsCoordinator,
+      undefined,
+      new CommandExecutor(trainerActionsRef.current),
+    );
+  }
+  const trainerActions = trainerActionsRef.current;
 
   const currentAnswer = currentItem?.a ?? '';
   const perAnswerVariants: Tvariant[] = useMemo(
@@ -671,7 +666,7 @@ export default function SpeechTrainerPhrase() {
           </View>
         )}
         <SvgButton title="Skip Phrase" iconId='skipPhrase' onPress={() => {
-          handleNextPhrasePress().catch(err => {
+          trainerActions.nextPhrase().catch(err => {
             console.warn('Failed to skip phrase', err);
           });
         }} width={isLandscape ? 120 : 150} />

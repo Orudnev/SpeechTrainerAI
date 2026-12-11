@@ -1,8 +1,8 @@
 import {AsrService, AsrServiceImpl, AsrSessionIdentity} from '../asr/AsrService';
 import {AsrResultEvent} from '../asr/types';
 import {CommandAsrController} from './CommandAsrController';
-import {CommandId} from './CommandRegistry';
 import {TtsCoordinator} from '../tts/TtsCoordinator';
+import {CommandExecutor} from './CommandExecutor';
 
 /** Owns one command session without changing the training role. */
 export class CommandAsrSessionManager {
@@ -18,9 +18,7 @@ export class CommandAsrSessionManager {
     private readonly reportError: (error: unknown) => void = error => {
       console.warn('[CommandAsr] Session lifecycle failed', error);
     },
-    private readonly executeCommand: (commandId: CommandId) => Promise<void> = async commandId => {
-      console.info('[CommandAsr] No handler configured for command', commandId);
-    },
+    private readonly executor?: CommandExecutor,
   ) {}
 
   // [CM_TD_01] [CS_TD_01] Сериализует запуск и создаёт принадлежащую manager сессию.
@@ -95,7 +93,7 @@ export class CommandAsrSessionManager {
     }
 
     const controller = new CommandAsrController({
-      executeCommand: commandId => this.executeCommand(commandId),
+      executor: this.executor,
       speakAndWait: text => this.tts.speakAndWait(text),
       log: (message, details) => console.log(message, details),
     });

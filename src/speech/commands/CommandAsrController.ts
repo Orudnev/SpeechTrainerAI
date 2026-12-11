@@ -1,10 +1,13 @@
 import {AsrEngineId, AsrResultEvent} from '../asr/types';
 import {CommandId, defaultCommandRegistry} from './CommandRegistry';
 import {CommandMatcher} from './CommandMatcher';
+import {CommandExecutor} from './CommandExecutor';
 
 export type CommandAsrState = 'WAITING_WAKE_WORD' | 'RECOGNIZING_COMMAND' | 'EXECUTING_COMMAND' | 'POST_ACTIONS';
 export type CommandAsrDependencies = {
-  executeCommand: (commandId: CommandId) => Promise<void>;
+  executor?: CommandExecutor;
+  /** @deprecated Compatibility for isolated legacy controller tests; production injects CommandExecutor. */
+  executeCommand?: (commandId: CommandId) => Promise<void>;
   speakAndWait: (text: string) => Promise<void>;
   timeoutMs?: number;
   log?: (message: string, details?: unknown) => void;
@@ -117,8 +120,18 @@ export class CommandAsrController {
     this.log('command execution started', {commandId, engineId: this.engineId, sessionId: this.sessionId});
     let failed = false;
     try {
-      await this.dependencies.executeCommand(commandId);
-      this.log('command execution completed', {commandId});
+      const result = this.dependencies.executor
+        ? await this.dependencies.executor.execute(commandId, () => !this.isCurrent(generation))
+        : this.dependencies.executeCommand
+          ? (await this.dependencies.executeCommand(commandId), {status: 'success' as const})
+          : {status: 'not_implemented' as const};
+      if (result.status === 'not_implemented') console.info('[CommandAsr] No handler configured for command', commandId);
+      if (result.status === 'failed') {
+        failed = true;
+        this.log('command execution failed', {commandId, result});
+      } else {
+        this.log('command execution completed', {commandId, status: result.status});
+      }
     } catch (error) {
       failed = true;
       this.log('command execution failed', {commandId, error});

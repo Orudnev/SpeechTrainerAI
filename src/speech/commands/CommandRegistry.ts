@@ -8,9 +8,20 @@ export const COMMAND_IDS = [
 export type CommandId = typeof COMMAND_IDS[number];
 export const WAKE_WORD = 'слушай';
 
-export type RegisteredCommand = Readonly<{
+export type CommandExecutionContext = {
+  actions: import('../actions/TrainerActions').TrainerActions;
+  commandId: CommandId;
+  isCancelled: () => boolean;
+};
+export type CommandDefinition = Readonly<{
   id: CommandId;
   phrases: readonly string[];
+  runHandler?: (context: CommandExecutionContext) => Promise<void>;
+  onSuccess?: (context: CommandExecutionContext) => Promise<void>;
+  onError?: (context: CommandExecutionContext, error: unknown) => Promise<void>;
+}>;
+
+export type RegisteredCommand = CommandDefinition & Readonly<{
   normalizedPhrases: readonly (readonly string[])[];
 }>;
 
@@ -23,7 +34,7 @@ export class CommandRegistry {
   private readonly commands: readonly RegisteredCommand[];
   private readonly byId: ReadonlyMap<CommandId, RegisteredCommand>;
 
-  constructor(definitions: readonly {id: CommandId; phrases: readonly string[]}[]) {
+  constructor(definitions: readonly CommandDefinition[]) {
     const ids = new Set<CommandId>();
     const entries: RegisteredCommand[] = definitions.map(definition => {
       if (ids.has(definition.id)) throw new Error(`Duplicate command id: ${definition.id}`);
@@ -36,6 +47,9 @@ export class CommandRegistry {
       return Object.freeze({
         id: definition.id,
         phrases: Object.freeze([...definition.phrases]),
+        runHandler: definition.runHandler,
+        onSuccess: definition.onSuccess,
+        onError: definition.onError,
         normalizedPhrases: Object.freeze(normalizedPhrases.map(tokens => Object.freeze(tokens))),
       });
     });
@@ -62,8 +76,8 @@ export class CommandRegistry {
 }
 
 export const defaultCommandRegistry = new CommandRegistry([
-  {id: 'repeat_last_word', phrases: [`${WAKE_WORD} повтори последнее слово`, `${WAKE_WORD} пожалуйста повтори последнее слово`]},
-  {id: 'next_word', phrases: [`${WAKE_WORD} следующее слово`]},
+  {id: 'repeat_last_word', phrases: [`${WAKE_WORD} повтори последнее слово`, `${WAKE_WORD} пожалуйста повтори последнее слово`], runHandler: async ({actions, isCancelled}) => actions.repeatLastWord(isCancelled)},
+  {id: 'next_word', phrases: [`${WAKE_WORD} следующее слово`], runHandler: async ({actions, isCancelled}) => actions.nextPhrase(isCancelled)},
   {id: 'previous_word', phrases: [`${WAKE_WORD} предыдущее слово`]},
   {id: 'pause', phrases: [`${WAKE_WORD} пауза`]},
 ]);
