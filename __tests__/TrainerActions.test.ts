@@ -61,7 +61,7 @@ describe('TrainerActions', () => {
     let completed = false;
     const pending = actions.playSound('correct').then(() => { completed = true; });
     await Promise.resolve();
-    expect(playSound).toHaveBeenCalledWith('correct');
+    expect(playSound).toHaveBeenCalledWith('correct', expect.any(Function));
     expect(completed).toBe(false);
     finish();
     await pending;

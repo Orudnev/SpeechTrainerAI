@@ -6,6 +6,7 @@ import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
+import com.speechtrainerai.R;
 import java.util.Collections;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -17,7 +18,9 @@ public final class SoundEffectsModule extends ReactContextBaseJavaModule {
     // Add only real res/raw files here. UID values are deliberately independent of Android resource names.
     private static final Map<String, Integer> SOUND_RESOURCES;
     static {
-        SOUND_RESOURCES = Collections.unmodifiableMap(new HashMap<String, Integer>());
+        Map<String, Integer> resources = new HashMap<>();
+        resources.put("keypress", R.raw.keypress);
+        SOUND_RESOURCES = Collections.unmodifiableMap(resources);
     }
 
     private final Object lock = new Object();
