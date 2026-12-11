@@ -8,7 +8,6 @@ import com.speechtrainerai.rn_java_connector.RnJavaConnectorModule;
  *
  * Vosk НЕ управляет микрофоном сам → needsExternalAudio() = true
  */
-// C01_07: Адаптер Vosk-сессии передаёт PCM и завершает recognizer по sessionId.
 public class VoskAsrEngine implements AsrEngine {
 
     private final String id;

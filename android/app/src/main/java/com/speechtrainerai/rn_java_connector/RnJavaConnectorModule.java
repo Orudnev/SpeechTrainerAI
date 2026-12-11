@@ -523,7 +523,6 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         }
     }
 
-    // C01_06: Создаёт role-aware native runtime и связывает его с engine/session identity.
     @ReactMethod public void createRecognitionSession(String engineId, String sessionRole, Promise p) {
         synchronized (audioLock) {
             AsrSessionRuntimeRegistry.Role role = AsrSessionRuntimeRegistry.Role.fromWireValue(sessionRole);
@@ -1218,6 +1217,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
 
     // Deliver result and terminal events through one FIFO dispatcher. Role is read
     // from the immutable runtime identified by the exact engine/session pair.
+    // [CM_JA_01] Находит runtime по identity и ставит callback результата в FIFO dispatcher.
     public static void onNativeResult(String engineId, String sessionId, String type,
                                       String text, boolean isError, int errorCode) {
         RnJavaConnectorModule module = moduleInstance;
@@ -1257,6 +1257,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
         asrEventDispatcher.dispatch(() -> deliverSessionEnded(runtime, reason));
     }
 
+    // [CM_JA_01] Формирует role-tagged payload и отправляет SpeechResult в React Native.
     private void emitNativeResult(AsrSessionRuntimeRegistry.Runtime runtime, String type,
                                   String text, boolean isError, int errorCode) {
         AsrLifecycleEventDelivery.deliver(lifecycleLock, runtime.lifecycleGeneration,

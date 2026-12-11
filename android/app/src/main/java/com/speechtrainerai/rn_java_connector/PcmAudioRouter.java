@@ -11,7 +11,6 @@ import java.util.List;
 import java.util.Map;
 
 /** Fans each captured PCM block out to independently bounded external ASR consumers. */
-// C01_05: Раздаёт PCM независимым bounded consumers с отдельными worker threads.
 final class PcmAudioRouter {
     static final int DEFAULT_CAPACITY = 8;
     static final long WORKER_DRAIN_TIMEOUT_MILLIS = 2000L;
@@ -87,7 +86,6 @@ final class PcmAudioRouter {
         this.workerExitListener = workerExitListener;
     }
 
-    // C02_10: Registers an independent per-session consumer queue and worker.
     boolean register(String engineId, String sessionId, AsrEngine engine) {
         String key = key(engineId, sessionId);
         synchronized (lock) {
@@ -112,7 +110,6 @@ final class PcmAudioRouter {
     }
 
     /** Pauses one consumer, discards queued audio, and waits for its in-flight push to finish. */
-    // C02_11: Pauses one consumer, clears its queue, and waits for its active push to finish.
     boolean pause(String engineId, String sessionId) {
         Consumer consumer;
         synchronized (lock) { consumer = consumers.get(key(engineId, sessionId)); }

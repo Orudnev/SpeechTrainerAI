@@ -5,7 +5,6 @@ import {CommandId} from './CommandRegistry';
 import {TtsCoordinator} from '../tts/TtsCoordinator';
 
 /** Owns one command session without changing the training role. */
-// C01_02: Владеет отдельной command ASR session и связывает её с контроллером и TTS.
 export class CommandAsrSessionManager {
   private generation = 0;
   private desired = false;
@@ -24,6 +23,7 @@ export class CommandAsrSessionManager {
     },
   ) {}
 
+  // [CM_TD_01] [CS_TD_01] Сериализует запуск и создаёт принадлежащую manager сессию.
   async activate(): Promise<void> {
     this.desired = true;
     if (this.current) return;
@@ -46,6 +46,7 @@ export class CommandAsrSessionManager {
     }
   }
 
+  // [CM_TD_04] [CS_TD_03] Инвалидирует generation и останавливает точную сессию.
   async deactivate(): Promise<void> {
     this.desired = false;
     this.generation += 1;
@@ -65,6 +66,7 @@ export class CommandAsrSessionManager {
     }
   }
 
+  // [CM_TD_02] [EV_TD_01] Проверяет role/engineId/sessionId до передачи controller.
   handleResult(event: AsrResultEvent): void {
     const current = this.current;
     if (!current || event.sessionRole !== 'command'
@@ -77,6 +79,7 @@ export class CommandAsrSessionManager {
     return this.current?.identity ?? null;
   }
 
+  // [CS_TD_02] Создаёт controller, сохраняет identity и связывает pause participant.
   private async createSession(generation: number): Promise<void> {
     let identity: AsrSessionIdentity | null;
     try {
@@ -98,6 +101,7 @@ export class CommandAsrSessionManager {
     });
     controller.start(identity.engineId, identity.sessionId);
     let unregisterTts = () => {};
+    // [CM_TD_03] [TT_TD_01] Координирует suspend/resume controller с native session.
     unregisterTts = this.tts.registerPauseParticipant({
       pause: async () => {
         if (this.current?.identity !== identity) return;

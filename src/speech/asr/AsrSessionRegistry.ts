@@ -13,7 +13,7 @@ export type AsrSession = {
 const MAX_RETAINED_SESSIONS = 32;
 
 /** Tracks one active session per role plus independently draining sessions. */
-// C02_03: Хранит идентичность, роль и active/draining/stopped состояние ASR-сессий.
+// [CM_TB_01] [EV_TB_01] Принимает event только от известной сессии в допустимом lifecycle state.
 export class AsrSessionRegistry {
   private readonly sessions = new Map<string, AsrSession>();
   private readonly activeByRole = new Map<SessionRole, AsrSession>();

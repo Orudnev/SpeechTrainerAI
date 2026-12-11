@@ -17,10 +17,10 @@ function containsSequence(hypothesis: readonly string[], phrase: readonly string
 }
 
 /** Exact, contiguous matching against the current complete ASR hypothesis. */
-// C03_03: Сопоставляет текущую гипотезу с точными непрерывными фразами команд.
 export class CommandMatcher {
   constructor(private readonly registry: CommandRegistry) {}
 
+  // [CM_TF_01] [EV_TF_01] [WM_TF_01] Сопоставляет гипотезу только с точными фразами.
   match(text: string): CommandMatchResult {
     const tokens = normalizeAsrText(text);
     if (tokens[0] !== WAKE_WORD) {

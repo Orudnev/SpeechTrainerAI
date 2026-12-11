@@ -2,10 +2,6 @@ import {AsrEngineId, AsrResultEvent} from '../asr/types';
 import {CommandId, defaultCommandRegistry} from './CommandRegistry';
 import {CommandMatcher} from './CommandMatcher';
 
-// C03_09: WAITING_WAKE_WORD — принимает гипотезы в поиске wake word.
-// C03_10: RECOGNIZING_COMMAND — ждёт полное совпадение до timeout.
-// C03_11: EXECUTING_COMMAND — выполняет одну выбранную команду.
-// C03_12: POST_ACTIONS — ждёт завершающие TTS-действия перед новым циклом.
 export type CommandAsrState = 'WAITING_WAKE_WORD' | 'RECOGNIZING_COMMAND' | 'EXECUTING_COMMAND' | 'POST_ACTIONS';
 export type CommandAsrDependencies = {
   executeCommand: (commandId: CommandId) => Promise<void>;
@@ -19,7 +15,6 @@ const TIMEOUT_PROMPT = 'Я слушаю. Какую команду выполн�
 const EXECUTION_ERROR_PROMPT = 'Не удалось выполнить команду';
 
 /** Handles one explicitly started command ASR session. It never owns the recognizer or microphone. */
-// C02_05: Реализует цикл ожидания wake word, команды, её выполнения и post-actions.
 export class CommandAsrController {
   private stateValue: CommandAsrState = 'WAITING_WAKE_WORD';
   private engineId: AsrEngineId | null = null;
@@ -39,6 +34,7 @@ export class CommandAsrController {
 
   get state(): CommandAsrState { return this.stateValue; }
 
+  // [CM_TE_01] [CS_TE_01] Запускает controller для identity и сбрасывает состояние цикла.
   start(engineId: AsrEngineId, sessionId: string): void {
     this.clearTimeout();
     this.suspended = false;
@@ -51,6 +47,7 @@ export class CommandAsrController {
     this.log('started', {engineId, sessionId});
   }
 
+  // [CM_TE_01] Завершает жизненный цикл controller и инвалидирует его отложенные действия.
   stop(): void {
     this.generation += 1;
     this.active = false;
@@ -61,6 +58,7 @@ export class CommandAsrController {
   }
 
   /** Temporarily blocks result handling and freezes the wake-word timeout. */
+  // [CM_TE_04] Замораживает окно ожидания во время TTS.
   suspend(): void {
     if (this.suspended) return;
     this.suspended = true;
@@ -71,6 +69,7 @@ export class CommandAsrController {
   }
 
   /** Resumes result handling and the remaining command timeout after a pause. */
+  // [CM_TE_04] Возобновляет обработку и остаток таймера после TTS.
   resume(): void {
     if (!this.suspended) return;
     this.suspended = false;
@@ -80,7 +79,7 @@ export class CommandAsrController {
     }
   }
 
-  // C03_06: Evaluates each complete partial/final hypothesis independently against the matcher.
+  // [CM_TE_02] [EV_TE_01] [WM_TE_01] Проверяет event и оценивает текущую гипотезу.
   handleResult(event: AsrResultEvent): void {
     if (!this.active || this.suspended || event.sessionRole !== 'command' || event.engineId !== this.engineId || event.sessionId !== this.sessionId) {
       this.log('ignored event: inactive or session mismatch', {engineId: event.engineId, sessionId: event.sessionId, sessionRole: event.sessionRole});
@@ -111,6 +110,7 @@ export class CommandAsrController {
     // Each partial is evaluated from scratch. If wake disappears, it cannot authorize a match.
   }
 
+  // [CM_TE_03] [WM_TE_02] Запускает ровно одно совпавшее действие.
   private async runCommand(commandId: CommandId, generation: number): Promise<void> {
     if (!this.isCurrent(generation) || this.stateValue === 'EXECUTING_COMMAND' || this.stateValue === 'POST_ACTIONS') return;
     this.setState('EXECUTING_COMMAND');
@@ -127,6 +127,7 @@ export class CommandAsrController {
     await this.runPostActions(generation, failed ? EXECUTION_ERROR_PROMPT : undefined);
   }
 
+  // [CM_TE_05] [WM_TE_04] [TT_TE_01] Озвучивает обязательный prompt и возвращает цикл к ожиданию.
   private async runPostActions(generation: number, prompt?: string): Promise<void> {
     if (!this.isCurrent(generation)) return;
     this.setState('POST_ACTIONS');
@@ -143,6 +144,7 @@ export class CommandAsrController {
   }
 
   private isCurrent(generation: number): boolean { return this.active && this.generation === generation; }
+  // [CM_TE_04] [WM_TE_03] Запускает ограниченное по времени окно ожидания команды.
   private armTimeout(delayMs: number, generation: number): void {
     this.clearTimeout();
     this.timeoutDeadline = Date.now() + delayMs;
@@ -159,6 +161,8 @@ export class CommandAsrController {
     this.timeout = null;
     this.timeoutDeadline = null;
   }
+  // [WM_TE_05] Обновляет текущее состояние controller.
+  // [CM_TE_01] Централизует переходы между состояниями controller.
   private setState(state: CommandAsrState): void {
     if (this.stateValue === state) return;
     this.stateValue = state;

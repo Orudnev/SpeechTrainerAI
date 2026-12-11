@@ -109,7 +109,6 @@ export function setTaskCursor(task: LearnTask, isReverse: boolean, cursor: numbe
   setAppSettingValue('taskList', getAppSettingValue<LearnTask[]>('taskList'));
 }
 
-// C03_05: Вычисляет следующий cursor, сохраняет projection и только затем меняет live state.
 export async function advanceTaskCursorIfActive(
   task: LearnTask,
   isReverse: boolean,

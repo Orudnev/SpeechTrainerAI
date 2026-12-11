@@ -13,8 +13,8 @@ export function createTrainerCommandActions(dependencies: {
   isTrainerActive: () => boolean;
   handleNextPhrase: (isCancelled: () => boolean) => Promise<void>;
 }): TrainerCommandActions {
-  // C03_07: Repeats the current question through the shared Training speak/listen flow.
   return {
+    // [CM_TH_01] Повторяет текущий вопрос через общий Training speech flow.
     repeatLastWord: async () => {
       if (!dependencies.isTrainerActive()) return;
       await speakAndListen(
@@ -31,7 +31,7 @@ export function createTrainerCommandActions(dependencies: {
 }
 
 /** Dispatches only trainer commands with implemented handlers. */
-// C02_06: Выполняет подключённые действия тренировки; неподдержанные команды игнорирует.
+// [CM_TH_02] Диспетчеризует только команды с реализованными trainer handlers.
 export async function executeTrainerCommand(
   commandId: CommandId,
   actions: TrainerCommandActions,

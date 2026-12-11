@@ -1,7 +1,7 @@
 import {AsrResultEvent} from './types';
 
 /** Routes each accepted ASR result to exactly one role-specific consumer. */
-// C02_04: Направляет принятое ASR-событие ровно одному потребителю по sessionRole.
+// [CM_TC_01] [EV_TC_01] Направляет ASR event одному consumer по sessionRole.
 export function routeAsrResultByRole(
   event: AsrResultEvent,
   consumers: {

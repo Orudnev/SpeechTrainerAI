@@ -377,7 +377,6 @@ async function writeSettingsSnapshot(
 }
 
 /** Saves a projected task cursor without changing the in-memory settings first. */
-// C03_04: Сохраняет projected cursor до применения нового курсора в памяти.
 export async function saveTaskCursorProjectionToDb(
   projectedTaskList: LearnTask[],
   isCancelled: () => boolean,

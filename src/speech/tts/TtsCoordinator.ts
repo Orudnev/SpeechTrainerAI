@@ -6,7 +6,6 @@ export type TtsPauseParticipant = {
 };
 
 /** Serializes all trainer/command utterances through the existing native TTS service. */
-// C02_08: Сериализует utterances и оборачивает их pause/resume зарегистрированных участников.
 class TtsCoordinatorImpl {
   private tail: Promise<void> = Promise.resolve();
   private readonly participants = new Set<TtsPauseParticipant>();
@@ -16,6 +15,7 @@ class TtsCoordinatorImpl {
     return () => this.participants.delete(participant);
   }
 
+  // [CM_TI_01] [TT_TI_01] Сериализует озвучивание с pause/resume зарегистрированных участников.
   speakAndWait(text: string): Promise<void> {
     const utterance = this.tail.then(async () => {
       const paused: TtsPauseParticipant[] = [];

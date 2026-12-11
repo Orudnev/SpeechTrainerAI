@@ -36,7 +36,6 @@ export type AsrSessionIdentity = {engineId: AsrEngineId; sessionId: string; sess
 /**
  * Центральный сервис управления ASR.
  */
-// C01_03: Управляет ASR-сессиями по ролям, подготовкой движков и событийным мостом.
 export class AsrServiceImpl {
   private readonly sessions = new AsrSessionRegistry();
   private selectedEngine: AsrEngineId | null = null;
@@ -109,7 +108,7 @@ export class AsrServiceImpl {
     this.selectedEngine = engineId;
   }
 
-  // C02_02: Подготавливает Vosk для роли command, не меняя выбранный Training engine.
+  // [CM_TA_02] [CS_TA_02] Готовит Command Vosk без изменения выбранного Training engine.
   private async prepareCommandEngine(engineId: AsrEngineId): Promise<void> {
     if (!engineId.startsWith("vosk-")) throw new Error("Command ASR requires a Vosk engine");
     const modelPath = await RnJavaConnector.prepareModel(engineId);
@@ -121,6 +120,7 @@ export class AsrServiceImpl {
    * Запуск ASR сессии
    */
   // AIR01: Entry point for an ASR session; AIR02 checks microphone permission below.
+  // [CM_TA_01] [CS_TA_01] Создаёт, регистрирует и запускает ASR session указанной роли.
   async startSession(cfg: AsrSessionConfig): Promise<AsrSessionIdentity | null> {
     const sessionRole = cfg.sessionRole ?? "training";
     if (sessionRole === "command" && !cfg.engineId.startsWith("vosk-")) {
@@ -167,10 +167,12 @@ export class AsrServiceImpl {
     await RnJavaConnector.stopRecognitionSession(engineId, sessionId, sessionRole);
   }
 
+  // [CM_TA_03] [TT_TA_01] Управляет паузой/возобновлением указанной native identity.
   async pauseSession(engineId: AsrEngineId, sessionId: string, sessionRole: SessionRole): Promise<void> {
     await RnJavaConnector.pauseRecognitionSession(engineId, sessionId, sessionRole);
   }
 
+  // [CM_TA_03] [TT_TA_01] Возобновляет указанную native ASR identity.
   async resumeSession(engineId: AsrEngineId, sessionId: string, sessionRole: SessionRole): Promise<void> {
     await RnJavaConnector.resumeRecognitionSession(engineId, sessionId, sessionRole);
   }
@@ -180,6 +182,7 @@ export class AsrServiceImpl {
    */
   async stopSession(sessionRole?: SessionRole): Promise<void>;
   async stopSession(engineId: AsrEngineId, sessionId: string, sessionRole?: SessionRole): Promise<void>;
+  // [CM_TA_03] Останавливает заданную сессию с проверкой роли и её lifecycle state.
   async stopSession(
     engineIdOrRole: AsrEngineId | SessionRole = "training",
     sessionId?: string,
@@ -219,6 +222,7 @@ export class AsrServiceImpl {
    * Подписка на события распознавания
    */
   // AIR17: Parse native result/error events and fan them out to JS subscribers.
+  // [CM_TA_04] [EV_TA_01] Разбирает native result/error и передаёт принятый event подписчику.
   subscribeResults(cb: (evt: AsrResultEvent) => void) {
     const sub = DeviceEventEmitter.addListener(
       "SpeechResult",

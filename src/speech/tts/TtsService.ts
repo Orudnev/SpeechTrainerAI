@@ -2,7 +2,6 @@ import { NativeModules, DeviceEventEmitter } from "react-native";
 
 const { RnJavaConnector } = NativeModules;
 
-// C03_08: Bridges utterance completion, errors, and stop events from native TTS.
 class TtsServiceImpl {
   private ready = false;
   private waiting: Promise<void> | null = null;
@@ -49,6 +48,7 @@ class TtsServiceImpl {
     return this.waiting;
   }
 
+  // [CM_TJ_01] [TT_TJ_01] Связывает вызов native TTS с идентификатором utterance.
   async speak(text: string): Promise<string> {
     await this.waitReady();
     console.log('[TTS] Calling native speak', { text });
@@ -63,6 +63,7 @@ class TtsServiceImpl {
     }
   }
 
+  // [CM_TJ_01] [TT_TJ_01] Ожидает native callback завершения или ошибки utterance.
   waitFinish(utteranceId: string) {
     console.log('[TTS] Waiting for completion event', { utteranceId });
     const failure = this.failures.get(utteranceId);

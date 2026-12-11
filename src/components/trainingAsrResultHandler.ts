@@ -10,6 +10,7 @@ type TrainingAsrResultActions = {
 };
 
 /** Routes only training results into the trainer's state and comparison pipeline. */
+// [CM_TL_01] [EV_TL_01] Обрабатывает ASR event только роли training.
 export function handleTrainingAsrResult(
   evt: AsrResultEvent,
   isListening: boolean,
