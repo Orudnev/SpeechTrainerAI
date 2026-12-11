@@ -30,6 +30,8 @@ import { get } from "react-native/Libraries/TurboModule/TurboModuleRegistry";
 import { convertToTaskDisplayItem, CreateTask, LearnTask } from "../helpers/getNextItemUid";
 import { ErrorItemsTask } from "../components/TaskEditor";
 import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
+import { TrainerActions } from "../speech/actions/TrainerActions";
+import { SoundEffectsService } from "../speech/sound/SoundEffectsService";
 
 export async function dropPhrasesTable() {
   const db = await openSpeechDb();
@@ -176,7 +178,12 @@ export async function test(){
   //console.log(newTaskList);
   // await saveAppSettingsToDb();
   //console.log(getAppSettingValue<LearnTask[]>('taskList'));
-  await testGrammar();
+  //await testGrammar();
+  playSound();
+}
+
+async function playSound(){
+  await SoundEffectsService.play("keypress");
 }
 
 async function testGrammar(){
