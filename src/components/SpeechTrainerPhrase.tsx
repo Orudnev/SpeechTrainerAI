@@ -21,6 +21,7 @@ import { createTrainerActions, TrainerActions } from '../speech/actions/TrainerA
 import { AsrResultEvent } from '../speech/asr/types';
 import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
+import { SoundEffectsService } from '../speech/sound/SoundEffectsService';
 
 import {
   initSpeechDb,
@@ -122,6 +123,7 @@ export default function SpeechTrainerPhrase() {
   const [lastAsrResult, setLastAsrResult] = useState<Pick<AsrResultEvent, "type" | "text"> | null>(
     null,
   );
+  const lastAsrResultRoleRef = useRef<AsrResultEvent['sessionRole'] | null>(null);
   const [variantBuffer, setVariantBuffer] = useState<Map<string, VariantStat>>(
     new Map(),
   );
@@ -282,7 +284,10 @@ export default function SpeechTrainerPhrase() {
             setPhase('idle');
             setListeningStartedAt(null);
           },
-          onListeningResult: setLastAsrResult,
+          onListeningResult: event => {
+            lastAsrResultRoleRef.current = event.sessionRole;
+            setLastAsrResult(event);
+          },
           addPartialVariant: norm => setVariantBuffer(prev => {
             const next = new Map(prev);
             const v = next.get(norm);
@@ -309,6 +314,7 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   useEffect(() => {
     setVariantBuffer(new Map());
+    lastAsrResultRoleRef.current = null;
     setLastAsrResult(null);
 
     compareEngineRef.current.reset(currentAnswer);
@@ -323,6 +329,7 @@ export default function SpeechTrainerPhrase() {
   }, [currentAnswer]);
 
   useEffect(() => {
+    const matchedWordCountBefore = compareEngineRef.current.getSnapshot().matchedWords.length;
     const matched = compareEngineRef.current.process(
       lastAsrResult?.text ?? null,
       perAnswerVariants,
@@ -339,8 +346,19 @@ export default function SpeechTrainerPhrase() {
       });
     }
 
-    setCompareSnapshot(compareEngineRef.current.getSnapshot());
+    const snapshot = compareEngineRef.current.getSnapshot();
+    setCompareSnapshot(snapshot);
     setCurrentWord(compareEngineRef.current.getCurrentWord());
+
+    if (
+      snapshot.matchedWords.length > matchedWordCountBefore
+      && lastAsrResultRoleRef.current === 'training'
+      && phaseRef.current === 'listening'
+    ) {
+      void SoundEffectsService.play('keypress').catch(error => {
+        console.warn('Failed to play word match sound', error);
+      });
+    }
 
     if (matched) {
       handleMatched();
@@ -675,6 +693,7 @@ export default function SpeechTrainerPhrase() {
         <SvgButton title="Can't Remember" iconId='cantRemember' onPress={() => { handleMatched(true); }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Open Word" iconId='openWord' onPress={() => {
           if (!currentWord) return;
+          lastAsrResultRoleRef.current = null;
           setLastAsrResult({
             type: 'final',
             text: currentWord,

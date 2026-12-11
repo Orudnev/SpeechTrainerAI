@@ -32,6 +32,7 @@ import { ErrorItemsTask } from "../components/TaskEditor";
 import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
 import { TrainerActions } from "../speech/actions/TrainerActions";
 import { SoundEffectsService } from "../speech/sound/SoundEffectsService";
+import { AsrResultEvent } from "../speech/asr/types";
 
 export async function dropPhrasesTable() {
   const db = await openSpeechDb();
@@ -133,10 +134,11 @@ export async function listc(predicate?:()=>boolean) {
   listimpl(predicate,false);
 }
 
-export function fireSpeechResultEvent(asrResultText: string) {
+export function fireSpeechResultEvent(
+  event: Pick<AsrResultEvent, "engineId" | "sessionId" | "sessionRole" | "type" | "text">,
+) {
   DeviceEventEmitter.emit("SpeechResult", JSON.stringify({
-    type: "partial",
-    text: asrResultText,
+    ...event,
     isError: false,
   }));
 }
