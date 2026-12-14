@@ -134,15 +134,33 @@ sequenceDiagram
     RC->>TM: adopt recovered task snapshot
     TM-->>RC: adopted before queue resumes
     RC->>Q: release barrier
+    Note over UC,RC: ADR does not define how the recovered outcome is returned to the originating Apply operation; snapshot equality alone may not prove whether the write committed.
+    opt after the originating Apply receives a confirmed outcome (handoff contract unresolved)
+      alt recovered state confirms Apply committed
+        UC->>TC: synchronize with recovered confirmed snapshot
+        opt training was active and recovered task is non-empty
+          TC->>SO: start a new speech operation
+        end
+      else recovered state confirms Apply did not commit
+        UC->>TC: restore captured previous training state
+        opt training was active before Apply
+          TC->>SO: start a new operation for the previous phrase
+        end
+      end
+    end
   end
   Note over TM,SO: TaskManager never calls TrainingController or SpeechOrchestrator.
 ```
 
-This follows ADR §5: cancellation is preparation, not the commit point; persistence succeeds before the task state is considered applied. Apply resets both cursor fields to zero. TrainingController then clears the old `phraseUid` and selects the first item in the selected direction, or `null` for an empty task. If persistence fails, the prior confirmed task/cursors remain and an active training session is restarted as a new speech operation, never by reviving a cancelled ASR session.
+This distinguishes three outcomes. **Definite persistence failure:** per ADR §5.2 the task and cursors remain old; ApplyTaskUseCase asks TrainingController to restore the captured runtime state, starting a new speech operation for the previous phrase if training was active. The cancelled session is never resumed, and late events from it remain invalid. **Unknown persistence outcome:** no candidate is published or used for training; the queue barrier remains until the actual persisted snapshot is recovered and adopted by TaskManager. If recovery confirms Apply committed, TrainingController must eventually synchronize from that recovered confirmed snapshot. If recovery confirms it did not commit, TrainingController must restore the captured previous state, starting a new speech operation when needed. **Known successful persistence but failed TrainingController synchronization:** the task remains committed; retry ownership is unresolved (Section 14).
+
+For either unknown-outcome recovery result, the cancelled speech operation is never resumed and its late events remain invalid.
+
+The unknown-outcome training continuation is an application-level requirement, not work for TaskManager or TrainingReconciliationCoordinator. The coordinator remains responsible only for persistence reconciliation; TrainingController remains responsible for runtime sync/restoration and speech lifecycle. ADR §10 says the queue releases its barrier after reconciliation but does not specify how that recovered operation result reaches the originating ApplyTaskUseCase or how the use case's training continuation is ordered relative to queued commands. The existing recovery publisher also exposes the recovered settings snapshot, not an explicit per-command committed/not-committed result. Comparing the recovered snapshot with the proposed payload may be insufficient to establish whether an equal-valued write committed. This document does not invent a callback, receipt, or retry API; the handoff and ordering contract must be decided before implementation.
 
 This is the target contract, not the current Apply behavior: the current TaskEditor resets both cursors when its dropdown selection changes, but ordinary topic/limit edits and Apply can preserve the local task's old cursor values. Apply therefore does not yet consistently meet ADR §5.1; the migration must implement the reset at the confirmed Apply commit boundary.
 
-Storage `unknown` is distinct from a definite rollback. It must not publish the proposed task state. The active command fails with an error marked as requiring reconciliation (or returns the queue-recognized unknown outcome); the existing queue establishes the barrier and the existing coordinator reads the persisted snapshot. The recovered settings must be adopted by TaskManager before the barrier releases. This is persistence reconciliation, not the ordinary successful Apply sync path. If persistence is confirmed committed but the subsequent direct TrainingController synchronization fails, the command must report that persistence committed; retry ownership and queue policy remain unresolved because the ADR does not assign them to the coordinator. The current coordinator must not be silently extended to own that retry.
+For an unknown outcome, the proposed task state is never published or sent to TrainingController. The originating operation must eventually act only on the recovered confirmed outcome described above. The coordinator does not perform that training continuation. If persistence is instead known committed and the subsequent direct TrainingController synchronization fails, the command reports a committed task with sync failure; retry ownership and queue policy remain unresolved, and the coordinator must not be silently extended to own that retry.
 
 ### Save as sequence
 
@@ -478,6 +496,7 @@ Phrase/result tables and `saveResult()` are not TaskManager persistence. Their a
 8. **Generic full-settings flush:** determine how App's `saveAppSettingsToDb()` and cloud backup coexist with a sole TaskManager publisher so unrelated settings remain safe without allowing stale task snapshots to overwrite confirmed manager state.
 9. **Normalization constraints:** current normalizer validates task name/UID/cursor field types but does not validate numeric limits or cursor bounds against `itemUids`. Decide whether TaskManager preserves this behavior or rejects invalid projections; do not silently clamp/reset existing cursor data outside ADR Apply semantics.
 10. **Apply cursor reset:** the ADR requires both cursors reset on every successful Apply. Current TaskEditor only resets them on draft task-dropdown change; normal edits can preserve them. Confirm the target rule remains the ADR rule (this document assumes it does) and characterize the current migration difference.
+11. **Unknown Apply outcome handoff:** ADR §10 defines queue barrier, persisted-state recovery, and barrier release, while ADR §5 requires training state to match a confirmed Apply result. It does not define how the recovered per-command committed/not-committed outcome is communicated to the originating ApplyTaskUseCase. The current coordinator publishes a recovered settings snapshot but no explicit outcome for that command; snapshot comparison may not distinguish an equal-valued commit from no commit. Decide the handoff and whether Apply's training continuation must complete before pending FIFO work resumes. Do not assign TrainingController lifecycle to the coordinator or add another reconciliation owner.
 
 ### Explicit document conflicts
 
