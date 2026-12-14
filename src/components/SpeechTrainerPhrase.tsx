@@ -44,7 +44,6 @@ import { AppContext } from '../../App';
 import {
   getAppSettingValue,
   loadAppSettingsFromDb,
-  saveAppSettingsToDb,
   saveTaskCursorProjectionToDb,
 } from '../db/settings';
 import {
@@ -105,7 +104,7 @@ export default function SpeechTrainerPhrase() {
   };
   
   function syncCurrentTaskItem(nextItems: SpItem[]) {
-    const currTask = getItemUid('current');
+    const currTask = getItemUid();
     updateCounterText(currTask);
 
     if (nextItems.length === 0) {
@@ -361,7 +360,7 @@ export default function SpeechTrainerPhrase() {
     }
 
     if (matched) {
-      handleMatched();
+      void handleMatched().catch(() => undefined);
     }
   }, [lastAsrResult, perAnswerVariants, openWordCounter]);
 
@@ -458,35 +457,27 @@ export default function SpeechTrainerPhrase() {
         it.uid === rawItem.uid ? { ...it, ...patch } : it,
       );
 
-      setItems(updatedItems);
-      if (!resetStreakOnError) {
-        console.log('✅ Phrase complete!');
-        console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
-        await TtsCoordinator.speakAndWait('Correct!');
-        console.log('[PhraseMatch] Confirmation TTS finished');
-        if (!trainerActiveRef.current) return;
-      } else {
-        addItemToErrorTask(rawItem);
-      }
-
-      const historyLimit = Math.max(
-        3,
-        Math.min(8, Math.floor(updatedItems.length / 2)),
+      const currentTask = getItemUid();
+      const advancedTask = await advanceTaskCursorIfActive(
+        currentTask,
+        reverseMode,
+        () => !trainerActiveRef.current,
+        saveTaskCursorProjectionToDb,
+        error => console.warn('Failed to persist matched task cursor', error),
       );
-      // const nextIndex = pickNextPhraseIndex(
-      //   updatedItems,
-      //   rawItem.uid,
-      //   reverseMode,
-      // );
+      if (!advancedTask) return;
 
-      setListeningStartedAt(null);
-      const currTask = getItemUid('next');
+      const currTask = advancedTask;
       console.log('[PhraseMatch] Advanced task cursor', {
         nextUid: GetLearnTaskUid(currTask, reverseMode),
       });
-      await saveAppSettingsToDb().catch(err => {
-        console.warn('Failed to persist task progress', err);
-      });
+
+      setItems(updatedItems);
+      if (resetStreakOnError) {
+        addItemToErrorTask(rawItem);
+      }
+
+      setListeningStartedAt(null);
       updateCounterText(currTask);
       const nextIndex = getTaskItemIndex(updatedItems, currTask, reverseMode);
       if (nextIndex < 0) {
@@ -500,6 +491,12 @@ export default function SpeechTrainerPhrase() {
 
       console.log('[PhraseMatch] Moving to next phrase', { nextIndex });
       setPhraseIndex(nextIndex);
+      if (!resetStreakOnError) {
+        console.log('✅ Phrase complete!');
+        console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
+        await TtsCoordinator.speakAndWait('Correct!');
+        console.log('[PhraseMatch] Confirmation TTS finished');
+      }
 
     } catch (err) {
       console.error('[PhraseMatch] Failed while completing phrase', err);
@@ -578,7 +575,7 @@ export default function SpeechTrainerPhrase() {
 
     nextPhraseTransitionRef.current = true;
     try {
-      const currTask = getItemUid('current');
+      const currTask = getItemUid();
       const advancedTask = await advanceTaskCursorIfActive(
         currTask,
         reverseMode,
@@ -690,7 +687,7 @@ export default function SpeechTrainerPhrase() {
             console.warn('Failed to skip phrase', err);
           });
         }} width={isLandscape ? 120 : 150} />
-        <SvgButton title="Can't Remember" iconId='cantRemember' onPress={() => { handleMatched(true); }} width={isLandscape ? 120 : 150} />
+        <SvgButton title="Can't Remember" iconId='cantRemember' onPress={() => { void handleMatched(true).catch(() => undefined); }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Open Word" iconId='openWord' onPress={() => {
           if (!currentWord) return;
           lastAsrResultRoleRef.current = null;

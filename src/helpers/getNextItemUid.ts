@@ -109,6 +109,22 @@ export function setTaskCursor(task: LearnTask, isReverse: boolean, cursor: numbe
   setAppSettingValue('taskList', getAppSettingValue<LearnTask[]>('taskList'));
 }
 
+export class CursorTransitionOutcomeUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CursorTransitionOutcomeUnknownError';
+  }
+}
+
+export class CursorTransitionInProgressError extends Error {
+  constructor() {
+    super('A cursor transition for this task direction is already in progress');
+    this.name = 'CursorTransitionInProgressError';
+  }
+}
+
+const pendingCursorTransitions = new WeakMap<LearnTask, Set<'forward' | 'reverse'>>();
+
 export async function advanceTaskCursorIfActive(
   task: LearnTask,
   isReverse: boolean,
@@ -117,24 +133,56 @@ export async function advanceTaskCursorIfActive(
   onPersistenceError: (error: unknown) => void,
 ): Promise<LearnTask | null> {
   if (isCancelled()) return null;
-  const nextCursor = getNextTaskCursor(task, isReverse);
-  const projectedTaskList = projectTaskCursor(
-    getAppSettingValue<LearnTask[]>('taskList'),
-    task,
-    isReverse,
-    nextCursor,
-  );
+  const direction = isReverse ? 'reverse' : 'forward';
+  let locks = pendingCursorTransitions.get(task);
+  if (locks?.has(direction)) throw new CursorTransitionInProgressError();
+  if (!locks) {
+    locks = new Set();
+    pendingCursorTransitions.set(task, locks);
+  }
+  locks.add(direction);
 
   try {
-    if (!await persistProjection(projectedTaskList, isCancelled)) return null;
-  } catch (error) {
-    onPersistenceError(error);
-    if (isCancelled()) return null;
-  }
+    const confirmedCursor = isReverse ? task.indr : task.indf;
+    const nextCursor = getNextTaskCursor(task, isReverse);
+    const taskList = getAppSettingValue<LearnTask[]>('taskList');
+    const projectedTaskList = projectTaskCursor(taskList, task, isReverse, nextCursor);
 
-  if (isCancelled()) return null;
-  setTaskCursor(task, isReverse, nextCursor);
-  return task;
+    let persisted: boolean;
+    try {
+      persisted = await persistProjection(projectedTaskList, isCancelled);
+    } catch (error) {
+      onPersistenceError(error);
+      throw error;
+    }
+
+    if (!persisted) {
+      if (isCancelled()) return null;
+      const error = new Error('Task cursor projection was not persisted');
+      onPersistenceError(error);
+      throw error;
+    }
+
+    if (isCancelled()) {
+      throw new CursorTransitionOutcomeUnknownError(
+        'Cursor persistence completed before cancellation was observed; reconciliation is required',
+      );
+    }
+
+    const currentTaskList = getAppSettingValue<LearnTask[]>('taskList');
+    const currentCursor = isReverse ? task.indr : task.indf;
+    if (!currentTaskList.includes(task) || currentCursor !== confirmedCursor) {
+      throw new CursorTransitionOutcomeUnknownError(
+        'Task or cursor changed while its persisted projection was pending; reconciliation is required',
+      );
+    }
+
+    setTaskCursor(task, isReverse, nextCursor);
+    return task;
+  } finally {
+    locks.delete(direction);
+    if (locks.size === 0) pendingCursorTransitions.delete(task);
+  }
 }
 
 export function GetLearnTaskUid(task:LearnTask,isReverse:boolean):string{
@@ -227,30 +275,13 @@ function wasShownToday(item: SpItem, isReverse: boolean, now: number) {
   return ts >= dayStart && ts < nextDayStart;
 }
 
-export function getItemUid(
-  itmKind: 'next'|'current'
-): LearnTask {
-  const isReverse = getAppSettingValue<boolean>('reverseMode');
+export function getItemUid(): LearnTask {
   const taskList = getAppSettingValue<LearnTask[]>('taskList');
   const selectedTaskName = getAppSettingValue<string>('selectedTaskName')
   const selectedTaskData = taskList.find(t => t.name === selectedTaskName);
   if (!selectedTaskData) {
     throw Error(`Task ${selectedTaskName} not found`);
   }
-  const indSet = (newValue: number) => {
-    if (isReverse) {
-      selectedTaskData.indr = newValue;
-    } else {
-      selectedTaskData.indf = newValue;
-    }
-    setAppSettingValue('taskList',taskList);
-  };
-
-  if(itmKind == 'current'){
-    return selectedTaskData;
-  }
-
-  indSet(getNextTaskCursor(selectedTaskData, isReverse));
   return selectedTaskData;
 }
 

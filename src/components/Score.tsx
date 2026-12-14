@@ -52,7 +52,7 @@ export function Score() {
         return;
       }
 
-      const currTask = getItemUid('current');
+      const currTask = getItemUid();
       const currItemUid = GetLearnTaskUid(currTask,reverseMode);
       const initialIndex = currItemUid
         ? data.findIndex(item => item.uid === currItemUid)

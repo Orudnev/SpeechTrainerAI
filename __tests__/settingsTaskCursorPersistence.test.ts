@@ -8,7 +8,11 @@ jest.mock('../src/db/speechDb', () => {
 });
 
 import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
-import {saveTaskCursorProjectionToDb} from '../src/db/settings';
+import {
+  saveTaskCursorProjectionToDb,
+  saveTaskSettingsProjectionToDb,
+  TaskCursorPersistenceOutcomeUnknownError,
+} from '../src/db/settings';
 import {advanceTaskCursorIfActive, LearnTask} from '../src/helpers/getNextItemUid';
 
 type Query = {
@@ -124,6 +128,23 @@ describe('task cursor settings persistence', () => {
     await expect(saving).resolves.toBe(true);
   });
 
+  test('persists TaskEditor cursor projection without changing in-memory settings first', async () => {
+    const saving = saveTaskSettingsProjectionToDb([{...task, indf: 1}], 'Cursor task');
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    queries[0].success?.(tx, {});
+    const insert = queries[1];
+    const payload = JSON.parse(String(insert.params[0]));
+    expect(payload.taskList[0].indf).toBe(1);
+    expect(payload.selectedTaskName).toBe('Cursor task');
+    insert.success?.(tx, {});
+    control.resolve();
+
+    await expect(saving).resolves.toBe(true);
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+  });
+
   test('restores the old cursor if cancellation races the native commit callback', async () => {
     let cancelled = false;
     const firstQueries: Query[] = [];
@@ -196,6 +217,6 @@ describe('task cursor settings persistence', () => {
     cancelled = true;
     control.resolve();
 
-    await expect(saving).rejects.toThrow('compensating settings write failed');
+    await expect(saving).rejects.toBeInstanceOf(TaskCursorPersistenceOutcomeUnknownError);
   });
 });

@@ -269,7 +269,10 @@ export function applyAppSettingsPayload(payload: unknown) {
   applySettingsFromObject({});
 }
 
-function buildSettingsObjectFromMemory(taskListOverride?: LearnTask[]): Record<TSettingName, any> {
+function buildSettingsObjectFromMemory(
+  taskListOverride?: LearnTask[],
+  selectedTaskNameOverride?: string,
+): Record<TSettingName, any> {
   const nextPayload = {} as Record<TSettingName, any>;
   const taskListSetting = getAppSettingOrFail('taskList');
   const normalizedTaskList = normalizeTaskList(
@@ -285,7 +288,7 @@ function buildSettingsObjectFromMemory(taskListOverride?: LearnTask[]): Record<T
 
     if (item.name === 'selectedTaskName') {
       nextPayload[item.name] = normalizeSelectedTask(
-        item.value,
+        selectedTaskNameOverride ?? item.value,
         normalizedTaskList,
         item.defaultValue,
       );
@@ -336,6 +339,16 @@ export async function saveAppSettingsToDb() {
 }
 
 const CANCELLED_SETTINGS_TRANSACTION_QUERY = 'SELECT * FROM __cancelled_task_cursor_write__';
+
+export class TaskCursorPersistenceOutcomeUnknownError extends Error {
+  readonly originalError: unknown;
+
+  constructor(originalError: unknown) {
+    super('Task cursor persistence committed, but cancellation compensation failed');
+    this.name = 'TaskCursorPersistenceOutcomeUnknownError';
+    this.originalError = originalError;
+  }
+}
 
 async function writeSettingsSnapshot(
   db: SQLiteDatabase,
@@ -392,10 +405,26 @@ export async function saveTaskCursorProjectionToDb(
     if (result.committed) {
       // Cancellation raced the native COMMIT callback. Restore the still-current
       // in-memory cursor before returning so the cancelled transition stays old.
-      await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(previousTaskList));
+      try {
+        await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(previousTaskList));
+      } catch (error) {
+        throw new TaskCursorPersistenceOutcomeUnknownError(error);
+      }
     }
     return false;
   }
+  return result.committed;
+}
+
+/** Persists a task/settings projection before exposing it through the in-memory settings store. */
+export async function saveTaskSettingsProjectionToDb(
+  taskList: LearnTask[],
+  selectedTaskName: string,
+): Promise<boolean> {
+  await initSpeechDb();
+  const db = await openSpeechDb();
+  const payload = buildSettingsObjectFromMemory(taskList, selectedTaskName);
+  const result = await writeSettingsSnapshot(db, payload);
   return result.committed;
 }
 

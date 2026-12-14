@@ -8,6 +8,8 @@ jest.mock('../src/helpers/buildResultUpdate', () => ({minItemInterval: 0}));
 import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
 import {
   advanceTaskCursorIfActive,
+  CursorTransitionInProgressError,
+  CursorTransitionOutcomeUnknownError,
   getItemUid,
   getNextTaskCursor,
   getTaskItemIndex,
@@ -37,13 +39,13 @@ describe('task cursor advancement', () => {
     let persistCalls = 0;
     const activeTask = taskList[0];
 
-    const result = await advanceTaskCursorIfActive(
+    const advancing = advanceTaskCursorIfActive(
       activeTask, false, () => true,
       async () => { persistCalls += 1; return true; },
       jest.fn(),
     );
 
-    expect(result).toBeNull();
+    await expect(advancing).resolves.toBeNull();
     expect(activeTask.indf).toBe(0);
     expect(persistCalls).toBe(0);
     expect(setAppSettingValue).not.toHaveBeenCalled();
@@ -80,12 +82,12 @@ describe('task cursor advancement', () => {
     expect(setAppSettingValue).not.toHaveBeenCalled();
   });
 
-  test('cancellation after persistence leaves durable projection ahead of the live cursor', async () => {
+  test('cancellation after persistence reports an unresolved transition without committing in memory', async () => {
     let cancelled = false;
     let persistedCursor: number | null = null;
     const activeTask = taskList[0];
 
-    const result = await advanceTaskCursorIfActive(
+    const advancing = advanceTaskCursorIfActive(
       activeTask,
       false,
       () => cancelled,
@@ -97,26 +99,26 @@ describe('task cursor advancement', () => {
       jest.fn(),
     );
 
-    expect(result).toBeNull();
+    await expect(advancing).rejects.toBeInstanceOf(CursorTransitionOutcomeUnknownError);
     expect(persistedCursor).toBe(1);
     expect(activeTask.indf).toBe(0);
     expect(setAppSettingValue).not.toHaveBeenCalled();
   });
 
-  test('legacy matched cursor helper mutates the live cursor before its caller persists settings', () => {
+  test('selected-task lookup is read-only and next cursor calculation is separate', () => {
     (getAppSettingValue as jest.Mock).mockImplementation((key: string) => {
       if (key === 'taskList') return taskList;
-      if (key === 'reverseMode') return false;
       if (key === 'selectedTaskName') return 'Task';
       throw new Error(`Unexpected setting: ${key}`);
     });
     const activeTask = taskList[0];
 
-    const nextTask = getItemUid('next');
+    const selectedTask = getItemUid();
 
-    expect(nextTask).toBe(activeTask);
-    expect(activeTask.indf).toBe(1);
-    expect(setAppSettingValue).toHaveBeenCalledWith('taskList', taskList);
+    expect(selectedTask).toBe(activeTask);
+    expect(getNextTaskCursor(selectedTask, false)).toBe(1);
+    expect(activeTask.indf).toBe(0);
+    expect(setAppSettingValue).not.toHaveBeenCalled();
   });
 
   test('successful advancement commits and persists exactly one cursor step', async () => {
@@ -136,11 +138,11 @@ describe('task cursor advancement', () => {
     expect(setAppSettingValue).toHaveBeenCalledTimes(1);
   });
 
-  test('legacy behavior: persistence failure still advances for Skip Phrase', async () => {
+  test('persistence failure propagates and leaves the in-memory cursor unchanged', async () => {
     const activeTask = taskList[0];
     const saveError = new Error('settings database unavailable');
     const reportError = jest.fn();
-    const result = await advanceTaskCursorIfActive(
+    const advancing = advanceTaskCursorIfActive(
       activeTask,
       false,
       () => false,
@@ -148,8 +150,8 @@ describe('task cursor advancement', () => {
       reportError,
     );
 
-    expect(result).toBe(activeTask);
-    expect(activeTask.indf).toBe(1);
+    await expect(advancing).rejects.toBe(saveError);
+    expect(activeTask.indf).toBe(0);
     expect(reportError).toHaveBeenCalledWith(saveError);
   });
 
@@ -185,7 +187,7 @@ describe('task cursor advancement', () => {
     expect(getTaskItemIndex([], activeTask, false)).toBe(-1);
   });
 
-  test('duplicate concurrent calls from the same cursor do not advance twice', async () => {
+  test('a concurrent transition for the same direction is rejected while persistence is pending', async () => {
     const activeTask = taskList[0];
     const pendingSaves: Array<(saved: boolean) => void> = [];
     const persist = (projected: LearnTask[]) => new Promise<boolean>(resolve => {
@@ -196,9 +198,31 @@ describe('task cursor advancement', () => {
     const second = advanceTaskCursorIfActive(activeTask, false, () => false, persist, jest.fn());
     await Promise.resolve();
     pendingSaves[0](true);
-    pendingSaves[1](true);
 
-    await Promise.all([first, second]);
+    await expect(first).resolves.toBe(activeTask);
+    await expect(second).rejects.toBeInstanceOf(CursorTransitionInProgressError);
+    expect(activeTask.indf).toBe(1);
+  });
+
+  test('a stale completion does not overwrite a cursor changed while persistence was pending', async () => {
+    const activeTask = taskList[0];
+    let resolveFirst!: (persisted: boolean) => void;
+    let persistCalls = 0;
+    const first = advanceTaskCursorIfActive(
+      activeTask,
+      false,
+      () => false,
+      () => {
+        persistCalls += 1;
+        return new Promise<boolean>(resolve => { resolveFirst = resolve; });
+      },
+      jest.fn(),
+    );
+    activeTask.indf = 1;
+    resolveFirst(true);
+    await expect(first).rejects.toBeInstanceOf(CursorTransitionOutcomeUnknownError);
+
+    expect(persistCalls).toBe(1);
     expect(activeTask.indf).toBe(1);
   });
 
@@ -221,5 +245,25 @@ describe('task cursor advancement', () => {
     expect(activeTask.indf).toBe(0);
     expect(activeTask.indr).toBe(1);
     expect(setAppSettingValue).not.toHaveBeenCalled();
+  });
+
+  test('successful reverse transition persists and commits only the reverse cursor', async () => {
+    const activeTask = taskList[0];
+    activeTask.indf = 1;
+    activeTask.indr = 0;
+    let persistedTask: LearnTask | undefined;
+
+    await expect(advanceTaskCursorIfActive(
+      activeTask,
+      true,
+      () => false,
+      async projection => { persistedTask = projection[0]; return true; },
+      jest.fn(),
+    )).resolves.toBe(activeTask);
+
+    expect(persistedTask?.indf).toBe(1);
+    expect(persistedTask?.indr).toBe(1);
+    expect(activeTask.indf).toBe(1);
+    expect(activeTask.indr).toBe(1);
   });
 });

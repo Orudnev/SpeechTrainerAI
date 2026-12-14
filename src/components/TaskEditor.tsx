@@ -15,6 +15,7 @@ import {
   getAppSettingValue,
   loadAppSettingsFromDb,
   saveAppSettingsToDb,
+  saveTaskSettingsProjectionToDb,
   setAppSettingValue,
 } from '../db/settings';
 import {
@@ -160,9 +161,12 @@ async function saveTaskEditorSettingsToAppSettings(
   taskList: LearnTask[],
   selectedTaskName: string,
 ) {
+  const committed = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName);
+  if (!committed) {
+    throw new Error('Task settings projection was not committed');
+  }
   setAppSettingValue('taskList', taskList);
   setAppSettingValue('selectedTaskName', selectedTaskName);
-  await saveAppSettingsToDb();
 }
 
 function resetCurrentTaskIndices(
