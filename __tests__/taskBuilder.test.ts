@@ -105,18 +105,43 @@ describe('Task Domain Builder', () => {
 
   test('uses reverse direction scheduling fields', () => {
     const row = item('reverse-due', 'one', {
-      cntf: 0,
-      intf: 0,
-      tsf: 0,
+      cntf: 1,
+      correctf: 0,
+      intf: 300_000,
+      tsf: now,
       cntr: 1,
       intr: 300_000,
       tsr: now - 400_000,
       correctr: 1,
     });
+    expect(build([row], {isReverse: false})).toEqual([]);
     expect(build([row], {isReverse: true}).map(result => result.uid)).toEqual([
       'reverse-due',
     ]);
-    expect(build([row], {isReverse: true})[0].uid).toBe('reverse-due');
+  });
+
+  test('does not mutate input arrays or change the original item order', () => {
+    const items = [item('c', 'two'), item('a', 'one'), item('b', 'two')];
+    const selectedTopics = ['two', 'one'];
+    const errorItemUids = ['b', 'c'];
+    const itemsSnapshot = items.map(row => ({...row}));
+    const selectedTopicsSnapshot = [...selectedTopics];
+    const errorItemUidsSnapshot = [...errorItemUids];
+
+    buildTaskItems({
+      items,
+      selectedTopics,
+      errorItemUids,
+      plannedDayItemCount: 20,
+      maxFreshItemCount: 20,
+      isReverse: false,
+      now,
+    });
+
+    expect(items).toEqual(itemsSnapshot);
+    expect(items.map(row => row.uid)).toEqual(['c', 'a', 'b']);
+    expect(selectedTopics).toEqual(selectedTopicsSnapshot);
+    expect(errorItemUids).toEqual(errorItemUidsSnapshot);
   });
 
   test('orders overdue, fresh, then other and returns an empty result when limited to zero', () => {
