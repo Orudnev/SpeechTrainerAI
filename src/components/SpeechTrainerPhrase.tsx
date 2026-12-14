@@ -474,7 +474,7 @@ export default function SpeechTrainerPhrase() {
 
       setItems(updatedItems);
       if (resetStreakOnError) {
-        addItemToErrorTask(rawItem);
+        await addItemToErrorTask(rawItem);
       }
 
       setListeningStartedAt(null);

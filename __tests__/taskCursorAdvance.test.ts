@@ -7,23 +7,31 @@ jest.mock('../src/helpers/buildResultUpdate', () => ({minItemInterval: 0}));
 
 import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
 import {
-  advanceTaskCursorIfActive,
-  CursorTransitionInProgressError,
+  advanceTaskCursorIfActive as advanceCursor,
   CursorTransitionOutcomeUnknownError,
   getItemUid,
   getNextTaskCursor,
   getTaskItemIndex,
   LearnTask,
 } from '../src/helpers/getNextItemUid';
+import {TrainingCommandQueue} from '../src/application/TrainingCommandQueue';
 
 const task: LearnTask = {
   name: 'Task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
   itemUids: ['first', 'second'], indf: 0, indr: 0,
 };
 let taskList: LearnTask[];
+let taskQueue: TrainingCommandQueue;
+
+function advanceTaskCursorIfActive(
+  ...args: Parameters<typeof advanceCursor>
+) {
+  return advanceCursor(...args, taskQueue);
+}
 
 describe('task cursor advancement', () => {
   beforeEach(() => {
+    taskQueue = new TrainingCommandQueue();
     taskList = [{...task}];
     (getAppSettingValue as jest.Mock).mockImplementation((key: string) => {
       if (key === 'taskList') return taskList;
@@ -150,7 +158,9 @@ describe('task cursor advancement', () => {
       reportError,
     );
 
-    await expect(advancing).rejects.toBe(saveError);
+    await expect(advancing).rejects.toMatchObject({
+      name: 'CursorTransitionOutcomeUnknownError', originalError: saveError,
+    });
     expect(activeTask.indf).toBe(0);
     expect(reportError).toHaveBeenCalledWith(saveError);
   });
@@ -187,21 +197,52 @@ describe('task cursor advancement', () => {
     expect(getTaskItemIndex([], activeTask, false)).toBe(-1);
   });
 
-  test('a concurrent transition for the same direction is rejected while persistence is pending', async () => {
+  test('concurrent transitions execute in FIFO order after each persisted cursor', async () => {
     const activeTask = taskList[0];
     const pendingSaves: Array<(saved: boolean) => void> = [];
     const persist = (projected: LearnTask[]) => new Promise<boolean>(resolve => {
-      expect(projected[0].indf).toBe(1);
+      expect(projected[0].indf).toBe(pendingSaves.length === 0 ? 1 : 0);
       pendingSaves.push(resolve);
     });
     const first = advanceTaskCursorIfActive(activeTask, false, () => false, persist, jest.fn());
     const second = advanceTaskCursorIfActive(activeTask, false, () => false, persist, jest.fn());
     await Promise.resolve();
+    expect(pendingSaves).toHaveLength(1);
     pendingSaves[0](true);
 
     await expect(first).resolves.toBe(activeTask);
-    await expect(second).rejects.toBeInstanceOf(CursorTransitionInProgressError);
+    await Promise.resolve();
+    expect(pendingSaves).toHaveLength(2);
     expect(activeTask.indf).toBe(1);
+    pendingSaves[1](true);
+    await expect(second).resolves.toBe(activeTask);
+    expect(activeTask.indf).toBe(0);
+  });
+
+  test('forward and reverse transitions for different tasks persist complete snapshots in shared FIFO order', async () => {
+    const firstTask = taskList[0];
+    const secondTask: LearnTask = {...task, name: 'Second task', itemUids: ['a', 'b']};
+    taskList = [firstTask, secondTask];
+    const deferredWrites: Array<{projection: LearnTask[]; resolve: (outcome: boolean) => void}> = [];
+    const persist = (projection: LearnTask[]) => new Promise<boolean>(resolve => {
+      deferredWrites.push({projection, resolve});
+    });
+
+    const forward = advanceTaskCursorIfActive(firstTask, false, () => false, persist, jest.fn());
+    const reverse = advanceTaskCursorIfActive(secondTask, true, () => false, persist, jest.fn());
+    await Promise.resolve();
+    expect(deferredWrites).toHaveLength(1);
+    expect(deferredWrites[0].projection.map(item => [item.indf, item.indr])).toEqual([[1, 0], [0, 0]]);
+    deferredWrites[0].resolve(true);
+    await expect(forward).resolves.toBe(firstTask);
+    await Promise.resolve();
+
+    expect(deferredWrites).toHaveLength(2);
+    expect(deferredWrites[1].projection.map(item => [item.indf, item.indr])).toEqual([[1, 0], [0, 1]]);
+    deferredWrites[1].resolve(true);
+    await expect(reverse).resolves.toBe(secondTask);
+    expect(firstTask.indf).toBe(1);
+    expect(secondTask.indr).toBe(1);
   });
 
   test('a stale completion does not overwrite a cursor changed while persistence was pending', async () => {

@@ -1,6 +1,7 @@
-import { AppSettings, getAppSettingValue, setAppSettingValue } from "../db/settings";
+import { getAppSettingValue, setAppSettingValue } from "../db/settings";
 import { MSS, SpItem } from "../db/speechDb";
 import { minItemInterval } from "./buildResultUpdate";
+import {PersistenceOutcome, TrainingCommandQueue, trainingCommandQueue} from '../application/TrainingCommandQueue';
 
 export function getInterval(item: SpItem, isReverse: boolean) {
   return isReverse ? item.intr ?? 0 : item.intf ?? 0;
@@ -66,6 +67,55 @@ export function getSoonRangeTs(ts: number, dayCount: number = 1): number {
   return date.getTime();
 }
 
+export function getNextDayStartTs(ts: number): number {
+  return getSoonRangeTs(ts, 1);
+}
+
+/** Legacy scheduling helper retained for consumers/tests outside Task cursor navigation. */
+export function getNextItemUid(
+  allItems: SpItem[],
+  isReverse = false,
+  currentItemUid = '',
+  maxNewItemCount = 15,
+): string {
+  const now = Date.now();
+  const overdue = allItems.filter(item => item.uid !== currentItemUid && isOverdue(item, isReverse, now));
+  if (overdue.length) {
+    overdue.sort((a, b) => {
+      const byScore = MSS(a, isReverse) - MSS(b, isReverse);
+      if (byScore) return byScore;
+      const byInterval = getInterval(a, isReverse) - getInterval(b, isReverse);
+      return byInterval || getTs(a, isReverse) - getTs(b, isReverse);
+    });
+    return overdue[0].uid;
+  }
+
+  const shownToday = allItems.filter(item => wasShownToday(item, isReverse, now)).length;
+  const fresh = allItems.filter(item => item.uid !== currentItemUid && isFresh(item, isReverse));
+  fresh.sort((a, b) => getCorrect(a, isReverse) - getCorrect(b, isReverse) ||
+    getStreak(a, isReverse) - getStreak(b, isReverse) ||
+    getCnt(a, isReverse) - getCnt(b, isReverse) || getTs(a, isReverse) - getTs(b, isReverse));
+  const repeat = fresh.find(item => getTs(item, isReverse) > 0 && now - getTs(item, isReverse) > minItemInterval);
+  if (repeat) return repeat.uid;
+  if (shownToday < maxNewItemCount) {
+    const unseen = fresh.filter(item => !wasShownToday(item, isReverse, now));
+    if (unseen.length) return unseen[Math.floor(Math.random() * unseen.length)].uid;
+  }
+
+  const soon = allItems.filter(item => item.uid !== currentItemUid &&
+    isSoon(item, isReverse, now, getNextDayStartTs(now)));
+  if (soon.length) {
+    soon.sort((a, b) => MSS(a, isReverse) - MSS(b, isReverse));
+    return soon[0].uid;
+  }
+  if (shownToday >= maxNewItemCount) return '';
+  const maintenance = allItems.filter(item => MSS(item, isReverse) > 80);
+  if (maintenance.length) return maintenance[Math.floor(Math.random() * maintenance.length)].uid;
+  const fallback = allItems.filter(item => item.uid !== currentItemUid);
+  if (!fallback.length) return '';
+  return fallback[Math.floor(Math.random() * fallback.length)].uid;
+}
+
 export type TItemType = "overdue" | "fresh" | "other";
 
 export type TaskDisplayItem = Pick<SpItem, "uid" | "a"  > & {
@@ -103,60 +153,61 @@ export function projectTaskCursor(
 }
 
 /** Applies a previously persisted cursor to the in-memory task state. */
-export function setTaskCursor(task: LearnTask, isReverse: boolean, cursor: number): void {
+function setTaskCursor(task: LearnTask, isReverse: boolean, cursor: number): void {
   if (isReverse) task.indr = cursor;
   else task.indf = cursor;
   setAppSettingValue('taskList', getAppSettingValue<LearnTask[]>('taskList'));
 }
 
 export class CursorTransitionOutcomeUnknownError extends Error {
-  constructor(message: string) {
+  readonly requiresReconciliation = true;
+  readonly originalError?: unknown;
+
+  constructor(message: string, originalError?: unknown) {
     super(message);
     this.name = 'CursorTransitionOutcomeUnknownError';
+    this.originalError = originalError;
   }
 }
-
-export class CursorTransitionInProgressError extends Error {
-  constructor() {
-    super('A cursor transition for this task direction is already in progress');
-    this.name = 'CursorTransitionInProgressError';
-  }
-}
-
-const pendingCursorTransitions = new WeakMap<LearnTask, Set<'forward' | 'reverse'>>();
 
 export async function advanceTaskCursorIfActive(
   task: LearnTask,
   isReverse: boolean,
   isCancelled: () => boolean,
-  persistProjection: (taskList: LearnTask[], isCancelled: () => boolean) => Promise<boolean>,
+  persistProjection: (taskList: LearnTask[], isCancelled: () => boolean) => Promise<boolean | PersistenceOutcome>,
   onPersistenceError: (error: unknown) => void,
+  queue: TrainingCommandQueue = trainingCommandQueue,
 ): Promise<LearnTask | null> {
-  if (isCancelled()) return null;
-  const direction = isReverse ? 'reverse' : 'forward';
-  let locks = pendingCursorTransitions.get(task);
-  if (locks?.has(direction)) throw new CursorTransitionInProgressError();
-  if (!locks) {
-    locks = new Set();
-    pendingCursorTransitions.set(task, locks);
-  }
-  locks.add(direction);
-
-  try {
+  return queue.run(isReverse ? 'advance-reverse-cursor' : 'advance-forward-cursor', async () => {
+    if (isCancelled()) return null;
     const confirmedCursor = isReverse ? task.indr : task.indf;
     const nextCursor = getNextTaskCursor(task, isReverse);
     const taskList = getAppSettingValue<LearnTask[]>('taskList');
     const projectedTaskList = projectTaskCursor(taskList, task, isReverse, nextCursor);
 
-    let persisted: boolean;
+    let persistenceOutcome: boolean | PersistenceOutcome;
     try {
-      persisted = await persistProjection(projectedTaskList, isCancelled);
+      persistenceOutcome = await persistProjection(projectedTaskList, isCancelled);
     } catch (error) {
+      onPersistenceError(error);
+      if (error && typeof error === 'object' &&
+        (error as {requiresReconciliation?: unknown}).requiresReconciliation === true) throw error;
+      throw new CursorTransitionOutcomeUnknownError(
+        'Cursor persistence failed without a confirmed commit or rollback; reconciliation is required', error,
+      );
+    }
+    const persistenceStatus = typeof persistenceOutcome === 'boolean'
+      ? (persistenceOutcome ? 'committed' : 'not-committed')
+      : persistenceOutcome.status;
+    if (typeof persistenceOutcome !== 'boolean' && persistenceOutcome.status === 'unknown') {
+      const error = new CursorTransitionOutcomeUnknownError(
+        'Cursor persistence outcome is unknown; reconciliation is required',
+        persistenceOutcome.error,
+      );
       onPersistenceError(error);
       throw error;
     }
-
-    if (!persisted) {
+    if (persistenceStatus === 'not-committed') {
       if (isCancelled()) return null;
       const error = new Error('Task cursor projection was not persisted');
       onPersistenceError(error);
@@ -179,10 +230,7 @@ export async function advanceTaskCursorIfActive(
 
     setTaskCursor(task, isReverse, nextCursor);
     return task;
-  } finally {
-    locks.delete(direction);
-    if (locks.size === 0) pendingCursorTransitions.delete(task);
-  }
+  });
 }
 
 export function GetLearnTaskUid(task:LearnTask,isReverse:boolean):string{

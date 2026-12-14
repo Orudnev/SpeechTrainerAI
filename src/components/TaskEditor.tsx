@@ -11,13 +11,14 @@ import {
 import { Appbar, Button, Chip, DataTable, TextInput } from 'react-native-paper';
 import Toolbar from './Toolbar';
 import {
-  AppSettings,
+  commitTaskSettingsProjection,
   getAppSettingValue,
   loadAppSettingsFromDb,
-  saveAppSettingsToDb,
   saveTaskSettingsProjectionToDb,
+  SettingsSnapshotOutcomeUnknownError,
   setAppSettingValue,
 } from '../db/settings';
+import {trainingCommandQueue} from '../application/TrainingCommandQueue';
 import {
   initSpeechDb,
   loadAllPhrases,
@@ -161,12 +162,7 @@ async function saveTaskEditorSettingsToAppSettings(
   taskList: LearnTask[],
   selectedTaskName: string,
 ) {
-  const committed = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName);
-  if (!committed) {
-    throw new Error('Task settings projection was not committed');
-  }
-  setAppSettingValue('taskList', taskList);
-  setAppSettingValue('selectedTaskName', selectedTaskName);
+  await commitTaskSettingsProjection(taskList, selectedTaskName);
 }
 
 function resetCurrentTaskIndices(
@@ -270,17 +266,27 @@ function TaskSlider({
 export const ErrorItemsTask = "ErrorItems";
 export const ErrorItemsTaskTopic = "Err";
 export async function addItemToErrorTask(item: SpItem) {
-  const tl = getAppSettingValue<LearnTask[]>('taskList');
-  const errTask = tl.find(t => t.name == ErrorItemsTask);
+  await trainingCommandQueue.run('append-error-item-task', async () => {
+  const taskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({
+    ...task,
+    itemUids: [...task.itemUids],
+    selectedTopics: [...task.selectedTopics],
+  }));
+  const errTask = taskList.find(t => t.name == ErrorItemsTask);
   if (!errTask) {
-    tl.push({ name: ErrorItemsTask, itemUids: [item.uid], plannedDayItemCount: 10, selectedTopics: [ErrorItemsTaskTopic], maxFreshItemCount: 0, indf: 0, indr: 0 });
+    taskList.push({ name: ErrorItemsTask, itemUids: [item.uid], plannedDayItemCount: 10, selectedTopics: [ErrorItemsTaskTopic], maxFreshItemCount: 0, indf: 0, indr: 0 });
   } else {
     if(errTask.itemUids.length+1>errTask.plannedDayItemCount){
       errTask.itemUids.pop();
     }
     errTask.itemUids.push(item.uid);
   }
-  await saveAppSettingsToDb();
+  const selectedTaskName = getAppSettingValue<string>('selectedTaskName');
+  const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName);
+  if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+  if (outcome.status !== 'committed') throw new Error('ErrorItems settings were not committed');
+  setAppSettingValue('taskList', taskList);
+  });
 }
 
 export function TaskEditor() {

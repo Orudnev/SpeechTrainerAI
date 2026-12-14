@@ -1,7 +1,6 @@
 import { DeviceEventEmitter } from "react-native";
 import {
   applyAppSettingsPayload,
-  AppSettings,
   getAppSettingValue,
   getSelectedTaskTopics,
   saveAppSettingsToDb,
@@ -71,8 +70,7 @@ export async function synchCloudToLocal() {
 
   const cloudSettingsJson = await restoreSettings();
   const cloudSettings = JSON.parse(cloudSettingsJson);
-  applyAppSettingsPayload(cloudSettings);
-  await saveAppSettingsToDb();
+  await applyAppSettingsPayload(cloudSettings);
 
   console.log("Cloud data synchronized to local database");
 }
@@ -289,8 +287,8 @@ export async function asrshutdown() {
   await AsrService.shutdownAllEngines();
 }
 
-export function grantFullAccess() {
+export async function grantFullAccess() {
   setAppSettingValue("fullAccess", true);
-  saveAppSettingsToDb();
+  await saveAppSettingsToDb();
   console.log("Full access granted");
 }

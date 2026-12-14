@@ -3,6 +3,8 @@ import {SQLiteDatabase, SQLiteTransaction} from 'react-native-sqlite-storage';
 import { TDiagramPeriodName } from '../helpers/statistics';
 import { LearnTask } from '../helpers/getNextItemUid';
 import { dataRows } from '../debug/testPhraseData';
+import {PersistenceOutcome, trainingCommandQueue} from '../application/TrainingCommandQueue';
+import {trainingReconciliationCoordinator} from '../application/TrainingReconciliationCoordinator';
 
 const defaultTaskSelectedTopics = Array.from(
   new Set(
@@ -37,7 +39,7 @@ export type TsettingsItem = {
   needAdvancedRights?: boolean;
 };
 
-export const AppSettings: TsettingsItem[] = [
+const AppSettings: TsettingsItem[] = [
   {
     name: 'fullAccess',
     defaultValue: false,
@@ -159,7 +161,7 @@ function normalizeSelectedTask(value: any, taskList: LearnTask[], defaultValue: 
   return taskList.some(task => task.name === value) ? value : defaultValue;
 }
 
-function applySettingsFromObject(payload: Record<string, any>) {
+function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingName, any> {
   const defaultTaskList = getAppSettingOrFail('taskList').defaultValue as LearnTask[];
   const legacySelectedTopics = Array.isArray(payload.selectedTopics)
     ? payload.selectedTopics.filter((topic: unknown) => typeof topic === 'string')
@@ -170,14 +172,15 @@ function applySettingsFromObject(payload: Record<string, any>) {
     legacySelectedTopics,
   );
 
+  const normalized = {} as Record<TSettingName, any>;
   for (const item of AppSettings) {
     if (item.name === 'taskList') {
-      item.value = taskList;
+      normalized[item.name] = taskList;
       continue;
     }
 
     if (item.name === 'selectedTaskName') {
-      item.value = normalizeSelectedTask(
+      normalized[item.name] = normalizeSelectedTask(
         payload.selectedTaskName ?? payload.selectedTask,
         taskList,
         item.defaultValue,
@@ -185,8 +188,13 @@ function applySettingsFromObject(payload: Record<string, any>) {
       continue;
     }
 
-    item.value = payload[item.name] ?? item.defaultValue;
+    normalized[item.name] = payload[item.name] ?? item.defaultValue;
   }
+  return normalized;
+}
+
+function publishSettingsSnapshot(payload: Record<TSettingName, any>): void {
+  for (const item of AppSettings) item.value = payload[item.name];
 }
 
 function normalizeSettingValueByDefaultValue(
@@ -233,11 +241,14 @@ export function getSelectedTask():LearnTask|undefined{
 }
 
 export function setAppSettingValue(name: TSettingName, value: any) {
+  if ((name === 'taskList' || name === 'selectedTaskName') && !trainingCommandQueue.isExecutingCommand) {
+    throw new Error(`${name} can only be published from a TrainingCommandQueue command`);
+  }
   const setting = getAppSettingOrFail(name);
   setting.value = value;
 }
 
-export function applyAppSettingsPayload(payload: unknown) {
+function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> {
   if (Array.isArray(payload)) {
     const nextPayload: Partial<Record<TSettingName, any>> = {};
 
@@ -257,16 +268,26 @@ export function applyAppSettingsPayload(payload: unknown) {
           : (item as TsettingsItem).defaultValue;
     }
 
-    applySettingsFromObject(nextPayload as Record<string, any>);
-    return;
+    return normalizeSettingsObject(nextPayload as Record<string, any>);
   }
 
   if (payload && typeof payload === 'object') {
-    applySettingsFromObject(payload as Record<string, any>);
-    return;
+    return normalizeSettingsObject(payload as Record<string, any>);
   }
 
-  applySettingsFromObject({});
+  return normalizeSettingsObject({});
+}
+
+export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
+  const snapshot = settingsObjectFromPayload(payload);
+  await trainingCommandQueue.run('replace-app-settings-payload', async () => {
+    await initSpeechDb();
+    const db = await openSpeechDb();
+    const outcome = await writeSettingsSnapshot(db, snapshot);
+    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+    if (outcome.status === 'not-committed') throw new Error('Settings payload was not committed');
+    publishSettingsSnapshot(snapshot);
+  });
 }
 
 function buildSettingsObjectFromMemory(
@@ -302,46 +323,27 @@ function buildSettingsObjectFromMemory(
 }
 
 export async function loadAppSettingsFromDb() {
-  await initSpeechDb();
-  const db = await openSpeechDb();
-
-  const res = await db.executeSql(
-    `SELECT settings FROM appSettings ORDER BY rowid DESC LIMIT 1;`,
-  );
-
-  if (res[0].rows.length === 0) {
-    applySettingsFromObject({});
-    return;
-  }
-
-  let parsed: Record<string, any> = {};
-  const row = res[0].rows.item(0);
-
-  if (row?.settings) {
-    try {
-      parsed = JSON.parse(row.settings);
-    } catch (e) {
-      parsed = {};
-    }
-  }
-  applyAppSettingsPayload(parsed);
+  await trainingCommandQueue.run('reload-app-settings', async () => {
+    const snapshot = await readPersistedSettingsSnapshot();
+    publishSettingsSnapshot(snapshot);
+  });
 }
 
 export async function saveAppSettingsToDb() {
-  await initSpeechDb();
-  const db = await openSpeechDb();
-
-  const payload = buildSettingsObjectFromMemory();
-  await db.executeSql(`DELETE FROM appSettings;`);
-  await db.executeSql(`INSERT INTO appSettings(settings) VALUES(?);`, [
-    JSON.stringify(payload),
-  ]);
+  await trainingCommandQueue.run('save-app-settings', async () => {
+    await initSpeechDb();
+    const db = await openSpeechDb();
+    const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory());
+    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+    if (outcome.status === 'not-committed') throw new Error('Settings snapshot was not committed');
+  });
 }
 
 const CANCELLED_SETTINGS_TRANSACTION_QUERY = 'SELECT * FROM __cancelled_task_cursor_write__';
 
 export class TaskCursorPersistenceOutcomeUnknownError extends Error {
   readonly originalError: unknown;
+  readonly requiresReconciliation = true;
 
   constructor(originalError: unknown) {
     super('Task cursor persistence committed, but cancellation compensation failed');
@@ -350,11 +352,28 @@ export class TaskCursorPersistenceOutcomeUnknownError extends Error {
   }
 }
 
+export class SettingsSnapshotOutcomeUnknownError extends Error {
+  readonly requiresReconciliation = true;
+  readonly originalError: unknown;
+
+  constructor(originalError: unknown) {
+    super('Settings snapshot transaction outcome is unknown');
+    this.name = 'SettingsSnapshotOutcomeUnknownError';
+    this.originalError = originalError;
+  }
+}
+
+function assertTrainingCommandOwnership(operation: string): void {
+  if (!trainingCommandQueue.isExecutingCommand) {
+    throw new Error(`${operation} must run inside TrainingCommandQueue`);
+  }
+}
+
 async function writeSettingsSnapshot(
   db: SQLiteDatabase,
   payload: Record<TSettingName, any>,
   isCancelled: () => boolean = () => false,
-): Promise<{committed: boolean; cancelled: boolean}> {
+): Promise<PersistenceOutcome> {
   let abortedForCancellation = false;
   const abortForCancellation = (transaction: SQLiteTransaction) => {
     abortedForCancellation = true;
@@ -382,51 +401,102 @@ async function writeSettingsSnapshot(
       });
     });
   } catch (error) {
-    if (abortedForCancellation) return {committed: false, cancelled: true};
-    throw error;
+    if (abortedForCancellation) return {status: 'not-committed', reason: 'cancelled-before-commit'};
+    return {status: 'unknown', error};
   }
 
-  return {committed: true, cancelled: isCancelled()};
+  return {status: 'committed'};
 }
 
 /** Saves a projected task cursor without changing the in-memory settings first. */
 export async function saveTaskCursorProjectionToDb(
   projectedTaskList: LearnTask[],
   isCancelled: () => boolean,
-): Promise<boolean> {
+): Promise<PersistenceOutcome> {
+  assertTrainingCommandOwnership('Task cursor persistence');
   await initSpeechDb();
   const db = await openSpeechDb();
-  if (isCancelled()) return false;
+  if (isCancelled()) return {status: 'not-committed', reason: 'cancelled-before-write'};
 
   const previousTaskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({...task}));
   const projectedPayload = buildSettingsObjectFromMemory(projectedTaskList);
   const result = await writeSettingsSnapshot(db, projectedPayload, isCancelled);
-  if (result.cancelled) {
-    if (result.committed) {
+  if (result.status === 'unknown') return result;
+  if (isCancelled()) {
+    if (result.status === 'committed') {
       // Cancellation raced the native COMMIT callback. Restore the still-current
       // in-memory cursor before returning so the cancelled transition stays old.
       try {
-        await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(previousTaskList));
+        const compensation = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(previousTaskList));
+        if (compensation.status === 'unknown') {
+          throw new TaskCursorPersistenceOutcomeUnknownError(compensation.error);
+        }
+        if (compensation.status === 'committed') return {status: 'not-committed', reason: 'cancelled-and-compensated'};
+        return {status: 'committed'};
       } catch (error) {
+        if (error instanceof TaskCursorPersistenceOutcomeUnknownError) throw error;
         throw new TaskCursorPersistenceOutcomeUnknownError(error);
       }
     }
-    return false;
+    return {status: 'not-committed', reason: 'cancelled-before-commit'};
   }
-  return result.committed;
+  return result;
 }
 
 /** Persists a task/settings projection before exposing it through the in-memory settings store. */
 export async function saveTaskSettingsProjectionToDb(
   taskList: LearnTask[],
   selectedTaskName: string,
-): Promise<boolean> {
+): Promise<PersistenceOutcome> {
+  assertTrainingCommandOwnership('Task settings persistence');
   await initSpeechDb();
   const db = await openSpeechDb();
   const payload = buildSettingsObjectFromMemory(taskList, selectedTaskName);
-  const result = await writeSettingsSnapshot(db, payload);
-  return result.committed;
+  return writeSettingsSnapshot(db, payload);
 }
+
+/** Queue TaskEditor Apply/Save as and publish only the snapshot that committed. */
+export async function commitTaskSettingsProjection(
+  taskList: LearnTask[],
+  selectedTaskName: string,
+): Promise<void> {
+  await trainingCommandQueue.run('task-editor-apply-or-save-as', async () => {
+    const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName);
+    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+    if (outcome.status !== 'committed') throw new Error('Task settings projection was not committed');
+    setAppSettingValue('taskList', taskList);
+    setAppSettingValue('selectedTaskName', selectedTaskName);
+  });
+}
+
+async function readPersistedSettingsSnapshot(): Promise<Record<TSettingName, any>> {
+  await initSpeechDb();
+  const db = await openSpeechDb();
+  const result = await db.executeSql('SELECT settings FROM appSettings ORDER BY rowid DESC LIMIT 1;');
+  if (result[0].rows.length === 0) return normalizeSettingsObject({});
+  const row = result[0].rows.item(0);
+  let parsed: Record<string, any> = {};
+  if (typeof row?.settings === 'string') {
+    try {
+      parsed = JSON.parse(row.settings);
+    } catch (error) {
+      throw new Error(`Persisted app settings are not valid JSON: ${String(error)}`);
+    }
+  }
+  return settingsObjectFromPayload(parsed);
+}
+
+trainingReconciliationCoordinator.configureRecovery(async () => {
+  // This read is deliberately outside TrainingCommandQueue: the active barrier
+  // blocks commands, while reconciliation itself must still reach persistence.
+  const confirmed = await readPersistedSettingsSnapshot();
+  publishSettingsSnapshot(confirmed);
+  return {
+    taskCount: confirmed.taskList.length,
+    selectedTaskName: confirmed.selectedTaskName,
+    source: 'persisted-snapshot',
+  };
+});
 
 export function getSelectedTaskTopics(): string[] {
   const taskList = getAppSettingValue<LearnTask[]>('taskList');
