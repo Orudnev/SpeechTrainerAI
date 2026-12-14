@@ -59,23 +59,23 @@ flowchart LR
   TrainingCommands -->|same shared command admission| Queue
   Queue --> TM
   TM -->|repository port| Repo[Existing settings persistence boundary]
+  TrainingCommands -->|prepare matched task patch| TM
+  TrainingCommands -->|single matched transaction: phrase + result + task patch + receipt| Repo
   Repo --> DB[(appSettings.settings JSON<br/>SQLite transaction)]
   DB --> Repo
-  Repo --> TM
+  Repo -->|newly committed current snapshot| TM
   TM -->|confirmed immutable snapshot| Apply
-  Apply -->|synchronize after task commit| Coordinator[TrainingReconciliationCoordinator]
-  Coordinator --> Adapter[TrainingStateAdapter<br/>single registered adapter]
-  Adapter --> Training
+  Apply -->|normal committed Apply sync| Training
   Training --> Speech[SpeechOrchestrator]
   Speech --> ASR[ASR / TTS services]
 
   Queue -. unknown storage outcome .-> Coordinator
-  Coordinator -. confirmed persisted snapshot before barrier release .-> TM
+  Coordinator[TrainingReconciliationCoordinator] -. recovered persistence snapshot; adopt before barrier release .-> TM
 ```
 
 The diagram shows the intended boundaries. `App.tsx` is currently only a UI composition root: it initializes ASR, registers debug API, renders pages, and saves generic settings when leaving Settings. It does not yet construct TaskManager, TrainingController, use cases, or a controller adapter. Composition must create one shared queue runtime and inject its command admission into all state-changing application commands.
 
-The queue serializes task mutations with cursor, direction, matched, Apply, and external replacement commands. TaskManager receives the active branded command context; it does not call `runTaskTrainingCommand` from inside a command, which would risk nested admission/deadlock. `TrainingReconciliationCoordinator` remains the only recovery owner. Its current API is a persisted-settings read/publish recovery hook; it is not yet a controller synchronization adapter or a committed-sync retry service.
+The queue serializes task mutations with cursor, direction, matched, Apply, and external replacement commands. TaskManager receives the active branded command context; it does not call `runTaskTrainingCommand` from inside a command, which would risk nested admission/deadlock. Normal Apply synchronization is performed directly by `ApplyTaskUseCase` calling `TrainingController` inside the admitted command. `TrainingReconciliationCoordinator` is used only for persistence reconciliation after an unknown outcome. Its current API is a persisted-settings read/publish recovery hook; it is not a controller synchronization adapter or a committed-sync retry service.
 
 ## 5. Apply, Save as, and Reload
 
@@ -92,7 +92,6 @@ sequenceDiagram
   participant Repo as Existing settings repository boundary
   participant DB as SQLite appSettings JSON
   participant RC as TrainingReconciliationCoordinator
-  participant Adapter as TrainingStateAdapter
 
   UI->>UC: execute(immutable prepared projection)
   UC->>Q: enqueue Apply
@@ -115,20 +114,26 @@ sequenceDiagram
     UC-->>UI: not committed
   else committed
     TM-->>UC: new immutable confirmed task snapshot
-    UC->>RC: synchronize committed snapshot
-    RC->>Adapter: synchronize task snapshot with Apply reset policy
-    Adapter->>TC: clear prior phraseUid; use selected task cursor
-    TC-->>Adapter: synchronization result
-    Adapter-->>RC: synchronization result
+    UC->>TC: synchronize confirmed task snapshot (Apply reset policy)
+    TC->>TC: clear prior phraseUid; use selected task cursor
     alt synchronized
       opt training was active and selected task is non-empty
         TC->>SO: start a new speech operation for the selected phrase
       end
       UC-->>UI: committed and synchronized
     else synchronization failed after task commit
-      RC-->>UC: committed task state; training sync requires recovery
-      UC-->>UI: committed, synchronization pending/error
+      TC-->>UC: task is committed; runtime sync failed
+      UC-->>UI: committed; synchronization failure
     end
+  else unknown persistence outcome
+    TM-->>UC: unknown; proposed task snapshot is not published
+    UC-->>Q: propagate requires-reconciliation outcome
+    Q->>RC: establish existing persistence barrier
+    RC->>Repo: read actual persisted settings snapshot
+    Repo-->>RC: recovered snapshot
+    RC->>TM: adopt recovered task snapshot
+    TM-->>RC: adopted before queue resumes
+    RC->>Q: release barrier
   end
   Note over TM,SO: TaskManager never calls TrainingController or SpeechOrchestrator.
 ```
@@ -137,7 +142,7 @@ This follows ADR §5: cancellation is preparation, not the commit point; persist
 
 This is the target contract, not the current Apply behavior: the current TaskEditor resets both cursors when its dropdown selection changes, but ordinary topic/limit edits and Apply can preserve the local task's old cursor values. Apply therefore does not yet consistently meet ADR §5.1; the migration must implement the reset at the confirmed Apply commit boundary.
 
-Storage `unknown` is distinct from a definite rollback. It must not publish the proposed task state. The active command fails with an error marked as requiring reconciliation (or returns the queue-recognized unknown outcome); the existing queue establishes the barrier and the existing coordinator reads the persisted snapshot. The recovered settings must be adopted by TaskManager before the barrier releases. How to recover a *committed task write followed by failed controller synchronization* is not explicit in the ADR and is an open question in Section 14.
+Storage `unknown` is distinct from a definite rollback. It must not publish the proposed task state. The active command fails with an error marked as requiring reconciliation (or returns the queue-recognized unknown outcome); the existing queue establishes the barrier and the existing coordinator reads the persisted snapshot. The recovered settings must be adopted by TaskManager before the barrier releases. This is persistence reconciliation, not the ordinary successful Apply sync path. If persistence is confirmed committed but the subsequent direct TrainingController synchronization fails, the command must report that persistence committed; retry ownership and queue policy remain unresolved because the ADR does not assign them to the coordinator. The current coordinator must not be silently extended to own that retry.
 
 ### Save as sequence
 
@@ -225,7 +230,7 @@ The entries below are active source call sites found by repository-wide search. 
 | `src/db/settings.ts`: `saveTaskSettingsProjectionToDb`, `commitTaskSettingsProjection` | Task list/name projection plus current other settings | Transactionally writes full settings JSON; wrapper publishes after confirmed commit | TaskEditor Apply/Save as persistence operation | Internal repository operation used only by TaskManager within the admitted application command |
 | `src/db/settings.ts`: `saveTaskCursorProjectionToDb` | Projected list, current full settings, cancellation and queue context | Writes full settings snapshot in SQLite transaction; supports cancellation compensation and unknown result | Cursor persistence boundary | Repository call behind TaskManager cursor commit; preserve cancellation/unknown outcome behavior |
 | `src/helpers/getNextItemUid.ts`: `getItemUid`, `GetLearnTaskUid`, `getTaskItemIndex`, `getSelectedTaskTopics` consumers | Selected task/name, cursor, UID list, phrase items | None | Reads active task and resolves current UID/index | Pure selectors consume explicit TaskManager/TrainingController snapshots; remove singleton lookup from `getItemUid` |
-| `src/helpers/getNextItemUid.ts`: `getNextTaskCursor`, `projectTaskCursor`, `advanceTaskCursorIfActive` | Current task/list, direction, cancellation, persistence port and context | Computes proposed cursor; calls queue; on commit publishes through `publishTaskList` | Cursor transition and persistence | TaskManager commits cursor projection; Advance/Matched use case requests it; TrainingController consumes confirmed result. Do not move `phraseUid` here |
+| `src/helpers/getNextItemUid.ts`: `getNextTaskCursor`, `projectTaskCursor`, `advanceTaskCursorIfActive` | Current task/list, direction, cancellation, persistence port and context | Computes proposed cursor; calls queue; on commit publishes through `publishTaskList` | Cursor transition and persistence | TaskManager commits standalone cursor projections for Advance; Matched prepares a task patch for its shared transaction and must not call the standalone transition. TrainingController consumes the confirmed result. Do not move `phraseUid` here |
 | `src/helpers/getNextItemUid.ts`: `CreateTask`, `createTaskItems`, `convertToTaskDisplayItem` | Explicit item inputs for new functions; legacy wrapper uses system time | Pure selected result / presentation row | Task domain selection and preview presentation (with compatibility wrapper retained) | `taskBuilder` remains domain; display conversion remains presentation; no cursor ownership |
 | `src/tasks/taskBuilder.ts`, `taskScoring.ts` | Items, topics, ErrorItems UIDs, limits, direction, explicit `now` | Returns selected items / score | Pure Task Domain | Remains a dependency-free domain capability; TaskManager can delegate projection building |
 | `src/components/TaskEditor.tsx`: settings loader, `calculateTaskEditorTableData`, input handlers | Settings clone, loaded phrases, local selection, ErrorItems UID list, direction | Local task list/draft, preview rows, reset cursor values in draft | UI draft, topic/limit selection, preview | TaskEditor retains draft and rendering; reads confirmed TaskManager snapshot and calls application commands |
@@ -316,7 +321,7 @@ interface TaskManager {
   /** Load/normalize through the existing queued repository path; no partial publication on read failure. */
   load(context: CommandContext): Promise<ConfirmedTaskSnapshot>;
 
-  /** Pure preparation from current confirmed ErrorItems state plus explicit phrases/direction/time. */
+  /** Side-effect-free manager convenience; snapshots ErrorItems UIDs before calling the pure builder. */
   prepareProjection(input: {
     draft: TaskDraft;
     items: readonly SpItem[];
@@ -353,19 +358,35 @@ interface TaskManager {
 }
 ```
 
+`prepareProjection()` is side-effect-free, but it is not a pure function in the strict sense because it reads TaskManager's current confirmed ErrorItems task. It must copy those UIDs and then call the pure domain `buildTaskItems()` with every input explicit: phrase items, selected topics, copied `errorItemUids`, limits, `isReverse`, and `now`. `buildTaskItems()` must not read TaskManager, Settings Store, global settings, or ErrorItems implicitly. Identical explicit inputs yield the same projection; preparation neither mutates state nor persists.
+
+### Matched task-state participation (API intentionally unresolved)
+
+ADR §8 requires one matched operation's phrase change, result record, cursor transition, required ErrorItems change, and operation receipt to commit atomically. The standalone `advanceCursor()` and `addErrorItem()` calls above are for independent task commands only. A Matched use case must never call either as a separate write for effects belonging to one matched operation.
+
+The required boundary is:
+
+1. Inside the already-admitted matched command, obtain the current confirmed task snapshot and ask TaskManager for an immutable **prepared task patch**. It contains only the proposed cursor and any legacy ErrorItems task change required by current policy; preparation has no persistence or publication side effect.
+2. The matched application use case passes that patch to the existing shared persistence transaction alongside phrase statistics, result, and receipt effects. One transaction commits all persistent effects. TaskManager does not open a nested transaction or act as a transaction coordinator.
+3. Only after the repository confirms a newly committed operation does TaskManager adopt/publish the resulting current confirmed task snapshot. Publication is part of the post-commit path and copies/isolate data before notifying subscribers.
+4. On an unknown transaction outcome, TaskManager does not publish the candidate. The queue establishes its existing barrier; the existing reconciliation owner recovers the persisted state and TaskManager adopts the recovered task snapshot before the barrier is released.
+5. On duplicate delivery, return the previously committed operation result without applying effects again. Do not publish a historical snapshot from the earlier operation: TaskManager retains the latest confirmed state. The exact signal distinguishing new commit from duplicate and the receipt lookup contract are deferred to Stage 8.
+
+The precise `prepareMatchedTaskPatch` / post-commit adoption signatures cannot be finalized before Stage 8 defines matched operation and repository contracts. This is an explicit API gap, not permission to use the standalone cursor/ErrorItems methods. Stage 8 must preserve atomicity across all five effect categories, publish only the new current committed state, suppress historical publication on duplicates, and route unknown outcomes through the existing single queue/coordinator. Do not define matched receipt fields or database schema here.
+
 ### API notes
 
 | Operation | Timing / queue | Confirmed-state boundary and failure behavior |
 |---|---|---|
 | `getSnapshot`, subscription | Synchronous, no queue | Returns a stable immutable snapshot. Notifications occur only after commit/recovery; listener is a notification, snapshot is source of truth |
 | `load` | Async; invoke inside existing queue for ordered startup/external refresh | Publish only after read and normalization succeed. Read failure leaves prior snapshot intact; on first load return an error/no snapshot |
-| `prepareProjection` | Synchronous and pure; no queue required | Reads a copied confirmed ErrorItems UID list and explicit inputs. It does not mutate TaskManager or persist. Projection records `baseRevision` |
+| `prepareProjection` | Synchronous, side-effect-free convenience; no queue required | Reads/copies confirmed ErrorItems UIDs, then calls pure `buildTaskItems()` with explicit inputs. No mutation or persistence; projection records `baseRevision` |
 | `commitProjection` | Async inside the already-admitted Apply queue command | Validate base revision/target, persist task projection + selected name, reset both applied cursors, then publish. Definite rollback leaves snapshot unchanged; unknown result does not publish and requires the shared recovery barrier |
 | `saveAs` | Async inside the shared Save as command | Validate name; persist new task with cursors `0`; publish only after commit. Duplicate name is definite failure. Activation policy is an explicit input until decided |
 | Existing task update via `commitProjection` | Async inside the already-admitted Apply queue command | Updates config and generated UIDs together, resets both cursors per ADR Apply, and publishes only after commit; avoids config/UID drift |
 | `deleteTask` | Async in a task-mutation queue command | Missing task and unresolved selected fallback are definite failures. Never delete the last task silently. Deleting active task requires a valid replacement and an application-level training synchronization policy |
-| `advanceCursor` | Async in the same queue as Apply/matched/direction | Compare expected revision/cursor, persist projection, then publish. A stale expectation is a conflict, definite failure preserves old snapshot; unknown uses the existing barrier/reconciliation |
-| `addErrorItem` | Async in the shared queue; when part of matched it must join matched atomic persistence rather than run as a second write | Compatibility only. Preserve current append/oldest-eviction semantics, including current duplicate behavior. Definite rollback preserves snapshot; unknown invokes shared recovery |
+| `advanceCursor` | Async in the same queue as Apply/direction and standalone cursor commands | Compare expected revision/cursor, persist projection, then publish. Not valid as an independent write inside matched; matched uses the deferred prepared task patch. A stale expectation is a conflict; unknown uses existing reconciliation |
+| `addErrorItem` | Async in the shared queue for a standalone compatibility command | Preserve current append/oldest-eviction semantics, including current duplicate behavior. Not valid as a separate write inside matched; matched includes its prepared legacy patch in the shared transaction |
 
 `PersistenceResult` is shown as a conceptual domain-facing result. The current adapter sometimes throws typed errors instead (`SettingsSnapshotOutcomeUnknownError`) and `TrainingCommandRuntime` recognizes `{status:'unknown'}` or an error with `requiresReconciliation`. The implementation must adapt to those existing conventions; it must not create another barrier or a second retry owner.
 
@@ -377,20 +398,20 @@ The interface deliberately omits separate public `updateTask()`, `selectTask()`,
 
 | Operation | TaskEditor | Application use case | TaskManager / repository | TrainingController |
 |---|---|---|---|---|
-| Apply | Validate UI fields; build/freeze projection; show result | Own FIFO admission, capture/suspend training, call manager commit, then synchronize confirmed snapshot; restore prior runtime state after definite persistence failure | Validate revision/target; persist list/name/cursors atomically in existing settings transaction; publish confirmed snapshot only after commit | Own prior phrase/phase/active snapshot; cancel speech via its injected speech port; sync to first selected-direction UID after commit; restore old phrase with new speech session on failed write |
+| Apply | Validate UI fields; build/freeze projection; show result | Own FIFO admission, capture/suspend training, call manager commit, then pass a known committed snapshot directly to TrainingController; restore prior runtime state after definite persistence failure | Validate revision/target; persist list/name/cursors atomically in existing settings transaction; publish confirmed snapshot only after commit | Own prior phrase/phase/active snapshot; cancel speech via its injected speech port; sync from the confirmed snapshot after commit; restore old phrase with new speech session on definite failed write |
 | Save as | Validate uniqueness feedback and keep draft on failure | Admit one task command; apply explicitly decided selected-task policy; coordinate controller if policy changes current active task | Create task with `itemUids` from prepared projection and both cursors zero; persist then publish | No direct manager call. Synchronize only under an agreed activation policy/use case |
 | Reload | Discard editor draft and rebuild controls/preview | No cross-component Apply command | Supply latest confirmed snapshot; external DB refresh uses existing shared queued load/replacement path | No call and no state transition |
 
-Apply must not be implemented as `TaskManager.apply()` that directly controls training. `ApplyTaskUseCase` is the boundary that calls both owners, with cancellation delegated through TrainingController to SpeechOrchestrator. A committed task snapshot is not by itself proof that controller synchronization completed.
+Apply must not be implemented as `TaskManager.apply()` that directly controls training. `ApplyTaskUseCase` is the boundary that calls both owners, with cancellation delegated through TrainingController to SpeechOrchestrator. On a normal known commit it passes the confirmed snapshot directly to TrainingController; the coordinator is not in this path. A committed task snapshot is not by itself proof that controller synchronization completed.
 
 ## 10. Cursor and TrainingController contract
 
 1. `indf` and `indr` are stored on each task in the existing settings JSON. They are independent positions; reverse mode reads `indr`, forward reads `indf`.
 2. `itemUids` is not reversed to train in reverse direction. Direction selects the cursor and phrase transformation is handled in the training/presentation path.
 3. TrainingController owns runtime `phraseUid`, phrase resolution, phase, activity, and navigation intent. TaskManager owns confirmed stored cursor values only.
-4. Pure arithmetic may calculate a proposed next cursor (`getNextTaskCursor`); the current call site is `advanceTaskCursorIfActive`. The future command is initiated by TrainingController/Advance or Matched use case and serialized by the single shared queue.
-5. TaskManager/repository persists the projected task cursor. Memory publication follows confirmed persistence. No method returns a new `phraseUid` or starts speech.
-6. After confirmation, the application command/coordinator passes the confirmed task snapshot to TrainingController. It resolves the UID into runtime phrase state. Cursor persistence failure leaves both the manager snapshot and controller phrase unchanged; unknown outcome holds the existing queue barrier until the persisted snapshot is recovered.
+4. Pure arithmetic may calculate a proposed next cursor (`getNextTaskCursor`). The standalone Advance command uses TaskManager's cursor commit. Matched calculates/prepares the cursor patch without persistence and includes it in the matched transaction; it must not call the standalone `advanceCursor()` method.
+5. TaskManager publishes a standalone cursor projection only after its persistence succeeds. For Matched, the shared matched transaction persists the patch and TaskManager adopts/publishes only its newly committed task snapshot afterward. No method returns a new `phraseUid` or starts speech.
+6. After a normal confirmed cursor command, its owning application command passes the confirmed task snapshot to TrainingController, which resolves the UID into runtime phrase state. ApplyTaskUseCase directly passes its committed snapshot to TrainingController. The coordinator is reserved for unknown persistence outcomes. Cursor persistence failure leaves both the manager snapshot and controller phrase unchanged; unknown outcome holds the existing queue barrier until the persisted snapshot is recovered and adopted by TaskManager.
 7. Apply is the explicit reset case: after commit, both cursor values for the applied task are `0`, and the old phrase UID is cleared. Direction change selects the other stored cursor without changing task list order, per ADR §7.
 8. TaskManager must not duplicate cursor ownership by keeping a separate mutable cursor copy outside its confirmed task snapshot.
 
@@ -401,7 +422,7 @@ Current code already has pure `getNextTaskCursor`/`projectTaskCursor` and a queu
 - Current authoritative state is the regular `LearnTask` entry named `ErrorItems`, stored in `AppSettings.taskList`; its `itemUids`, `plannedDayItemCount`, topics, and cursors use the same JSON/task model.
 - `TaskEditor.addItemToErrorTask()` currently creates it with limit `10`, appends the UID, and removes the oldest UID if the append exceeds the limit. It does not deduplicate UIDs or remove them on later success. Do not silently change these rules.
 - `SpeechTrainerPhrase.handleMatched()` currently calls this function only on its reset-streak/error branch and awaits it, but the update is a separate queued settings write after result and cursor work. It is not in the same atomic matched transaction today.
-- Move the operation out of the React module. The TaskManager may expose the legacy append/cap mutation for compatible standalone callers. A matched use case must instead include the task patch in the same matched persistence boundary required by ADR §8; it must not perform an independent second commit for that same matched event.
+- Move the operation out of the React module. The TaskManager may expose the legacy append/cap mutation for compatible standalone callers. A matched use case must instead ask TaskManager to prepare the required task patch without writing, then include it in the same matched persistence transaction as phrase change, result, cursor, and receipt. TaskManager publishes the current task snapshot only after a newly committed transaction. It does not publish an older snapshot when a duplicate delivery returns a historical receipt.
 - Do not add a new deduplication layer, error table, result policy, or persistence format. The builder only receives explicit ErrorItems UIDs and does not discover a global task list.
 - Preserve `ErrorItemsTask`/`ErrorItemsTaskTopic` compatibility exports temporarily until all consumers (including debug and UI imports) are migrated.
 
@@ -420,9 +441,9 @@ The design document suggests an idempotent, deduplicating `addErrorItem`. That s
 
 ### Unknown outcomes and FIFO
 
-`createTrainingCommandRuntime()` owns command order and contexts. When a command returns `{status:'unknown'}` or throws an error marked `requiresReconciliation`, the runtime establishes a barrier. The coordinator owns the pending recovery attempt and persisted settings reread; the queue remains blocked until its release callback. Recovery uses generation tokens and `publishRecoveredSnapshot()` rejects stale generations. There is one runtime instance created in `settings.ts` and exported through application functions; use it rather than constructing another queue/coordinator pair.
+`createTrainingCommandRuntime()` owns command order and contexts. When a command returns `{status:'unknown'}` or throws an error marked `requiresReconciliation`, the runtime establishes a barrier. The coordinator owns the pending persistence recovery attempt and persisted settings reread; the queue remains blocked until its release callback. Recovery uses generation tokens and `publishRecoveredSnapshot()` rejects stale generations. There is one runtime instance created in `settings.ts` and exported through application functions; use it rather than constructing another queue/coordinator pair. Normal Apply synchronization and known-commit controller-sync errors do not go through this persistence-reconciliation path.
 
-Today the recovery publisher writes the recovered snapshot into the settings singleton. There is no TaskManager instance or subscription to update yet. During migration the repository/recovery callback must publish/adopt the recovered TaskManager snapshot before releasing the barrier. Recovery must not replay task mutations or publish the uncertain candidate as committed.
+Today the recovery publisher writes the recovered snapshot into the settings singleton. There is no TaskManager instance or subscription to update yet. During migration the repository/recovery callback must publish/adopt the recovered TaskManager snapshot before releasing the barrier. Recovery must not replay task mutations or publish the uncertain candidate as committed. For a matched transaction, how this existing reconciliation read also determines the operation's receipt/outcome is a Stage 8 contract gap; the design must extend the existing recovery path if required, without defining another owner or receipt schema here.
 
 FIFO prevents competing in-process full-settings writers from interleaving while queued. Task settings projection writes preserve unrelated setting values by constructing the full payload at command execution time. The serialized JSON and existing transaction remain unchanged. This is not a cross-device revision/merge protocol.
 
@@ -439,7 +460,7 @@ Phrase/result tables and `saveResult()` are not TaskManager persistence. Their a
 
 1. **Contract and characterization:** agree identity/SaveAs/delete/reconciliation decisions; preserve current JSON DTO and current builder behavior. Keep cursor and queue tests as characterization.
 2. **Task snapshot repository seam:** make one persistence adapter responsible for normalized task snapshots using existing settings transaction and queue context. Include immutable copies and recovery publication. No new queue or table.
-3. **TaskManager:** implement load, snapshot/subscription, prepare projection, apply commit, task create/update/delete, cursor persistence, and ErrorItems compatibility. All writes require the active shared command context; publish after commit only.
+3. **TaskManager:** implement load, snapshot/subscription, side-effect-free projection preparation, apply commit, task create/update/delete, standalone cursor persistence, and ErrorItems compatibility. All writes require the active shared command context; publish after commit only. Leave a matched task-patch preparation/publication seam for Stage 8; never compose matched effects by calling standalone cursor/ErrorItems writes.
 4. **TaskEditor:** keep draft in UI; replace settings reads/writes with TaskManager snapshot and application commands. Apply goes through ApplyTaskUseCase; Save as uses the agreed selection policy; Reload reconstructs draft from confirmed snapshot. Remove stale closure use and TaskEditor-owned persistence during this migration step.
 5. **Training and cursor consumers:** move runtime phraseUid/navigation to TrainingController. Advance/Matched use cases request TaskManager cursor projection through the same FIFO. Score becomes read-only snapshot consumer. Remove global `getItemUid`/`getSelectedTaskTopics` call sites only after search verifies no consumers.
 6. **ErrorItems and cloud:** move ErrorItems compatibility operation out of TaskEditor. Ensure matched ErrorItems changes share the ADR matched transaction when current policy requires them. Route external task snapshot replacement through the shared command path and TaskManager publisher; keep phrase-row sync responsibilities distinct.
@@ -451,8 +472,8 @@ Phrase/result tables and `saveResult()` are not TaskManager persistence. Their a
 2. **Delete fallback:** there is no current delete API or ADR rule for deleting the selected/last task. Define required replacement selection and whether deleting the final task is prohibited.
 3. **Task identity:** persisted identity is `name`, but normalization does not reject duplicate names from imported settings. Decide whether manager load rejects/repairs duplicates, and whether a stable ID warrants a separately approved persisted-format migration.
 4. **Revision scope:** current revision is process-local and shared with task/direction confirmation. Decide whether in-process monotonic revision suffices for stale projections or whether an external/cloud version is needed; do not imply distributed conflict detection from this counter.
-5. **Committed task, failed training sync:** ADR requires confirmed snapshots and idempotent sync, but current coordinator only recovers uncertain persisted settings. The technical design adds a controller adapter and committed-sync-pending retry behavior. Approve whether that is owned by the same coordinator before implementation; do not add a second reconciler.
-6. **Matched ErrorItems atomicity:** ADR §8 says required ErrorItems effects belong in the matched transaction; ADR §9 forbids a separate dedup subsystem. The technical design proposes idempotent ErrorItems deduplication, which conflicts with §9. Preserve legacy behavior while deciding the matched transaction patch contract; no dedup policy is proposed here.
+5. **Committed task, failed training sync:** normal Apply sync is a direct ApplyTaskUseCase → TrainingController call, not coordinator work. ADR requires confirmed snapshots and idempotent sync but does not assign retry ownership after persistence is known committed and controller sync fails. Keep owner/policy unresolved; the persistence coordinator must not be assigned this responsibility by assumption.
+6. **Matched task patch and duplicate publication:** ADR §8 requires atomic phrase/result/cursor/required ErrorItems/receipt persistence. TaskManager must prepare the task patch without writing, participate through the same transaction boundary, and publish only a newly committed current snapshot. Stage 8 must determine the exact prepared-patch and post-commit API and how the existing reconciliation path recovers operation status without defining a second recovery owner here. No receipt fields/schema or dedup policy are proposed here; ADR §9's ErrorItems constraint remains authoritative.
 7. **Cloud replacement policy:** current settings restore replaces the full normalized payload after phrase rows are synced separately. Decide how a cloud change to the active task/cursors maps to Apply/reset/preserve behavior. Keep the existing shared queue and storage format.
 8. **Generic full-settings flush:** determine how App's `saveAppSettingsToDb()` and cloud backup coexist with a sole TaskManager publisher so unrelated settings remain safe without allowing stale task snapshots to overwrite confirmed manager state.
 9. **Normalization constraints:** current normalizer validates task name/UID/cursor field types but does not validate numeric limits or cursor bounds against `itemUids`. Decide whether TaskManager preserves this behavior or rejects invalid projections; do not silently clamp/reset existing cursor data outside ADR Apply semantics.
@@ -463,7 +484,7 @@ Phrase/result tables and `saveResult()` are not TaskManager persistence. Their a
 - `TaskTrainingImplementationAudit.md` says the ADR and queue/coordinator are absent and that cursor failure still advances memory. The current repository contains the ADR and runtime, and the current cursor helper publishes only after successful persistence. Current source and ADR take precedence.
 - `TaskTrainingArchitectureDesign.md` proposes extending the `result` table for matched receipts in parts of its later text/open questions. ADR §8 chooses a separate `matched_operation` table and defers its schema. The ADR choice wins; this Stage 3.2 contract does not change either schema.
 - The design proposes ErrorItems idempotent deduplication; ADR §9 rejects a separate deduplication subsystem. No deduplication is specified here.
-- The design describes `synchronizeCommitted`/adapter retry for post-commit sync failure; the implemented coordinator currently handles persistence reconciliation only. ADR requires idempotent confirmed snapshot sync but does not fully specify committed-sync retry ownership. This remains open as above.
+- The design describes coordinator/adapter synchronization for committed snapshots and post-commit retry. Normal Apply sync is assigned to ApplyTaskUseCase → TrainingController in this refinement; the implemented coordinator remains persistence-reconciliation-only. Retry ownership after a known commit and failed controller sync remains open.
 
 ## 15. Verification checklist
 
@@ -471,7 +492,9 @@ Phrase/result tables and `saveResult()` are not TaskManager persistence. Their a
 - [x] No TrainingController-owned state (`phraseUid`, phase, active status, speech lifecycle) is assigned to TaskManager.
 - [x] TaskManager has no React, TaskEditor, SpeechTrainerPhrase, TTS, ASR, or SpeechOrchestrator dependency in the proposed graph.
 - [x] The proposal uses the existing TrainingCommandQueue and TrainingReconciliationCoordinator; it introduces no queue, mutex, barrier, or retry owner.
-- [x] Apply, Save as, and Reload responsibilities and failure boundaries are distinguished. Save as selection is explicitly unresolved rather than assumed.
+- [x] Apply's normal direct TrainingController synchronization is distinct from unknown-outcome persistence reconciliation. Save as selection is explicitly unresolved rather than assumed.
+- [x] Matched task cursor/ErrorItems effects are prepared for one shared transaction; standalone writes are excluded from matched flow; exact Stage 8 API and receipt handling remain unresolved.
+- [x] `buildTaskItems()` remains a strict pure function with explicit ErrorItems UIDs/time; TaskManager preparation is described as side-effect-free, not strictly pure.
 - [x] Diagrams distinguish storage commit from training synchronization and show speech cancellation outside TaskManager.
 - [x] No production code, tests, Settings Store schema, queue, coordinator, or persistence format was modified for this analysis.
 
