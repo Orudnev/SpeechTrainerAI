@@ -24,10 +24,14 @@ export function Settings() {
     const [, setSettingsVersion] = useState(0);
     const [commandStage, setCommandStage] = useState<'idle' | 'processing'>('idle');
     const [asrModelType, setAsrModelType] = useState(getAppSettingValue<string>('asrModelType'));
+    const [openAiApiKeyDraft, setOpenAiApiKeyDraft] = useState(getAppSettingValue<string>('openAiApiKey'));
+    const [rowsCloudDataSourceDraft, setRowsCloudDataSourceDraft] = useState(getAppSettingValue<string>('rowsCloudDataSource'));
     useEffect(() => {
         async function load() {
             await initSpeechDb();
             await loadAppSettingsFromDb();
+            setOpenAiApiKeyDraft(getAppSettingValue<string>('openAiApiKey'));
+            setRowsCloudDataSourceDraft(getAppSettingValue<string>('rowsCloudDataSource'));
             setHasData(true);
             setSettingsVersion(prev => prev + 1);
         }
@@ -37,8 +41,6 @@ export function Settings() {
 
     const reverseMode = getAppSettingValue<boolean>('reverseMode');
     const fullAccess = getAppSettingValue<boolean>('fullAccess');
-    const openAiApiKey = getAppSettingValue<string>('openAiApiKey');
-    const rowsCloudDataSource = getAppSettingValue<string>('rowsCloudDataSource');
 
     return (
         <View style={[styles.settingsRoot, { width: screenSize.width }]}>
@@ -83,11 +85,12 @@ export function Settings() {
                                 <Text style={styles.sectionTitle}>OpenAI API key</Text>
                                 <TextInput
                                     mode="outlined"
-                                    value={openAiApiKey}
+                                    value={openAiApiKeyDraft}
                                     onChangeText={text => {
-                                        void setAppSettingValue('openAiApiKey', text).then(() => {
-                                            setSettingsVersion(prev => prev + 1);
-                                        }).catch(error => console.warn('Failed to update API key setting', error));
+                                        setOpenAiApiKeyDraft(text);
+                                        void setAppSettingValue('openAiApiKey', text).catch(error => {
+                                            console.warn('Failed to update API key setting', error);
+                                        });
                                     }}
                                     placeholder="sk-..."
                                     autoCapitalize="none"
@@ -113,11 +116,12 @@ export function Settings() {
                                 <Text style={styles.sectionTitle}>rowsCloudDataSource</Text>
                                 <TextInput
                                     mode="outlined"
-                                    value={rowsCloudDataSource}
+                                    value={rowsCloudDataSourceDraft}
                                     onChangeText={text => {
-                                        void setAppSettingValue('rowsCloudDataSource', text).then(() => {
-                                            setSettingsVersion(prev => prev + 1);
-                                        }).catch(error => console.warn('Failed to update cloud source setting', error));
+                                        setRowsCloudDataSourceDraft(text);
+                                        void setAppSettingValue('rowsCloudDataSource', text).catch(error => {
+                                            console.warn('Failed to update cloud source setting', error);
+                                        });
                                     }}
                                     placeholder="https://example.com/source.json"
                                 />
