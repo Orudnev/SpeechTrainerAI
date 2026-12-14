@@ -103,8 +103,8 @@ Responsibilities:
 - Coordinating training navigation against the shared active-task values.
 - Applying direction-dependent training behavior through the direction application contract.
 - Coordinating cancellation of the current speech operation.
-- Restoring training state after an unsuccessful Apply operation.
-- Ensuring that stale asynchronous events cannot modify the current training session.
+- Performing required training operations after confirmed Apply state is published.
+- Processing late speech events through the existing ASR routing/comparison behavior; Apply adds no special invalidation policy.
 
 `TrainingController` must not:
 
@@ -176,7 +176,7 @@ It must not become the owner of task cursors or duplicate TrainingController's l
 
 It is responsible for dependency construction, dependency injection, and connecting the application components.
 
-`AppContext` is the single storage location for application state used by more than one component. It provides a consistent read view and controlled publication through application-level operations. It is not a business service: it must not build tasks, persist data, perform navigation decisions, or manage speech lifecycle. Shared-state consumers must not receive arbitrary setters. The current `AppContext` contains only `currPage`; expanding it to hold the shared state described in §4.1 is a target architecture, not current behavior.
+`AppContext` is the single storage location for application state used by more than one component. It provides a consistent read view and one atomic publication for each coordinated state transition. It is not a business service: it must not build tasks, persist data, perform navigation decisions, or manage speech lifecycle. Component ownership defines who performs business operations; no additional per-field access-control architecture is required. The current `AppContext` contains only `currPage`; expanding it to hold the shared state described in §4.1 is a target architecture, not current behavior.
 
 ### 3.9 TrainerActions
 
@@ -217,7 +217,7 @@ The current source inventory identifies the following multi-consumer state for t
 
 `matched` is not currently an independent multi-component state value: matched-word/comparison data is held by `SpeechTrainerPhrase` and its `SpeechCompareEngine`. Treat matched as an operation/result unless multiple consumers are later identified. `synonyms` currently have one comparison-engine consumer. TTS readiness, phrase rows, phrase index, comparison buffers, current word, display counters, and editor draft are currently local to one component or service and are not added to shared state without a demonstrated multi-consumer need. This is a code inventory, not a claim that these values already reside in AppContext.
 
-AppContext exposes read-only values/selectors. TaskManager supplies confirmed task/cursor values after persistence; TrainingController resolves the shared phrase identity through its navigation operations; for Apply, the application use case publishes their combined transition into AppContext. The direction application operation persists `reverseMode` and coordinates lifecycle effects. Keep all domain operations outside the context provider. Do not expose arbitrary setters.
+AppContext is the shared state store and read view. TaskManager owns task/cursor operations and persistence; TrainingController owns navigation/training operations; application use cases coordinate transitions. A transition that changes multiple shared values publishes the consistent set atomically (for Apply: active task, both applied cursors, and phrase identity; include `reverseMode` only if that transition changes it). Do not turn AppContext into a business service. No concrete publication method or additional per-field access restriction is prescribed.
 
 ### 4.2 Confirmed Task Snapshot
 
@@ -237,7 +237,7 @@ Repeated publication of the same confirmed shared state must not create an addit
 
 This does not make speech side effects idempotent. Starting TTS/ASR is a separate effect; do not assume repeating speech startup is harmless because AppContext already contains the same task.
 
-TrainingController/application operations must reject stale commands or speech events whose task revision or operation identity is older than the current shared state.
+Application operations reject stale commands under their owner contracts. Speech events use the existing ASR routing and handler behavior; do not add an Apply-specific task-revision/generation filter. A late event may be processed by the ordinary comparison flow against the current phrase.
 
 Any retry of speech lifecycle effects requires separate operation identity/status semantics.
 
@@ -245,7 +245,7 @@ Any retry of speech lifecycle effects requires separate operation identity/statu
 
 Multiple Apply operations must be serialized in FIFO order through persistence and publication of the new shared state.
 
-A later Apply must not overtake an earlier Apply whose application-level result has not yet been returned. Post-publication speech failure does not undo the published task state; its FIFO effect is described in §10 and remains an explicit command-boundary question.
+A later Apply must not overtake an earlier Apply whose application-level result has not yet been returned. A post-publication speech failure does not undo the published task state. Entering TaskEditor clears queued training commands; it does not require stopping an already-running TTS operation.
 
 ---
 
@@ -259,14 +259,11 @@ For confirmed transitions, the operation must keep persisted task state and the 
 
 The operation follows this sequence:
 
-1. Prepare and validate the task draft.
-2. Cancel the current speech operation.
-3. Persist the new task state through TaskManager.
-4. Obtain the confirmed task projection from TaskManager, with both applied cursors set to `0`.
-5. Have TrainingController resolve the selected phrase identity from that confirmed projection and current direction.
-6. Publish the confirmed task projection and resulting shared `phraseUid` together to AppContext as one coordinated state transition. AppContext remains the single store; no task snapshot is copied into TrainingController.
-7. Continue training using the newly published shared state.
-8. Start the next speech operation when the existing readiness conditions are met.
+1. Prepare and validate the task draft without changing confirmed shared state.
+2. Persist the new task state through TaskManager.
+3. Wait for the persistence operation to return success to the caller.
+4. Publish the confirmed task projection, both applied cursors set to `0`, and resulting shared phrase identity together to AppContext as one atomic transition. Include `reverseMode` only if it is part of this transition. AppContext remains the single store; no task snapshot is copied into TrainingController.
+5. After publication, perform the required TrainingController and speech operations using the newly published shared state.
 
 After a successful Apply:
 
@@ -277,38 +274,29 @@ After a successful Apply:
 
 ### 5.2 Persistence Failure
 
-Any error before the new confirmed Apply state is published to AppContext makes the Apply application operation unsuccessful, including an error returned after SQLite may have committed or while processing the persistence result. In that case:
+Any error from persistence before successful return makes the Apply application operation unsuccessful, including an error returned after SQLite may have committed. In that case:
 
 - Do not publish candidate task B; AppContext retains the previously confirmed task A, phrase UID, and both cursors.
 - Notify the user that Apply failed.
-- TrainingController retains/restores the prior runtime state.
-- The cancelled speech session must not be resumed.
-- If training was active before Apply, a new speech operation must be started for the previously active phrase.
-- If the old speech operation had already been cancelled, start a new operation for the previous phrase when required; never revive the old operation.
+- No Apply-specific training or speech operation has yet run; leave the prior training runtime untouched.
 
 For an unknown Apply persistence outcome, the application does not attempt to determine whether this Apply's SQLite `COMMIT` occurred. It does not require an Apply-specific operation ID, receipt, or durable proof; it does not publish the candidate or feed the Apply error into recovery in a way that adopts an uncertain candidate over AppContext A.
 
 The Apply error must be handled inside its already-admitted queue execution so the shared runtime does not receive `{status:'unknown'}` or a `requiresReconciliation` error for this Apply and start generic recovery publication.
 
-This is an application-state policy, not a claim that SQLite rolled back. SQLite may contain B if `COMMIT` occurred but its result was lost. No compensating write is introduced. AppContext remains on A while the database may contain B; this divergence is an explicit limitation until a separate persistence policy is decided.
-
-Late events from the cancelled operation must not affect the restored training session.
-
-Logical cancellation invalidates the speech-operation identity immediately for all training-state mutations. Physical ASR drain/native cleanup may complete later. A draining ASR session is not authorization for its events to update AppContext or current training state.
+This is an application-state policy, not a claim that SQLite rolled back. SQLite may contain B if `COMMIT` occurred but its result was lost. No compensating write is introduced. AppContext remains on A; a later full-settings write formed from A may persist A over physical B. That is expected because the latest application-confirmed state has priority. No special write barrier or protection is introduced for this case.
 
 ### 5.3 Cancellation and Commit Boundary
 
-Cancelling the current speech operation is a preparation step, not the commit point of Apply.
-
-The new task state becomes confirmed in AppContext only after persistence success is received and publication completes.
+The new task state becomes confirmed in AppContext only after persistence returns success and the combined state is atomically published. Apply does not cancel or restart speech before this boundary.
 
 An uncertain result before AppContext publication follows §5.2, even if SQLite may have committed. The application treats the Apply as failed and keeps A; it does not claim a physical database rollback.
 
 ### 5.4 Post-Publication Action Failure
 
-Once B is persisted successfully and published to AppContext as the new confirmed shared state, a later failure does not roll B back to A. Examples include resolving/preparing the current phrase or starting the next speech operation. These are post-publication runtime side effects, not persistence failures.
+Once B is persisted successfully and published to AppContext as the new confirmed shared state, a later failure does not roll B back to A or make persistence unsuccessful. Speech/TTS errors are handled by the existing speech-operation architecture; they are not Apply-specific recovery cases.
 
-All components continue reading the same AppContext values; no component may proceed from a private stale copy of A. Report the later-action error separately. Do not invent automatic speech restart or a retry API. If the error leaves training unable to proceed, its user-facing resolution and the FIFO policy for subsequent commands remain open; it is not sent to `TrainingReconciliationCoordinator` as an unknown persistence result.
+All components continue reading the same AppContext values. Do not add an Apply rollback or special automatic retry/restore mechanism. When the user activates TaskEditor, queued training commands are cleared; an already-running TTS operation may complete naturally, but its old chain must not start an obsolete next stage such as ASR for the old phrase.
 
 ### 5.5 Application Startup and Training Activation
 
@@ -316,9 +304,9 @@ On startup, load and normalize the persisted confirmed settings/task state, then
 
 After process restart, the previous process's ASR/TTS operation is not resumed. When those existing readiness conditions hold, the application starts a new speech operation with a new runtime/session identity. Do not model startup as waiting for a Start button or assert a dedicated `isTrainingActive` flag; neither exists in the current code.
 
-### 5.6 Post-Publication Speech Event Validity
+### 5.6 Late ASR Events
 
-On cancellation or supersession, the operation identity becomes invalid for state changes immediately, even if the associated native ASR session remains in a physical `draining` or cleanup phase. The controller/event boundary must reject final, partial, and error events from that invalid operation. This is a target requirement; the current `AsrSessionRegistry` can accept final/error events while a session is `draining` and does not alone meet it.
+An ASR event arriving after a task transition may be processed by the ordinary recognition and comparison flow against the current phrase. Apply does not introduce special event filtering or immediate logical invalidation. A mismatching answer is treated as a non-match; an accidental match is permitted by this decision. Do not claim that `AsrSessionRegistry` itself filters every late event: it accepts final/error events while a session is draining, while downstream handling applies its existing checks.
 
 ---
 
@@ -523,10 +511,12 @@ Responsibilities:
 - Preventing subsequent conflicting commands from executing while the barrier is active.
 - Waiting for reconciliation confirmation.
 - Resuming FIFO execution when the barrier is successfully released.
+- Clearing waiting training commands when TaskEditor becomes active. This does not cancel an already-running TTS operation; its current TTS may finish, while its continuation must not start obsolete later stages (such as ASR for the old phrase).
 
 `TrainingCommandQueue` must not implement reconciliation business logic.
 
 It is a command execution and serialization mechanism, not a recovery coordinator.
+Clearing queued commands is distinct from cancelling a running operation. Do not add a second FIFO or require forced termination of in-flight TTS for this page transition.
 
 ### 10.2 TrainingReconciliationCoordinator
 
@@ -620,7 +610,7 @@ Implementation stages must include tests for the relevant contracts, particularl
 - Matched-operation atomicity and duplicate delivery.
 - FIFO execution and barrier behavior.
 - Reconciliation and recovery.
-- Speech-operation cancellation and stale-event filtering.
+- Speech-operation lifecycle and existing ASR event routing; do not add an Apply-specific late-event filter.
 
 Tests must verify both persistent state and in-memory state where the operation affects both.
 
