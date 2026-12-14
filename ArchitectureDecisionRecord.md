@@ -39,7 +39,7 @@ The target architecture must:
 4. Coordinate cross-component operations through explicit application-level use cases.
 5. Ensure that persistence success is the prerequisite for committing state transitions.
 6. Preserve the previous confirmed application state when an operation fails before a new state is published; a later side-effect failure does not undo an already published confirmed task state.
-7. Prevent stale asynchronous results from changing the current training state.
+7. Prevent stale asynchronous results from changing the current training state where the owning operation contract requires it; late ASR events follow the ordinary comparison behavior in §5.6 and are not universally filtered.
 8. Provide FIFO execution for conflicting training commands.
 9. Support recovery when the result of a persistence operation is uncertain.
 10. Make matched operations idempotent and transactionally consistent.
@@ -243,9 +243,9 @@ Any retry of speech lifecycle effects requires separate operation identity/statu
 
 ### 4.4 Concurrent Apply Operations
 
-Multiple Apply operations must be serialized in FIFO order through persistence and publication of the new shared state.
+Multiple Apply operations must be serialized in FIFO order through persistence and publication of the new shared state. Apply is complete when persistence has returned success to its caller and the complete confirmed state has been atomically published to AppContext.
 
-A later Apply must not overtake an earlier Apply whose application-level result has not yet been returned. A post-publication speech failure does not undo the published task state. Entering TaskEditor clears queued training commands; it does not require stopping an already-running TTS operation.
+A later conflicting command must not overtake Apply before persistence succeeds and the confirmed state is atomically published. At that point Apply returns success and its queue slot is complete; subsequent TrainingController and SpeechOrchestrator actions do not delay the result or hold FIFO execution. Their failures do not undo the published task state. Entering TaskEditor clears waiting training commands; it does not require stopping an already-running TTS operation.
 
 ---
 
@@ -263,7 +263,7 @@ The operation follows this sequence:
 2. Persist the new task state through TaskManager.
 3. Wait for the persistence operation to return success to the caller.
 4. Publish the confirmed task projection, both applied cursors set to `0`, and resulting shared phrase identity together to AppContext as one atomic transition. Include `reverseMode` only if it is part of this transition. AppContext remains the single store; no task snapshot is copied into TrainingController.
-5. After publication, perform the required TrainingController and speech operations using the newly published shared state.
+5. Once publication completes, return Apply success and complete its TrainingCommandQueue slot. Subsequent TrainingController and SpeechOrchestrator actions use the newly published shared state, are handled separately from the Apply result, and do not delay Apply or hold the queue. Do not wait for phrase preparation, TTS, or ASR to finish before returning success.
 
 After a successful Apply:
 
@@ -294,7 +294,7 @@ An uncertain result before AppContext publication follows §5.2, even if SQLite 
 
 ### 5.4 Post-Publication Action Failure
 
-Once B is persisted successfully and published to AppContext as the new confirmed shared state, a later failure does not roll B back to A or make persistence unsuccessful. Speech/TTS errors are handled by the existing speech-operation architecture; they are not Apply-specific recovery cases.
+Once B is persisted successfully and published to AppContext as the new confirmed shared state, Apply returns success and its queue slot completes. Subsequent TrainingController and SpeechOrchestrator operations, including phrase preparation, TTS, and ASR, are outside Apply's transactional/completion boundary and do not hold the queue. Their errors are handled separately from the Apply result and do not roll B back to A or make persistence unsuccessful. Do not wait for TTS or ASR completion before returning Apply success.
 
 All components continue reading the same AppContext values. Do not add an Apply rollback or special automatic retry/restore mechanism. When the user activates TaskEditor, queued training commands are cleared; an already-running TTS operation may complete naturally, but its old chain must not start an obsolete next stage such as ASR for the old phrase.
 
@@ -505,7 +505,7 @@ Two components have distinct responsibilities.
 
 Responsibilities:
 
-- Enforcing strict FIFO execution.
+- Enforcing strict FIFO execution for admitted commands through each command's defined completion boundary. For Apply, that boundary is successful persistence followed by atomic AppContext publication; later speech actions do not hold the slot.
 - Preventing concurrent execution of conflicting training commands.
 - Establishing a barrier when a persistence result is uncertain.
 - Preventing subsequent conflicting commands from executing while the barrier is active.
@@ -595,7 +595,7 @@ Task and Training refactoring must not move speech orchestration into `TrainerAc
 
 Asynchronous operations must continue to respect cancellation and lifecycle boundaries.
 
-Late events from cancelled or superseded operations must not modify the current training state.
+Asynchronous operations must respect cancellation and lifecycle boundaries defined by their owning contracts. This is not a requirement to filter every late ASR event: under §5.6, a late event from an older speech operation may be processed by ordinary comparison against the current phrase, and even an accidental match may be counted. Apply introduces no special ASR filtering.
 
 Any new coordination mechanism must preserve these guarantees.
 

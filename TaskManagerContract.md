@@ -98,7 +98,7 @@ flowchart LR
 
 The diagram shows the target boundaries. `App.tsx` is currently a UI composition root whose `AppContext` contains only `currPage`; it initializes ASR, registers debug API, renders pages, and saves generic settings when leaving Settings. It does not yet construct TaskManager, TrainingController, or Apply use cases. Composition must expand the context store and inject shared command admission into state-changing application operations. AppContext is storage/read access, not a new business service.
 
-The queue serializes task mutations with cursor, direction, matched, Apply, and external replacement commands. TaskManager receives the active branded command context; it does not call `runTaskTrainingCommand` from inside a command, which would risk nested admission/deadlock. Apply coordinates TaskManager persistence/publication and TrainingController runtime/speech operations over AppContext's shared state; it does not synchronize independent task copies. `TrainingReconciliationCoordinator` remains the generic persistence recovery owner for operations covered by reconciliation, not a controller lifecycle owner.
+The queue serializes task mutations with cursor, direction, matched, Apply, and external replacement commands. Apply cannot be overtaken by a conflicting command before successful persistence and atomic publication of its confirmed state. That publication completes Apply and releases its queue slot; subsequent TrainingController/SpeechOrchestrator actions use AppContext but do not hold FIFO execution. TaskManager receives the active branded command context; it does not call `runTaskTrainingCommand` from inside a command, which would risk nested admission/deadlock. Apply coordinates TaskManager persistence/publication and post-completion runtime/speech actions over AppContext's shared state; it does not synchronize independent task copies. `TrainingReconciliationCoordinator` remains the generic persistence recovery owner for operations covered by reconciliation, not a controller lifecycle owner.
 
 Under the revised Apply policy, an Apply error is handled as an application-level failure before a candidate is published; the Apply path must not pass its unknown persistence result to the coordinator in a way that adopts candidate B. The shared queue/coordinator reconciliation mechanism remains for other operations whose contracts require recovery.
 
@@ -137,29 +137,28 @@ sequenceDiagram
     UC->>Ctx: atomically publish confirmed task/cursors/phraseUid
     Note over Ctx: Include reverseMode only if changed by this transition
     Note over Ctx,TC: TrainingController and UI read one shared state; no task snapshot copy is synchronized
-    UC->>TC: perform required post-publication training operation
-    alt runtime/speech operation succeeds
-      opt TTS ready, phrase data loaded, current page is main, and B is non-empty
-        TC->>SO: start speech operation for B's selected phrase
-      end
-      UC-->>UI: Apply succeeded
-    else runtime/speech operation fails
-      Note over Ctx: B remains confirmed; no rollback or Apply retry
-      UC-->>UI: Apply persistence succeeded; report speech error separately
+    UC-->>Q: Apply complete successfully (persistence + atomic publication)
+    Q-->>UC: release Apply slot; next FIFO command may run
+    UC-->>UI: Apply succeeded
+    Note over UC,SO: Subsequent training/speech work is outside Apply and does not hold FIFO
+    UC->>TC: perform post-completion training operation
+    opt TTS ready, phrase data loaded, current page is main, and B is non-empty
+      TC->>SO: start speech operation for B's selected phrase
     end
+    Note over Ctx,SO: Any later runtime/TTS/ASR error is handled separately; B stays confirmed and Apply stays successful
   end
   Note over TM,SO: TaskManager never owns TrainingController or SpeechOrchestrator lifecycle.
 ```
 
 **Persistence error:** AppContext retains A, its previous phrase UID, and cursors; the user is notified; the candidate is not published. The app does not attempt Apply-specific outcome proof or reconciliation. SQLite may contain B if COMMIT happened, so this policy does not claim physical rollback. Since Apply speech operations occur after publication, Apply has not cancelled or restarted the prior speech operation. A later full-settings write formed from AppContext A may persist A over physical B; that is expected because the latest application-confirmed state has priority.
 
-**Post-publication speech/runtime error:** once B is published as confirmed shared state, a later phrase/TTS error does not roll B back or make persistence unsuccessful. Handle speech errors through the existing speech-operation architecture. No Apply-specific retry, restore, or FIFO block is introduced. Activating TaskEditor clears waiting training commands; an in-flight TTS may finish naturally, but its old chain must not start obsolete later stages such as ASR for the old phrase.
+**Post-publication speech/runtime action:** after persistence has returned success and B is atomically published, Apply returns success and completes its queue slot. Phrase preparation, TTS, and ASR actions happen beyond that boundary; they do not delay Apply or hold FIFO, and their errors are handled separately from Apply's result. They do not roll B back or make persistence unsuccessful. No Apply-specific retry, restore, extra queue, barrier, or TTS wait is introduced. Activating TaskEditor clears waiting training commands; an in-flight TTS may finish naturally, but its old chain must not start obsolete later stages such as ASR for the old phrase.
 
-**Successful Apply:** only after persistence returns successfully does the application atomically publish the confirmed B projection, both cursors reset to `0`, and phrase UID to AppContext. `reverseMode` participates only when changed by that transition. Required TrainingController and speech operations follow publication. The current automatic training loop starts a new speech operation when TTS is initialized, phrase data is loaded, and the page is `main`; no Start button or `isTrainingActive` flag is assumed.
+**Successful Apply:** the persistence operation must return success to its caller, then the application atomically publishes the confirmed B projection, both cursors reset to `0`, and phrase UID to AppContext. `reverseMode` participates only when changed by that transition. These two conditions define Apply success: it returns success and completes its queue slot after publication. Required TrainingController and speech operations follow publication but do not delay the result or queue release. Do not wait for phrase preparation, TTS, or ASR. The current automatic training loop starts a new speech operation when TTS is initialized, phrase data is loaded, and the page is `main`; no Start button or `isTrainingActive` flag is assumed.
 
 The current TaskEditor resets cursors when the dropdown changes, but ordinary edits can preserve them in the draft. The target Apply operation performs the reset as part of publishing the newly confirmed state. Apply errors are consumed as application failures and must not enter the coordinator's generic recovered-snapshot publication path. Reconciliation remains available through the existing queue/coordinator for other persistence operations.
 
-An ASR event arriving after a task transition may be handled by the ordinary recognition/comparison flow against the current phrase. Apply adds no special late-event filter or immediate operation invalidation. The current registry accepts final/error events from draining sessions; downstream consumers apply their existing event checks, so do not claim that the registry itself rejects every late event.
+An ASR event arriving after a task transition may be handled by the ordinary recognition/comparison flow against the current phrase. An event from an older speech operation may therefore accidentally match and be counted; that is permitted. Apply adds no special late-event filter or immediate operation invalidation. The current registry accepts final/error events from draining sessions; downstream consumers apply their existing event checks, so do not claim that the registry itself rejects every late event.
 
 ### Save as sequence
 
@@ -418,11 +417,11 @@ The interface deliberately omits separate public `updateTask()`, `selectTask()`,
 
 | Operation | TaskEditor | Application use case | TaskManager / repository | TrainingController |
 |---|---|---|---|---|
-| Apply | Validate UI fields; build/freeze projection; show result/error | Own FIFO admission and orchestration. Persist B and wait for successful return; publish the complete shared tuple to AppContext atomically; only then perform required runtime/speech actions | Validate revision/target; persist list/name/cursors atomically in existing settings transaction; return success before shared publication | Operate on shared AppContext values after publication. No pre-save speech cancellation or failure restore. A post-publication error does not undo B |
+| Apply | Validate UI fields; build/freeze projection; show result/error | Own FIFO admission and orchestration. Persist B and wait for successful return; publish the complete shared tuple to AppContext atomically; return success and complete the queue slot; then run independent runtime/speech actions | Validate revision/target; persist list/name/cursors atomically in existing settings transaction; return persistence success before shared publication | Operate on shared AppContext values after publication. Runtime/speech actions do not delay Apply or hold FIFO. No pre-save speech cancellation or failure restore. A post-publication error does not undo B |
 | Save as | Validate uniqueness feedback and keep draft on failure | Admit one task command; apply explicitly decided selected-task policy; coordinate controller if policy changes current active task | Create task with `itemUids` from prepared projection and both cursors zero; persist then publish | No direct manager call. Synchronize only under an agreed activation policy/use case |
 | Reload | Discard editor draft and rebuild controls/preview | No cross-component Apply command | Supply latest confirmed snapshot; external DB refresh uses existing shared queued load/replacement path | No call and no state transition |
 
-Apply must not be implemented as `TaskManager.apply()` that directly controls training. `ApplyTaskUseCase` coordinates TaskManager persistence, one atomic AppContext publication, then TrainingController/runtime operations. No independent task snapshot is copied into TrainingController. Any persistence error before successful return leaves prior AppContext A and is reported as Apply failure; unknown COMMIT is not probed and may leave the DB on B. A later full-settings write from A may overwrite physical B, as the latest application-confirmed state has priority. After publication, B is confirmed and is not rolled back because phrase preparation or speech startup failed; speech errors use the existing speech-operation architecture. Activating TaskEditor clears queued training commands, while an in-flight TTS may complete naturally and must not launch an obsolete ASR stage. This does not require an additional Apply-specific FIFO block.
+Apply must not be implemented as `TaskManager.apply()` that directly controls training. `ApplyTaskUseCase` coordinates TaskManager persistence and one atomic AppContext publication. When persistence has returned success and publication is complete, Apply returns success and completes its queue slot; only then do independent TrainingController/runtime/speech operations proceed, without holding FIFO or delaying the Apply result. No independent task snapshot is copied into TrainingController. Any persistence error before successful return leaves prior AppContext A and is reported as Apply failure; unknown COMMIT is not probed and may leave the DB on B. A later full-settings write from A may overwrite physical B, as the latest application-confirmed state has priority. After publication, B is confirmed and is not rolled back because phrase preparation or speech startup failed; speech errors use the existing speech-operation architecture and do not change Apply's successful result. Activating TaskEditor clears waiting training commands, while an in-flight TTS may complete naturally and must not launch an obsolete ASR stage. No additional Apply FIFO block, queue, barrier, or TTS wait is introduced.
 
 ## 10. Cursor and TrainingController contract
 
