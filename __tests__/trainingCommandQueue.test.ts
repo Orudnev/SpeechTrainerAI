@@ -1,5 +1,4 @@
-import {TrainingCommandQueue} from '../src/application/TrainingCommandQueue';
-import {TrainingReconciliationCoordinator} from '../src/application/TrainingReconciliationCoordinator';
+import {createTrainingCommandRuntime, CommandContext} from '../src/application/TrainingCommandQueue';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -8,141 +7,217 @@ function deferred<T>() {
   return {promise, resolve, reject};
 }
 
-const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
+const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+type Snapshot = {value: string};
+const unknownError = () => Object.assign(new Error('commit status unknown'), {requiresReconciliation: true});
 
-describe('TrainingCommandQueue', () => {
-  test('executes commands strictly FIFO without concurrent handlers', async () => {
-    const queue = new TrainingCommandQueue();
-    const firstGate = deferred<number>();
-    const events: string[] = [];
+describe('TrainingCommandRuntime FIFO and reconciliation', () => {
+  test('executes strictly FIFO without parallel command execution', async () => {
+    const gate = deferred<number>();
+    const calls: string[] = [];
     let active = 0;
     let maxActive = 0;
-    const first = queue.run('first', async () => {
-      active += 1;
-      maxActive = Math.max(active, maxActive);
-      events.push('first-start');
-      const value = await firstGate.promise;
-      events.push('first-end');
-      active -= 1;
-      return value;
+    const runtime = createTrainingCommandRuntime<Snapshot>(async () => ({value: 'persisted'}), () => true);
+    const first = runtime.run('first', async () => {
+      active += 1; maxActive = Math.max(maxActive, active); calls.push('first-start');
+      const result = await gate.promise;
+      calls.push('first-end'); active -= 1;
+      return result;
     });
-    const second = queue.run('second', () => {
-      active += 1;
-      maxActive = Math.max(active, maxActive);
-      events.push('second');
-      active -= 1;
-      return 2;
-    });
+    const second = runtime.run('second', () => { active += 1; maxActive = Math.max(maxActive, active); calls.push('second'); active -= 1; return 2; });
     await flush();
-    expect(events).toEqual(['first-start']);
-    firstGate.resolve(1);
+    expect(calls).toEqual(['first-start']);
+    gate.resolve(1);
     await expect(first).resolves.toBe(1);
     await expect(second).resolves.toBe(2);
-    expect(events).toEqual(['first-start', 'first-end', 'second']);
+    expect(calls).toEqual(['first-start', 'first-end', 'second']);
     expect(maxActive).toBe(1);
   });
 
-  test('holds later commands behind a barrier until explicit reconciliation confirmation', async () => {
-    const queue = new TrainingCommandQueue();
-    const handlerGate = deferred<void>();
-    let observedBarrier: {id: number} | undefined;
-    queue.setReconciliationHandler(async barrier => {
-      observedBarrier = barrier;
-      await handlerGate.promise;
-    });
-    const uncertain = Object.assign(new Error('commit uncertain'), {requiresReconciliation: true});
-    const calls: string[] = [];
-    const first = queue.run('uncertain-write', () => { calls.push('first'); throw uncertain; });
-    const second = queue.run('later-write', () => { calls.push('second'); return 'done'; });
-
-    await expect(first).rejects.toBe(uncertain);
-    await flush();
-    expect(queue.activeBarrier?.command).toBe('uncertain-write');
-    expect(calls).toEqual(['first']);
-
-    queue.confirmReconciled(observedBarrier!.id);
-    handlerGate.resolve();
-    await expect(second).resolves.toBe('done');
-    expect(calls).toEqual(['first', 'second']);
+  test('unknown write blocks FIFO until persisted snapshot is published then resumed', async () => {
+    const recovered: string[] = [];
+    const runtime = createTrainingCommandRuntime<Snapshot>(
+      async () => ({value: 'confirmed-db'}),
+      snapshot => { recovered.push(snapshot.value); return true; },
+    );
+    const first = runtime.run('uncertain-write', () => { throw unknownError(); });
+    const next = runtime.run('next', () => recovered.at(-1));
+    await expect(first).rejects.toMatchObject({requiresReconciliation: true});
+    await expect(next).resolves.toBe('confirmed-db');
+    expect(recovered).toEqual(['confirmed-db']);
+    expect(runtime.getActiveBarrier()).toBeNull();
   });
 
-  test('does not release a barrier when reconciliation fails; FIFO callers retain their results', async () => {
-    const queue = new TrainingCommandQueue();
-    queue.setReconciliationHandler(async () => { throw new Error('reconcile unavailable'); });
-    const uncertain = Object.assign(new Error('unknown'), {requiresReconciliation: true});
-    const first = queue.run('write', () => { throw uncertain; });
-    const later = queue.run('later', () => 'later-result');
-    const laterOutcome = later.catch(error => error);
-    await expect(first).rejects.toBe(uncertain);
+  test('failed recovery retains barrier and queued command until explicit retry succeeds', async () => {
+    let fail = true;
+    const published: string[] = [];
+    const runtime = createTrainingCommandRuntime<Snapshot>(
+      async () => { if (fail) throw new Error('read failed'); return {value: 'db-value'}; },
+      snapshot => { published.push(snapshot.value); return true; },
+    );
+    const first = runtime.run('uncertain-write', () => { throw unknownError(); });
+    let nextStarted = false;
+    const next = runtime.run('queued', () => { nextStarted = true; return 'done'; });
+    await expect(first).rejects.toMatchObject({requiresReconciliation: true});
     await flush();
-    expect(queue.activeBarrier).not.toBeNull();
-    await flush();
-    expect(queue.activeBarrier).not.toBeNull();
-    queue.shutdown(new Error('test complete'));
-    await expect(laterOutcome).resolves.toMatchObject({message: 'test complete'});
+    expect(runtime.getActiveBarrier()).not.toBeNull();
+    expect(runtime.getReconciliationDiagnostics().at(-1)?.state).toBe('failed');
+    expect(nextStarted).toBe(false);
+    fail = false;
+    await runtime.retryPendingReconciliation();
+    await expect(next).resolves.toBe('done');
+    expect(published).toEqual(['db-value']);
   });
 
-  test('cancelling a queued command does not reorder commands around the active one', async () => {
-    const queue = new TrainingCommandQueue();
+  test('queued cancellation preserves order and does not execute cancelled work', async () => {
     const gate = deferred<void>();
     const events: string[] = [];
-    const first = queue.run('active', async () => { events.push('active'); await gate.promise; });
+    const runtime = createTrainingCommandRuntime<Snapshot>(async () => ({value: 'db'}), () => true);
+    const first = runtime.run('active', async () => { events.push('active'); await gate.promise; });
     const controller = new AbortController();
-    const cancelled = queue.run('cancelled', () => events.push('cancelled'), controller.signal);
-    const last = queue.run('last', () => events.push('last'));
+    const cancelled = runtime.run('cancelled', () => events.push('cancelled'), controller.signal);
+    const final = runtime.run('final', () => events.push('final'));
     controller.abort();
     await expect(cancelled).rejects.toThrow('cancelled while queued');
     gate.resolve();
     await first;
-    await last;
-    expect(events).toEqual(['active', 'last']);
+    await final;
+    expect(events).toEqual(['active', 'final']);
+  });
+
+  test('duplicate retry notifications reuse the in-flight recovery and publish once', async () => {
+    const read = deferred<Snapshot>();
+    let reads = 0;
+    let publications = 0;
+    const runtime = createTrainingCommandRuntime<Snapshot>(
+      () => { reads += 1; return read.promise; },
+      () => { publications += 1; return true; },
+    );
+    const first = runtime.run('unknown', () => { throw unknownError(); });
+    await expect(first).rejects.toMatchObject({requiresReconciliation: true});
+    await flush();
+    const retryA = runtime.retryPendingReconciliation();
+    const retryB = runtime.retryPendingReconciliation();
+    expect(retryA).toBe(retryB);
+    expect(reads).toBe(1);
+    read.resolve({value: 'current-db'});
+    await Promise.all([retryA, retryB]);
+    expect(publications).toBe(1);
+    await runtime.retryPendingReconciliation();
+    expect(publications).toBe(1);
+  });
+
+  test('cancelled recovery cannot publish; retry generation supersedes its late result', async () => {
+    const oldRead = deferred<Snapshot>();
+    let readCount = 0;
+    const published: string[] = [];
+    const runtime = createTrainingCommandRuntime<Snapshot>(
+      () => { readCount += 1; return readCount === 1 ? oldRead.promise : Promise.resolve({value: 'new'}); },
+      snapshot => { published.push(snapshot.value); return true; },
+    );
+    const first = runtime.run('unknown', () => { throw unknownError(); });
+    await expect(first).rejects.toMatchObject({requiresReconciliation: true});
+    await flush();
+    runtime.cancelActiveReconciliation();
+    await runtime.retryPendingReconciliation();
+    oldRead.resolve({value: 'old'});
+    await flush();
+    expect(published).toEqual(['new']);
+  });
+
+  test('late recovery from an older barrier cannot overwrite state or release a newer barrier', async () => {
+    const oldRead = deferred<Snapshot>();
+    const newBarrierRead = deferred<Snapshot>();
+    let reads = 0;
+    const state = {value: 'initial', revision: 0};
+    const runtime = createTrainingCommandRuntime<Snapshot>(
+      () => {
+        reads += 1;
+        if (reads === 1) return oldRead.promise;
+        if (reads === 2) return Promise.resolve({value: 'confirmed-A'});
+        return newBarrierRead.promise;
+      },
+      snapshot => {
+        state.value = snapshot.value;
+        state.revision += 1;
+        return true;
+      },
+    );
+    const first = runtime.run('unknown-A', () => { throw unknownError(); });
+    const second = runtime.run('unknown-B', () => { throw unknownError(); });
+    await expect(first).rejects.toMatchObject({requiresReconciliation: true});
+    const firstBarrier = runtime.getActiveBarrier()!;
+    runtime.cancelActiveReconciliation();
+    await runtime.retryPendingReconciliation();
+    await flush();
+    const secondBarrier = runtime.getActiveBarrier()!;
+    expect(secondBarrier.id).not.toBe(firstBarrier.id);
+    expect(state).toEqual({value: 'confirmed-A', revision: 1});
+
+    oldRead.resolve({value: 'stale-A'});
+    await flush();
+    expect(state).toEqual({value: 'confirmed-A', revision: 1});
+    expect(runtime.getActiveBarrier()?.id).toBe(secondBarrier.id);
+
+    newBarrierRead.resolve({value: 'confirmed-B'});
+    await expect(second).rejects.toMatchObject({requiresReconciliation: true});
+    await flush();
+    expect(runtime.getActiveBarrier()).toBeNull();
+    expect(state).toEqual({value: 'confirmed-B', revision: 2});
+  });
+
+  test('failed recovery does not publish or clear barrier; retry reads actual state', async () => {
+    let revision = 0;
+    const runtime = createTrainingCommandRuntime<Snapshot>(
+      async () => { if (revision === 0) throw new Error('offline'); return {value: `db-${revision}`}; },
+      () => { revision += 1; return true; },
+    );
+    const first = runtime.run('unknown', () => { throw unknownError(); });
+    await expect(first).rejects.toMatchObject({requiresReconciliation: true});
+    await flush();
+    expect(revision).toBe(0);
+    expect(runtime.getActiveBarrier()).not.toBeNull();
+    revision = 10;
+    await runtime.retryPendingReconciliation();
+    expect(revision).toBe(11);
+    expect(runtime.getActiveBarrier()).toBeNull();
   });
 });
 
-describe('TrainingReconciliationCoordinator', () => {
-  test.each(['previous', 'proposed', 'newer-confirmed'])('publishes the database snapshot (%s) instead of guessing a command outcome', async persistedName => {
-    const queue = new TrainingCommandQueue();
-    const coordinator = new TrainingReconciliationCoordinator(queue);
-    const published: string[] = [];
-    coordinator.configureRecovery(async () => {
-      published.push(persistedName);
-      return {taskCount: 1, selectedTaskName: persistedName, source: 'persisted-snapshot'};
+describe('TrainingCommandRuntime ownership context', () => {
+  test('unrelated code cannot mutate during await; nested context survives and expires at completion', async () => {
+    const gate = deferred<void>();
+    let captured!: CommandContext;
+    const runtime = createTrainingCommandRuntime<Snapshot>(async () => ({value: 'db'}), () => true);
+    const command = runtime.run('A', async context => {
+      captured = context;
+      runtime.assertActiveContext(context);
+      await gate.promise;
+      runtime.assertActiveContext(context);
+      return 'done';
     });
-    const unknown = Object.assign(new Error('commit status unknown'), {requiresReconciliation: true});
-    const first = queue.run('task-state-write', () => { throw unknown; });
-    const next = queue.run('queued-transition', () => published[published.length - 1]);
-    await expect(first).rejects.toBe(unknown);
     await flush();
-    await expect(next).resolves.toBe(persistedName);
-    expect(published).toEqual([persistedName]);
-    expect(queue.activeBarrier).toBeNull();
+    expect(() => runtime.assertActiveContext({commandId: captured.commandId, generation: captured.generation, command: 'forged'} as CommandContext)).toThrow();
+    expect(() => runtime.assertActiveContext(captured)).not.toThrow();
+    gate.resolve();
+    await expect(command).resolves.toBe('done');
+    expect(() => runtime.assertActiveContext(captured)).toThrow();
   });
 
-  test('publishes confirmed persisted state before resuming FIFO commands and retries failures idempotently', async () => {
-    const queue = new TrainingCommandQueue();
-    const coordinator = new TrainingReconciliationCoordinator(queue);
-    const persisted = {selectedTaskName: 'previous'};
-    const published: string[] = [];
-    let failReads = true;
-    coordinator.configureRecovery(async () => {
-      if (failReads) throw new Error('database read unavailable');
-      published.push(persisted.selectedTaskName);
-      return {taskCount: 1, selectedTaskName: persisted.selectedTaskName, source: 'persisted-snapshot'};
+  test('context from completed A cannot authorize a mutation while queued command B executes', async () => {
+    const gate = deferred<void>();
+    let contextA!: CommandContext;
+    let rejectedOldContext = false;
+    const runtime = createTrainingCommandRuntime<Snapshot>(async () => ({value: 'db'}), () => true);
+    const a = runtime.run('A', context => { contextA = context; });
+    const b = runtime.run('B', async () => {
+      await gate.promise;
+      try { runtime.assertActiveContext(contextA); } catch { rejectedOldContext = true; }
     });
-    const uncertain = Object.assign(new Error('transaction result unknown'), {requiresReconciliation: true});
-    const command = queue.run('cursor', () => { throw uncertain; });
-    const next = queue.run('next-cursor', () => 'next');
-    await expect(command).rejects.toBe(uncertain);
+    await a;
     await flush();
-    expect(queue.activeBarrier).not.toBeNull();
-    expect(coordinator.getDiagnostics().at(-1)?.state).toBe('failed');
-
-    failReads = false;
-    await coordinator.retryPending();
-    await expect(next).resolves.toBe('next');
-    expect(published).toEqual(['previous']);
-    expect(coordinator.getDiagnostics().at(-1)?.state).toBe('succeeded');
-    await coordinator.retryPending();
-    expect(published).toEqual(['previous']);
+    gate.resolve();
+    await b;
+    expect(rejectedOldContext).toBe(true);
   });
 });

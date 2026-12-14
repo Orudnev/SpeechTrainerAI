@@ -25,9 +25,10 @@ export type ReconciliationRead<S> = (
 ) => Promise<S>;
 export type ReconciliationPublish<S> = (snapshot: S, token: ReconciliationToken) => boolean;
 
-export type TrainingCommandRuntime<S> = {
+export type TrainingCommandRuntime = {
   run<T>(command: string, execute: (context: CommandContext) => Promise<T> | T, signal?: AbortSignal): Promise<T>;
   assertActiveContext(context: CommandContext): void;
+  isActiveContext(context: CommandContext): boolean;
   getActiveBarrier(): Readonly<ReconciliationBarrier> | null;
   getReconciliationDiagnostics(): ReconciliationDiagnostic[];
   retryPendingReconciliation(): Promise<void>;
@@ -50,7 +51,7 @@ type QueueEntry = {
 export function createTrainingCommandRuntime<S>(
   readPersistedSnapshot: ReconciliationRead<S>,
   publishRecoveredSnapshot: ReconciliationPublish<S>,
-): TrainingCommandRuntime<S> {
+): TrainingCommandRuntime {
   const pending: QueueEntry[] = [];
   const activeContexts = new WeakSet<object>();
   let running = false;
@@ -157,6 +158,7 @@ export function createTrainingCommandRuntime<S>(
   return {
     run,
     assertActiveContext,
+    isActiveContext: context => Boolean(context && activeContexts.has(context as object)),
     getActiveBarrier: () => activeBarrier,
     getReconciliationDiagnostics: () => coordinator.getDiagnostics(),
     retryPendingReconciliation: () => coordinator.retryPending(),

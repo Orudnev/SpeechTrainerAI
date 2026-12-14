@@ -10,10 +10,13 @@ jest.mock('../src/db/speechDb', () => {
 import {
   applyAppSettingsPayload,
   commitTaskSettingsProjection,
+  getConfirmedTaskSettingsSnapshot,
   getAppSettingValue,
   publishTaskSettings,
   runTaskTrainingCommand,
+  saveAppSettingsToDb,
   setAppSettingValue,
+  setTrainingReverseMode,
 } from '../src/db/settings';
 import {
   saveTaskCursorProjectionToDb,
@@ -62,6 +65,9 @@ describe('task cursor settings persistence', () => {
       };
       return promise;
     });
+    db.executeSql.mockResolvedValue([{
+      rows: {length: 1, item: () => ({settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: false})})},
+    }]);
     await runTaskTrainingCommand('test-seed-task-settings', context => {
       publishTaskSettings([{...task}], task.name, context);
     });
@@ -158,8 +164,91 @@ describe('task cursor settings persistence', () => {
     await expect(saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false, undefined as never))
       .rejects.toThrow('active TrainingCommandQueue context');
     expect(() => setAppSettingValue('taskList', [{...task, indf: 1}]))
-      .toThrow('can only be published from a TrainingCommandQueue command');
+      .toThrow('queue-owned state API');
     expect(queries).toHaveLength(0);
+  });
+
+  test('public settings getter returns isolated task and nested-array snapshots', () => {
+    const first = getAppSettingValue<LearnTask[]>('taskList');
+    first.push({...task, name: 'injected'});
+    first[0].itemUids.push('injected');
+    first[0].selectedTopics.push('injected');
+    first[0].indf = 99;
+    first[0].indr = 99;
+
+    const second = getAppSettingValue<LearnTask[]>('taskList');
+    expect(second).toHaveLength(1);
+    expect(second[0]).toMatchObject({indf: 0, indr: 0, itemUids: ['first', 'second'], selectedTopics: []});
+    const snapshot = getConfirmedTaskSettingsSnapshot();
+    snapshot.taskList[0].itemUids.pop();
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].itemUids).toEqual(['first', 'second']);
+    expect(getAppSettingValue<string[][]>('synonyms')[0]).toEqual(["he's", 'he is']);
+  });
+
+  test('external callers cannot mutate or persist task state while an owned command is suspended', async () => {
+    let release!: () => void;
+    const command = runTaskTrainingCommand('suspended-owner', async context => {
+      await new Promise<void>(resolve => { release = resolve; });
+      publishTaskSettings([{...task, indf: 1}], task.name, context);
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(() => setAppSettingValue('taskList', [{...task, indf: 99}])).toThrow();
+    await expect(saveTaskCursorProjectionToDb([{...task, indf: 99}], () => false, undefined as never)).rejects.toThrow();
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    release();
+    await command;
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
+  });
+
+  test('direct reverseMode mutation is rejected and a queued write persists before publication', async () => {
+    const previous = getAppSettingValue<boolean>('reverseMode');
+    expect(() => setAppSettingValue('reverseMode', !previous)).toThrow('queue-owned state API');
+    const update = setTrainingReverseMode(!previous);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
+    queries[0].success?.(tx, {});
+    const payload = JSON.parse(String(queries[1].params[0]));
+    expect(payload.reverseMode).toBe(!previous);
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await update;
+    expect(getAppSettingValue<boolean>('reverseMode')).toBe(!previous);
+  });
+
+  test('failed reverseMode persistence restores the actual previous persisted setting', async () => {
+    const previous = getAppSettingValue<boolean>('reverseMode');
+    db.executeSql.mockResolvedValueOnce([{
+      rows: {length: 1, item: () => ({settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: previous})})},
+    }]);
+    const update = setTrainingReverseMode(!previous);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    control.reject(new Error('native transaction outcome uncertain'));
+    await expect(update).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
+  });
+
+  test('full settings snapshot save is ordered after a pending reverseMode update', async () => {
+    const previous = getAppSettingValue<boolean>('reverseMode');
+    const update = setTrainingReverseMode(!previous);
+    const genericSave = saveAppSettingsToDb();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(queries).toHaveLength(1);
+    queries[0].success?.(tx, {});
+    expect(queries).toHaveLength(2);
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await update;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(queries).toHaveLength(3);
+    queries[2].success?.(tx, {});
+    expect(queries).toHaveLength(4);
+    const secondSnapshot = JSON.parse(String(queries[3].params[0]));
+    expect(secondSnapshot.reverseMode).toBe(!previous);
+    queries[2].success?.(tx, {});
+    queries[3].success?.(tx, {});
+    control.resolve();
+    await genericSave;
   });
 
   test('TaskEditor projection waits behind an active cursor command and publishes after commit', async () => {

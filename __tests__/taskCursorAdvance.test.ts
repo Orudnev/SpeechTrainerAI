@@ -1,13 +1,23 @@
-jest.mock('../src/db/settings', () => ({
-  getAppSettingValue: jest.fn(),
-  setAppSettingValue: jest.fn(),
-  publishTaskList: jest.fn((value: LearnTask[]) => setAppSettingValue('taskList', value)),
-  runTaskTrainingCommand: jest.fn((_command: string, execute: (context: unknown) => unknown) => execute({})),
-}));
+jest.mock('../src/db/settings', () => {
+  let mockTaskList: any[] = [];
+  let mockQueueTail: Promise<unknown> = Promise.resolve();
+  return {
+    getAppSettingValue: jest.fn((key: string) => key === 'taskList' ? mockTaskList : 'Task'),
+    setAppSettingValue: jest.fn((key: string, value: any) => {
+      if (key === 'taskList') mockTaskList = value;
+    }),
+    publishTaskList: jest.fn((value: any[]) => { mockTaskList = value; }),
+    runTaskTrainingCommand: jest.fn((_command: string, execute: (context: unknown) => unknown) => {
+      const result = mockQueueTail.then(() => execute({}));
+      mockQueueTail = result.then(() => undefined, () => undefined);
+      return result;
+    }),
+  };
+});
 jest.mock('../src/db/speechDb', () => ({MSS: jest.fn()}));
 jest.mock('../src/helpers/buildResultUpdate', () => ({minItemInterval: 0}));
 
-import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
+import {getAppSettingValue, publishTaskList, setAppSettingValue} from '../src/db/settings';
 import {
   advanceTaskCursorIfActive,
   CursorTransitionOutcomeUnknownError,
@@ -22,6 +32,7 @@ const task: LearnTask = {
   itemUids: ['first', 'second'], indf: 0, indr: 0,
 };
 let taskList: LearnTask[];
+const flushQueue = () => new Promise<void>(resolve => setImmediate(resolve));
 
 describe('task cursor advancement', () => {
   beforeEach(() => {
@@ -33,6 +44,7 @@ describe('task cursor advancement', () => {
     (setAppSettingValue as jest.Mock).mockImplementation((key: string, value: LearnTask[]) => {
       if (key === 'taskList') taskList = value;
     });
+    (publishTaskList as jest.Mock).mockImplementation((value: LearnTask[]) => { taskList = value; });
     jest.clearAllMocks();
   });
 
@@ -116,9 +128,9 @@ describe('task cursor advancement', () => {
 
     const selectedTask = getItemUid();
 
-    expect(selectedTask).toBe(activeTask);
+    expect(selectedTask).toEqual(activeTask);
     expect(getNextTaskCursor(selectedTask, false)).toBe(1);
-    expect(activeTask.indf).toBe(0);
+    expect(taskList[0].indf).toBe(0);
     expect(setAppSettingValue).not.toHaveBeenCalled();
   });
 
@@ -133,10 +145,10 @@ describe('task cursor advancement', () => {
       jest.fn(),
     );
 
-    expect(result).toBe(activeTask);
-    expect(activeTask.indf).toBe(1);
+    expect(result).toEqual({...activeTask, indf: 1});
+    expect(taskList[0].indf).toBe(1);
     expect(persistedCursor).toBe(1);
-    expect(setAppSettingValue).toHaveBeenCalledTimes(1);
+    expect(publishTaskList).toHaveBeenCalledTimes(1);
   });
 
   test('persistence failure propagates and leaves the in-memory cursor unchanged', async () => {
@@ -154,7 +166,7 @@ describe('task cursor advancement', () => {
     await expect(advancing).rejects.toMatchObject({
       name: 'CursorTransitionOutcomeUnknownError', originalError: saveError,
     });
-    expect(activeTask.indf).toBe(0);
+    expect(taskList[0].indf).toBe(0);
     expect(reportError).toHaveBeenCalledWith(saveError);
   });
 
@@ -171,7 +183,7 @@ describe('task cursor advancement', () => {
       jest.fn(),
     );
 
-    expect(activeTask.indf).toBe(0);
+    expect(taskList[0].indf).toBe(0);
   });
 
   test('a missing next phrase is reported as absent while preserving the cursor transition', async () => {
@@ -186,7 +198,7 @@ describe('task cursor advancement', () => {
       jest.fn(),
     );
 
-    expect(activeTask.indf).toBe(1);
+    expect(taskList[0].indf).toBe(1);
     expect(getTaskItemIndex([], activeTask, false)).toBe(-1);
   });
 
@@ -199,17 +211,17 @@ describe('task cursor advancement', () => {
     });
     const first = advanceTaskCursorIfActive(activeTask, false, () => false, persist, jest.fn());
     const second = advanceTaskCursorIfActive(activeTask, false, () => false, persist, jest.fn());
-    await Promise.resolve();
+    await flushQueue();
     expect(pendingSaves).toHaveLength(1);
     pendingSaves[0](true);
 
-    await expect(first).resolves.toBe(activeTask);
-    await Promise.resolve();
+    await expect(first).resolves.toEqual({...activeTask, indf: 1});
+    await flushQueue();
     expect(pendingSaves).toHaveLength(2);
-    expect(activeTask.indf).toBe(1);
+    expect(taskList[0].indf).toBe(1);
     pendingSaves[1](true);
-    await expect(second).resolves.toBe(activeTask);
-    expect(activeTask.indf).toBe(0);
+    await expect(second).resolves.toEqual({...activeTask, indf: 0});
+    expect(taskList[0].indf).toBe(0);
   });
 
   test('forward and reverse transitions for different tasks persist complete snapshots in shared FIFO order', async () => {
@@ -223,22 +235,22 @@ describe('task cursor advancement', () => {
 
     const forward = advanceTaskCursorIfActive(firstTask, false, () => false, persist, jest.fn());
     const reverse = advanceTaskCursorIfActive(secondTask, true, () => false, persist, jest.fn());
-    await Promise.resolve();
+    await flushQueue();
     expect(deferredWrites).toHaveLength(1);
     expect(deferredWrites[0].projection.map(item => [item.indf, item.indr])).toEqual([[1, 0], [0, 0]]);
     deferredWrites[0].resolve(true);
-    await expect(forward).resolves.toBe(firstTask);
-    await Promise.resolve();
+    await expect(forward).resolves.toEqual({...firstTask, indf: 1});
+    await flushQueue();
 
     expect(deferredWrites).toHaveLength(2);
     expect(deferredWrites[1].projection.map(item => [item.indf, item.indr])).toEqual([[1, 0], [0, 1]]);
     deferredWrites[1].resolve(true);
-    await expect(reverse).resolves.toBe(secondTask);
-    expect(firstTask.indf).toBe(1);
-    expect(secondTask.indr).toBe(1);
+    await expect(reverse).resolves.toEqual({...secondTask, indr: 1});
+    expect(taskList[0].indf).toBe(1);
+    expect(taskList[1].indr).toBe(1);
   });
 
-  test('a stale completion does not overwrite a cursor changed while persistence was pending', async () => {
+  test('cursor projection is committed only after its queued persistence resolves', async () => {
     const activeTask = taskList[0];
     let resolveFirst!: (persisted: boolean) => void;
     let persistCalls = 0;
@@ -252,12 +264,12 @@ describe('task cursor advancement', () => {
       },
       jest.fn(),
     );
-    activeTask.indf = 1;
+    await flushQueue();
     resolveFirst(true);
-    await expect(first).rejects.toBeInstanceOf(CursorTransitionOutcomeUnknownError);
+    await expect(first).resolves.toMatchObject({indf: 1});
 
     expect(persistCalls).toBe(1);
-    expect(activeTask.indf).toBe(1);
+    expect(taskList[0].indf).toBe(1);
   });
 
   test('cancelled reverse transition leaves the forward and reverse cursors untouched', async () => {
@@ -276,8 +288,8 @@ describe('task cursor advancement', () => {
       jest.fn(),
     );
 
-    expect(activeTask.indf).toBe(0);
-    expect(activeTask.indr).toBe(1);
+    expect(taskList[0].indf).toBe(0);
+    expect(taskList[0].indr).toBe(1);
     expect(setAppSettingValue).not.toHaveBeenCalled();
   });
 
@@ -293,11 +305,11 @@ describe('task cursor advancement', () => {
       () => false,
       async projection => { persistedTask = projection[0]; return true; },
       jest.fn(),
-    )).resolves.toBe(activeTask);
+    )).resolves.toMatchObject({indf: 1, indr: 1});
 
     expect(persistedTask?.indf).toBe(1);
     expect(persistedTask?.indr).toBe(1);
-    expect(activeTask.indf).toBe(1);
-    expect(activeTask.indr).toBe(1);
+    expect(taskList[0].indf).toBe(1);
+    expect(taskList[0].indr).toBe(1);
   });
 });

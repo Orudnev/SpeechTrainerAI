@@ -12,6 +12,7 @@ import { Appbar, Button, Switch, TextInput, SegmentedButtons } from 'react-nativ
 import {
     getAppSettingValue,
     loadAppSettingsFromDb,
+    setTrainingReverseMode,
     setAppSettingValue,
 } from '../db/settings';
 import { initSpeechDb } from '../db/speechDb';
@@ -96,8 +97,9 @@ export function Settings() {
                             <Switch
                                 value={reverseMode}
                                 onValueChange={value => {
-                                    setAppSettingValue('reverseMode', value);
-                                    setSettingsVersion(prev => prev + 1);
+                                    void setTrainingReverseMode(value).then(() => {
+                                        setSettingsVersion(prev => prev + 1);
+                                    }).catch(error => console.warn('Failed to persist training direction', error));
                                 }}
                             />
                         </View>

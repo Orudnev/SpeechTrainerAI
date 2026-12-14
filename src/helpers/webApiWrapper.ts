@@ -1,10 +1,10 @@
-import { AppSettings } from "../db/settings";
+import {getAppSettingsSnapshot} from '../db/settings';
 import { loadAllPhrases, SpItem } from "../db/speechDb";
 const API_URL = "https://script.google.com/macros/s/AKfycbz4WxbxI8mHZZFF70H2awGjtF_7JvvwmOoXEIcESlMh1sfQzz-FZROtADzhZcwvCf_mKw/exec";
 
 
 async function backupSettings(){ 
-  let s = AppSettings;
+  const settings = getAppSettingsSnapshot();
   const response = await fetch(API_URL, {
     method: "POST",
     headers: {
@@ -12,7 +12,7 @@ async function backupSettings(){
     },
     body: JSON.stringify({
       methodName: "BackupSettings",
-      payload: AppSettings
+      payload: settings
     }),
   });
   

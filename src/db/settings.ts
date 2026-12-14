@@ -102,7 +102,7 @@ let confirmedTaskSettingsRevision = 0;
 let latestConfirmedCommandGeneration = 0;
 let latestRecoveryGeneration = 0;
 let lastPublishedRecoveryGeneration = 0;
-let trainingRuntime: TrainingCommandRuntime<Record<TSettingName, any>>;
+let trainingRuntime: TrainingCommandRuntime;
 
 function clonePlainSettingValue<T>(value: T): T {
   if (Array.isArray(value)) return value.map(item => clonePlainSettingValue(item)) as T;
@@ -247,7 +247,9 @@ function publishCommandSettingsSnapshot(
 ): void {
   trainingRuntime.assertActiveContext(context);
   publishSettingsSnapshot(payload);
-  recordConfirmedTaskSettings(context.generation);
+  if (payload.reverseMode !== undefined || payload.taskList !== undefined) {
+    recordConfirmedTaskSettings(context.generation);
+  }
 }
 
 export function publishTaskList(taskList: LearnTask[], context: CommandContext): void {
@@ -338,8 +340,8 @@ export function getSelectedTask():LearnTask|undefined{
 }
 
 export function setAppSettingValue(name: TSettingName, value: any) {
-  if (name === 'taskList' || name === 'selectedTaskName') {
-    throw new Error(`${name} must be published with a queue-owned task-state publication API`);
+  if (name === 'taskList' || name === 'selectedTaskName' || name === 'reverseMode') {
+    throw new Error(`${name} must be published through its queue-owned state API`);
   }
   const setting = getAppSettingOrFail(name);
   setting.value = clonePlainSettingValue(value);
@@ -357,6 +359,15 @@ export function getConfirmedTaskSettingsSnapshot(): {
     taskList: getAppSettingValue<LearnTask[]>('taskList'),
     selectedTaskName: getAppSettingValue<string>('selectedTaskName'),
   };
+}
+
+/** Read-only serializable settings metadata for export/backup consumers. */
+export function getAppSettingsSnapshot(): TsettingsItem[] {
+  return AppSettings.map(item => ({
+    ...item,
+    value: clonePlainSettingValue(item.value),
+    defaultValue: clonePlainSettingValue(item.defaultValue),
+  }));
 }
 
 function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> {
@@ -394,7 +405,7 @@ export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
   await runTaskTrainingCommand('replace-app-settings-payload', async context => {
     await initSpeechDb();
     const db = await openSpeechDb();
-    const outcome = await writeSettingsSnapshot(db, snapshot);
+    const outcome = await writeSettingsSnapshot(db, snapshot, () => false, () => trainingRuntime.isActiveContext(context));
     if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
     if (outcome.status === 'not-committed') throw new Error('Settings payload was not committed');
     publishCommandSettingsSnapshot(snapshot, context);
@@ -441,12 +452,28 @@ export async function loadAppSettingsFromDb() {
 }
 
 export async function saveAppSettingsToDb() {
-  await runTaskTrainingCommand('save-app-settings', async () => {
+  await runTaskTrainingCommand('save-app-settings', async context => {
     await initSpeechDb();
     const db = await openSpeechDb();
-    const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory());
+    const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(), () => false, () => trainingRuntime.isActiveContext(context));
     if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
     if (outcome.status === 'not-committed') throw new Error('Settings snapshot was not committed');
+  });
+}
+
+/** Serialized direction setting write; lifecycle synchronization remains a later stage. */
+export async function setTrainingReverseMode(value: boolean): Promise<void> {
+  await runTaskTrainingCommand('set-training-reverse-mode', async context => {
+    const snapshot = buildSettingsObjectFromMemory();
+    snapshot.reverseMode = value;
+    await initSpeechDb();
+    const outcome = await writeSettingsSnapshot(
+      await openSpeechDb(), snapshot, () => false,
+      () => trainingRuntime.isActiveContext(context),
+    );
+    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+    if (outcome.status !== 'committed') throw new Error('reverseMode was not persisted');
+    publishCommandSettingsSnapshot(snapshot, context);
   });
 }
 
@@ -486,34 +513,46 @@ async function writeSettingsSnapshot(
   db: SQLiteDatabase,
   payload: Record<TSettingName, any>,
   isCancelled: () => boolean = () => false,
+  isOwnerActive: () => boolean = () => true,
 ): Promise<PersistenceOutcome> {
   let abortedForCancellation = false;
+  let abortedForOwnershipLoss = false;
   const abortForCancellation = (transaction: SQLiteTransaction) => {
     abortedForCancellation = true;
+    transaction.executeSql(CANCELLED_SETTINGS_TRANSACTION_QUERY);
+  };
+  const abortForOwnershipLoss = (transaction: SQLiteTransaction) => {
+    abortedForOwnershipLoss = true;
     transaction.executeSql(CANCELLED_SETTINGS_TRANSACTION_QUERY);
   };
 
   try {
     await db.transaction(transaction => {
-      if (isCancelled()) {
-        abortForCancellation(transaction);
+      if (isCancelled() || !isOwnerActive()) {
+        if (!isOwnerActive()) abortForOwnershipLoss(transaction);
+        else abortForCancellation(transaction);
         return;
       }
       transaction.executeSql('DELETE FROM appSettings;', [], currentTransaction => {
-        if (isCancelled()) {
-          abortForCancellation(currentTransaction);
+        if (isCancelled() || !isOwnerActive()) {
+          if (!isOwnerActive()) abortForOwnershipLoss(currentTransaction);
+          else abortForCancellation(currentTransaction);
           return;
         }
         currentTransaction.executeSql(
           'INSERT INTO appSettings(settings) VALUES(?);',
           [JSON.stringify(payload)],
           insertedTransaction => {
-            if (isCancelled()) abortForCancellation(insertedTransaction);
+            if (isCancelled() || !isOwnerActive()) {
+              if (!isOwnerActive()) abortForOwnershipLoss(insertedTransaction);
+              else abortForCancellation(insertedTransaction);
+            }
           },
         );
       });
     });
   } catch (error) {
+    if (abortedForOwnershipLoss) return {status: 'not-committed', reason: 'command-context-expired'};
     if (abortedForCancellation) return {status: 'not-committed', reason: 'cancelled-before-commit'};
     return {status: 'unknown', error};
   }
@@ -534,14 +573,18 @@ export async function saveTaskCursorProjectionToDb(
 
   const previousTaskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({...task}));
   const projectedPayload = buildSettingsObjectFromMemory(projectedTaskList);
-  const result = await writeSettingsSnapshot(db, projectedPayload, isCancelled);
+  const isOwnerActive = () => trainingRuntime.isActiveContext(context);
+  if (!isOwnerActive()) return {status: 'not-committed', reason: 'command-context-expired'};
+  const result = await writeSettingsSnapshot(db, projectedPayload, isCancelled, isOwnerActive);
   if (result.status === 'unknown') return result;
   if (isCancelled()) {
     if (result.status === 'committed') {
       // Cancellation raced the native COMMIT callback. Restore the still-current
       // in-memory cursor before returning so the cancelled transition stays old.
       try {
-        const compensation = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(previousTaskList));
+        const compensation = await writeSettingsSnapshot(
+          db, buildSettingsObjectFromMemory(previousTaskList), () => false, isOwnerActive,
+        );
         if (compensation.status === 'unknown') {
           throw new TaskCursorPersistenceOutcomeUnknownError(compensation.error);
         }
@@ -566,8 +609,10 @@ export async function saveTaskSettingsProjectionToDb(
   assertTrainingCommandOwnership('Task settings persistence', context);
   await initSpeechDb();
   const db = await openSpeechDb();
+  const isOwnerActive = () => trainingRuntime.isActiveContext(context);
+  if (!isOwnerActive()) return {status: 'not-committed', reason: 'command-context-expired'};
   const payload = buildSettingsObjectFromMemory(taskList, selectedTaskName);
-  return writeSettingsSnapshot(db, payload);
+  return writeSettingsSnapshot(db, payload, () => false, isOwnerActive);
 }
 
 /** Queue TaskEditor Apply/Save as and publish only the snapshot that committed. */
