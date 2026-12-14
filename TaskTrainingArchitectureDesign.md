@@ -3,9 +3,11 @@
 ## 1. Основа анализа
 
 - Ветка: `master`
-- HEAD: `7c9f82fc4875cc0252ae0ab5c80068779cf8f77e`
-- Рабочее дерево на момент анализа: чистое (`git status --short --branch` показал только `## master...origin/master`).
-- Анализ выполнен по исходному коду этой ревизии. Код и существующие файлы не менялись.
+- HEAD при первоначальном анализе: `7c9f82fc4875cc0252ae0ab5c80068779cf8f77e`
+- HEAD при текущем уточнении: `071b510928f9be3e35f63bba16d58feaa08ea034`
+- Рабочее дерево перед уточнением: чистое (`## master...origin/master`).
+- Проверены изменения между указанными commit для файлов анализа и двух ключевых cursor tests: изменений нет. Основные выводы остаются актуальными; уточнение ниже основано на прежнем просмотре исходников и повторной проверке истории.
+- В этой доработке изменяется только данный документ.
 
 ## 2. Краткий вывод
 
@@ -94,7 +96,7 @@ ASR механизмы расположены в `src/speech/asr/AsrService.ts`,
 | `TrainerActions.nextPhrase` | callback через React ref | DI на TrainingController `next()` |
 | `speakAndListen` | `speech/flow/speechOrchestrator.ts` | оставить SpeechOrchestrator; вызвать через порт из TrainingController |
 | task stats/current item | `Score.tsx` + settings/helpers | readonly TaskManager/TrainingController snapshots |
-| reverse mode | `Settings.tsx`, читается тренажёром и ASR engine selector | `TrainingController.setDirection`; settings facade сохраняет значение и публикует настройку |
+| reverse mode | `Settings.tsx`, читается тренажёром и ASR engine selector | `SetTrainingDirectionUseCase`; единственная команда сохраняет setting и синхронизирует controller |
 | cloud payload | `debugCommands.ts` вызывает глобальную замену settings | SettingsSync application service → TaskManager external replace → TrainingController sync |
 
 Дополнительные места, найденные поиском: `debugCommands.ts`, `Settings.tsx`, `BarChart.tsx`, `Score.tsx`, `SpeechCompare.ts`, `AsrService.ts`, `statistics.ts`. Настройки, не относящиеся к task (`fullAccess`, credentials, chart groupings, ASR model, synonyms и cloud source), остаются вне TaskManager.
@@ -149,13 +151,14 @@ interface TaskManager {
   getSnapshot(): Readonly<TaskManagerState>;
   subscribe(listener: () => void): () => void;
   getActiveTask(): Readonly<LearnTask> | null;
+  getActiveTaskSnapshot(): Readonly<VersionedTaskSnapshot>;
   selectDraftTask(name: string): TaskDraft;
   createDraft(input: TaskDraftInput): TaskDraft;
-  applyDraft(draft: TaskDraft, options?: { requestId?: string }): Promise<ApplyResult>;
+  prepareDraft(draft: TaskDraft, expectedRevision: number): PreparedTaskChange;
+  commitPreparedChange(change: PreparedTaskChange): Promise<VersionedTaskSnapshot>;
   saveAs(draft: TaskDraft, name: string): Promise<void>;
   addErrorItem(uid: string): Promise<void>;
   advanceCursor(expected: CursorExpectation, direction: Direction): Promise<CursorResult>;
-  setReverseMode(value: boolean): Promise<void>;
   replaceFromExternalSnapshot(payload: unknown): Promise<void>;
   reload(): Promise<void>;
 }
@@ -167,8 +170,18 @@ interface TrainingController {
   stop(): Promise<void>;
   next(): Promise<void>;
   onMatched(result: MatchResult): Promise<void>;
-  applyActiveTask(task: Readonly<LearnTask>): Promise<void>; // internal coordinator port
-  setDirection(reverse: boolean): Promise<void>;
+  captureForApply(): TrainingRecoverySnapshot;
+  suspendForApply(snapshot: TrainingRecoverySnapshot): Promise<void>;
+  restoreAfterFailedApply(snapshot: TrainingRecoverySnapshot): Promise<void>;
+  synchronizeTask(snapshot: VersionedTaskSnapshot, reverseMode: boolean): Promise<void>; // idempotent; rejects stale revision
+}
+
+interface ApplyTaskUseCase {
+  execute(draft: TaskDraft): Promise<ApplyResult>;
+}
+
+interface SetTrainingDirectionUseCase {
+  execute(reverseMode: boolean): Promise<DirectionChangeResult>;
 }
 
 interface SpeechOrchestrator {
@@ -178,16 +191,17 @@ interface SpeechOrchestrator {
 }
 ```
 
-Контракты иллюстративны: полезно различать `ApplyResult = {status:'applied', task} | {status:'failed', error} | {status:'superseded'}`; не передавать наружу изменяемый task. В API `advanceCursor` передавать ожидаемую идентичность task и активного cursor/revision, чтобы отклонить устаревший transition. Ошибка persistence должна быть явной и не менять память.
+Контракты фиксируют разделение ответственности: TaskManager не знает TrainingController; controller работает с переданным snapshot, а не с внутренним repository или manager. `VersionedTaskSnapshot` содержит immutable task list/active task/selected name и монотонную revision; reverseMode остаётся отдельной app setting. `PreparedTaskChange` — валидированный candidate, base revision и target task. `TrainingRecoverySnapshot` содержит прежний `phraseUid`, оба сохранённых cursor values, reverse mode, phase и флаг `wasActive`. `ApplyResult` — `{status:'applied', snapshot, trainingSync:'complete'|'pending'} | {status:'failed', error} | {status:'superseded'}`. Ошибка или cancellation cursor persistence — явный результат, без изменения памяти. Идентичность task и ожидаемый cursor/revision обязательны для отклонения stale transition.
+
+`ApplyTaskUseCase` сериализует Apply requests и выполняет: capture → prepare candidate → suspend/cancel → persist+activate through TaskManager → synchronize controller → return. Если синхронизация controller после успешной записи временно падает, use case возвращает/регистрирует `applied-but-sync-pending`, но не откатывает успешно сохранённое задание; retry получает текущий snapshot из TaskManager. `SetTrainingDirectionUseCase` является единственной командой изменения reverseMode и использует настройки repository + TrainingController contract; у TaskManager нет `setReverseMode`, у TrainingController нет публичной команды изменения setting.
 
 ### 5.4. События
 
-- TaskManager: `tasksChanged`, `activeTaskChanged`, `directionChanged`, `taskProgressChanged`, `externalSnapshotApplied`.
+- TaskManager: `tasksChanged`, `activeTaskChanged`, `taskProgressChanged`, `externalSnapshotApplied`. Направление не является событием TaskManager; `SetTrainingDirectionUseCase` возвращает подтверждённое значение и передаёт его TrainingController.
 - TrainingController: публикует единый неизменяемый `TrainingState` snapshot; отдельное событие для каждого поля не требуется.
 - SpeechOrchestrator/ASR события остаются в текущем `AsrService` контракте (`engineId`, `sessionId`, `sessionRole`).
 - Все подписки возвращают disposer. React подписывается в effect и вызывает disposer при unmount.
-- Порядок событий: repository commit → TaskManager обновил snapshot → TaskManager event → TrainingController обработал подтверждённый snapshot → training snapshot event → UI render.
-- Исключение для Apply координируется синхронным application command (ниже), чтобы обеспечить немедленное отображение сразу по завершении persistence, не ждать UI round-trip.
+- Обычные подписчики получают уведомление и затем читают текущий immutable snapshot. Для критической синхронизации Apply `ApplyTaskUseCase` получает snapshot непосредственно из результата commit и вызывает idempotent `synchronizeTask(snapshot, confirmedReverseMode)`; TaskManager notification не запускает второй параллельный apply в controller. После этого controller публикует TrainingState для UI.
 
 ## 6. Семантика cursor и reverseMode
 
@@ -195,7 +209,7 @@ interface SpeechOrchestrator {
 2. `getNextTaskCursor` трактует cursor как текущий элемент: следующий — `cursor + 1`, wrap к `0`. Следовательно «первая фраза» нового задания — `itemUids[0]` независимо от направления; меняется только поле активного cursor. Не следует выбирать последний uid при reverse без подтверждения продуктом: код этого не делает.
 3. На Apply новый `itemUids` берётся из draft preview. Оба курсора нормализуются: если список пуст — 0; если заполнен — оба устанавливаются в 0 согласно требованию начинать новое задание с первой фразы. Для обычного cursor transition при изменившемся списке `clamp`/reset policy ещё надо решить: безопасный вариант нормализовать индекс в `[0, length-1]`, а удалённый текущий uid считать переходом в первую позицию.
 4. Controller хранит `phraseUid`; загруженный индекс вычисляет selector `findIndex`. Если uid не найден после обновления массива, состояние разрешается через TaskManager-confirmed current cursor, не через устаревший index.
-5. `setDirection` сериализуется с cursor transition. По текущему поведению при переключении направления выбирается uid на сохранённом противоположном cursor, а не сохраняется текущий uid. Это лучше всего сохраняет существующую семантику двух независимых прогрессов. UI, ASR engine selection и TrainingController получают одно подтверждённое значение reverse mode.
+5. `SetTrainingDirectionUseCase` сериализуется с cursor transition. По текущему поведению при переключении направления выбирается uid на сохранённом cursor другого направления, а не сохраняется текущий uid. Это сохраняет существующую семантику двух независимых прогрессов. UI, ASR engine selection и TrainingController получают одно подтверждённое значение reverse mode.
 6. Требуется продуктово решить: должно ли изменение направления выбирать противоположный сохранённый cursor (текущее поведение), либо сохранять текущую фразу и переставлять только ориентацию; также что делать с cursor при удалении/переформировании `itemUids` вне Apply.
 
 ### Единый cursor transition
@@ -206,21 +220,26 @@ interface SpeechOrchestrator {
 
 ### 7.1. Предлагаемый алгоритм
 
-Вызов TaskManager сериализуется через очередь/lock (либо monotonic request revision с исключением устаревших запросов). Подготовка использует immutable draft и явный `now`. Проверяются уникальность имени, limits, topics, uid списка и активность целевого task. Затем получаем свежую task/settings revision и строим новый task snapshot с обоими cursor = 0. До persistence новое состояние не публикуется и не помещается в глобальный store.
+`ApplyTaskUseCase` — отдельный application-level coordinator и единственная точка входа Apply. Он сериализует операции Apply. TaskManager владеет task state/repository, TrainingController — training state/recovery; ни один не импортирует другой. Алгоритм:
 
-Затем TaskManager вызывает coordinator TrainingController: запоминается текущий `TrainingState` (включая phraseUid, cursor expectation и phase), operation generation инвалидируется, текущий TTS/ASR отменяется через существующую команду SpeechOrchestrator/AsrService. Controller блокирует matched/Next от старого поколения и дожидается остановки текущей async речевой операции. Поздние ASR события и continuation старого `speakAndListen` игнорируются по существующим `engineId`/`sessionId` проверкам плюс локальному operation generation guard контроллера.
+1. Получить immutable draft и base revision. До Apply изменения draft не касаются активного state.
+2. TrainingController `captureForApply()` возвращает полный `TrainingRecoverySnapshot`: phraseUid, оба cursor values, направление, phase и `wasActive`. Snapshot живёт у coordinator до конца операции.
+3. TaskManager `prepareDraft(draft, expectedRevision)` валидирует поля и строит immutable candidate. Сверяет expected revision с актуальной revision. При несовпадении повторно строит candidate на актуальной конфигурации либо возвращает `superseded/conflict`; он не записывает старый прогресс поверх нового. В candidate обоим cursor задаётся 0; пустой список допустим как пустая тренировка, если продукт не определит запрет.
+4. TrainingController `suspendForApply(snapshot)` инвалидирует generation старой операции и отменяет текущие TTS/ASR действия существующим SpeechOrchestrator/AsrService механизмом. Она не меняет курсор и не подтверждает matched. Coordinator ждёт завершения cancellation boundary перед записью.
+5. TaskManager `commitPreparedChange(candidate)` сохраняет task list + selected name атомарно в актуальном settings snapshot и только после успешного commit активирует immutable snapshot с revision `base+1`. Конкурирующие cursor transitions и settings writes сериализуются общей write queue; transition использует expected revision/cursor и при конфликте повторяется/отклоняется, а не перезаписывает прогресс. Apply reset обоих cursor — намеренная операция на актуальном revision после сериализации.
+6. Coordinator получает возвращённый подтверждённый snapshot напрямую из commit result. Событие TaskManager служит только уведомлением. Coordinator вызывает `TrainingController.synchronizeTask(snapshot)`: идемпотентный вызов игнорирует revision не новее уже применённой, сбрасывает прежний phraseUid, выбирает `itemUids[0]`/`null` и публикует новое состояние. Это синхронная часть успешного Apply до ответа UI.
+7. Если persistence завершился ошибкой/cancellation до commit, TaskManager сохраняет старое active state. Coordinator вызывает `restoreAfterFailedApply(snapshot)`. Controller восстанавливает phraseUid, прежние оба cursor values, направление, фазу и активность. Отменённая ASR session не переиспользуется: если `wasActive`, controller запускает новую речевую операцию с прежним phraseUid, новым operation generation и новой ASR session; иначе остаётся stopped/inactive. Ошибка Apply возвращается UI.
+8. Если запись успешна, но `synchronizeTask` временно завершился ошибкой, новое задание остаётся подтверждённо активным. Use case помечает sync pending и делает ограниченные retry (например, один immediate retry, далее явная retry/next bootstrap), каждый раз перечитывая `TaskManager.getActiveTaskSnapshot()`. Controller отбрасывает stale revision. Не генерировать новое изменение/event при retry: это прямой reconciliation command с лимитом, без рекурсивного подписывания. Пока синхронизация не удалась, TrainingController не возобновляет речь; UI/application состояние показывает pending/error и повторяет reconciliation.
 
-TaskRepository атомарно сохраняет task list + selected name в рамках одного актуального settings snapshot. Другие настройки должны браться из актуального store непосредственно перед транзакцией и конкурентные записи сериализуются общим writer. Только после commit TaskManager публикует новый active task. Controller обнуляет phraseUid, выбирает `itemUids[0]` (либо null для пустого задания), ставит соответствующий курсор в 0 и публикует новый TrainingState. UI видит применённое состояние немедленно после завершения Apply.
-
-Если persistence падает: TaskManager не меняет active snapshot и не публикует activeTaskChanged. Controller восстанавливает сохранённое до Apply состояние (фраза/cursor/phase); если операция была отменена, перезапускает старую речевую операцию через текущий orchestrator при условии, что тренировка до Apply была активна. Никакой matched/cursor progress не подтверждается от stale операции. Это сохраняет phrase/progress, хотя может повторно произнести прежний prompt; продуктовое поведение такого восстановления можно уточнить.
+**Восстановление тренировки** не означает восстановление старой ASR session. Controller владеет snapshot и восстановлением state; coordinator гарантирует вызов правильной ветки; после неудачного persistence, активная до Apply тренировка начинает новый речевой цикл на старом вопросе. Новая операция отличается локальной lifecycle generation, а ASR результаты по-прежнему фильтруются штатными `engineId`/`sessionId` и active-session registry. Результат старой session отклоняется registry; уже доставленный callback дополнительно отсекается старым controller generation.
 
 ### 7.2. Инвариант и сложные случаи
 
-- **DB failure после cancel:** cancel не означает commit состояния. Старые task/cursor/phrase остаются; training возобновляется со старой phrase. Новое задание не активируется.
+- **DB failure после завершённой отмены TTS/ASR:** новое задание не активируется; прежний task и cursor остаются. Controller возвращает прежние phraseUid/direction/phase/active flag. Если active flag был true, произносится прежний prompt заново и стартует новая ASR session; старую сессию не оживлять.
 - **TTS/ASR в полёте:** Apply ждёт cancellation boundary/завершение операции, не считает текущую фразу завершённой и не делает cursor advance.
 - **Старый ASR result:** `AsrSessionRegistry`/`AsrService.isActiveSession(engineId, sessionId)` остаются первым фильтром. Controller дополнительно проверяет, что capture generation операции совпадает с актуальной тренировкой до обработки matched. Это guard состояния, не замена ASR session identity.
-- **Быстрый повторный Apply:** сериализовать запросы; определить политику последнего draft. Предлагается последовательно завершать запись, а queued draft проверять на актуальной revision. Более простой вариант — latest-wins до persistence, но начатая транзакция обязана завершиться/откатиться прежде, чем следующая активируется.
-- **Cursor успел измениться:** весь matched/Next/Apply проходит через одну очередь TaskManager. Draft Apply строится на актуальной task revision; reset обоих курсоров является намеренной частью успешного Apply, а не записью старого cursor snapshot.
+- **Быстрый повторный Apply:** применять FIFO сериализацию. Каждый draft проверяется по актуальной revision при начале своей операции; конфликт требует пересборки/явного отказа. Начатая транзакция обязана завершиться или откатиться прежде, чем следующий Apply отменит речь/запишет новое состояние. Это не позволяет двум параллельным Apply перепутать snapshot восстановления.
+- **Cursor успел измениться после открытия draft:** Apply проверяет `baseRevision`. Transition, начавшийся раньше, либо завершает persistence до Apply и становится частью актуального snapshot, либо теряет expected revision и не меняет cursor. Apply строит reset candidate поверх последнего подтверждённого snapshot под общей сериализацией writer. Это исключает сохранение устаревшего cursor списка поверх конкурентного прогресса; при конфликте Apply должен пересчитать task candidate или вернуть conflict, не молча затирать изменение.
 - **Unsaved full settings collision:** все settings writers должны использовать общую очередь/транзакционный patch repository. Task write не может сериализовать давний копированный AppSettings и потерять, например, новый reverseMode/cloud preference.
 
 ### Диаграмма 2. Apply
@@ -228,36 +247,56 @@ TaskRepository атомарно сохраняет task list + selected name в 
 ```mermaid
 sequenceDiagram
   actor UI as TaskEditor
+  participant UC as ApplyTaskUseCase
   participant TM as TaskManager
   participant TC as TrainingController
   participant SO as SpeechOrchestrator
+  participant ASR as Existing ASR session registry
   participant Repo as TaskRepository/settings
-  UI->>TM: applyDraft(immutable draft)
-  TM->>TM: validate + build candidate, cursors=0
-  TM->>TC: prepareApply(candidate, request generation)
-  TC->>TC: capture prior phrase/cursor/phase; invalidate old continuation
+  UI->>UC: execute(immutable draft)
+  UC->>TC: captureForApply()
+  TC-->>UC: recovery snapshot (phrase/cursors/direction/phase/active)
+  UC->>TM: prepareDraft(draft, base revision)
+  TM->>TM: validate + candidate; indf=0, indr=0
+  TM-->>UC: prepared candidate
+  UC->>TC: suspendForApply(snapshot)
+  TC->>TC: invalidate old generation; preserve state snapshot
   TC->>SO: cancelTrainingOperation()
-  SO-->>TC: speech stopped; stale result guard remains
+  SO-->>TC: speech stopped; old session is not reusable
+  UC->>TM: commitPreparedChange(candidate)
   TM->>Repo: save task list + selected task (atomic)
   alt persistence fails
     Repo-->>TM: error / rollback
-    TM-->>TC: abortApply(prior state)
-    TC->>SO: resume prior phrase if previously active
-    TC-->>UI: prior training state + Apply error
+    TM-->>UC: persistence error; old active snapshot retained
+    UC->>TC: restoreAfterFailedApply(snapshot)
+    alt prior training active
+      TC->>SO: start new operation for prior phrase
+      SO->>ASR: new sessionId
+    else prior training inactive
+      TC->>TC: restore inactive phase/state
+    end
+    UC-->>UI: prior state + Apply error
   else commit succeeds
-    Repo-->>TM: committed snapshot
-    TM->>TM: publish active task only now
-    TM-->>TC: activeTaskChanged(candidate)
-    TC->>TC: clear old phrase; choose candidate.itemUids[0], or null
-    TC-->>UI: new task and first phrase immediately
+    Repo-->>TM: committed
+    TM->>TM: activate revision N+1; publish notification
+    TM-->>UC: confirmed immutable snapshot N+1
+    UC->>TC: synchronizeTask(snapshot N+1, confirmed reverseMode)
+    alt synchronization fails
+      UC->>TM: getActiveTaskSnapshot()
+      TM-->>UC: current confirmed revision
+      UC->>TC: retry synchronizeTask(latest snapshot, confirmed reverseMode)
+    else synchronized
+      TC->>TC: clear old uid; choose itemUids[0] or null
+    end
+    UC-->>UI: applied snapshot/training state
   end
 ```
 
-Отмена речи предшествует persistence по требуемой последовательности, но является отменяемой подготовкой, а не логическим commit. Если speech stack не позволяет безопасно возобновить старую операцию после stop, сохранение старого phraseUid/cursor в контроллере обязательно; при провале записи тренировка стартует заново на той же фразе.
+Отмена речи предшествует persistence, но является подготовкой, не logical commit. Старый state snapshot сохраняется до отмены. При провале записи новая ASR session запускается на той же старой фразе; повторное произнесение prompt допустимо.
 
 ## 8. Целевые зависимости и речевой поток
 
-`TaskManager` зависит от `TaskRepository`, domain функций, clock и event publisher. `TrainingController` зависит от read/command порта TaskManager, phrase/result repository и интерфейса SpeechOrchestrator. TaskManager не импортирует controller напрямую: coordinator задаётся портом при сборке либо единым `ApplyTaskUseCase` владеет согласованием. Предпочтительно `ApplyTaskUseCase` application-level coordinator, чтобы TaskManager оставался владельцем изменения task data, TrainingController — training state, без циклического импорта.
+`TaskManager` зависит от `TaskRepository`, domain функций, clock и event publisher. `TrainingController` зависит от phrase/result ports и интерфейса SpeechOrchestrator; он получает task snapshots/commands как значения через публичный порт, но не импортирует конкретный TaskManager и не обращается к repository. `ApplyTaskUseCase` получает TaskManager и TrainingController порты и единолично координирует Apply. TaskManager никогда не вызывает controller и не импортирует его. `SetTrainingDirectionUseCase` получает SettingsRepository и TrainingController; reverseMode не имеет параллельных setter команд.
 
 `TrainerActions` получает `TrainingController.next` и другие действия через constructor DI. `SpeechOrchestrator` не знает о TaskManager, TrainingController или React. React не передаёт callbacks внутрь application services, а вызывает сервисы и рендерит подписанные snapshots.
 
@@ -265,12 +304,17 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-  TE[TaskEditor UI] -->|method: draft / apply| TM[TaskManager]
+  TE[TaskEditor UI] -->|method: draft| TM[TaskManager]
+  TE -->|method: execute draft| AU[ApplyTaskUseCase]
+  AU -->|prepare / commit| TM
+  AU -->|capture / suspend / restore / sync| TC[TrainingController]
+  SU[SetTrainingDirectionUseCase] -->|persist setting| SR[(SettingsRepository)]
+  SU -->|confirmed direction| TC
   SP[SpeechTrainerPhrase UI] -->|method: next / start / stop| TC[TrainingController]
   SP -->|subscribe: TrainingState| TC
   TE -->|subscribe: task snapshot| TM
-  TC -->|method port: advance/reset task cursor| TM
-  TM -->|events: activeTaskChanged / tasksChanged| TC
+  TC -->|method port: advance cursor(expected revision)| TM
+  TM -->|notification only: tasksChanged| TC
   TM -->|repository calls| Repo[(TaskRepository / settings)]
   TC -->|speech port| SO[SpeechOrchestrator]
   SO -->|TTS / ASR / AudioCapture| ASR[Existing speech services]
@@ -282,6 +326,8 @@ flowchart LR
   App[App.tsx composition root] -.->|constructs/injects| TM
   App -.->|constructs/injects| TC
   App -.->|constructs/injects| SO
+  App -.->|constructs/injects| AU
+  App -.->|constructs/injects| SU
 ```
 
 Сплошные стрелки — вызовы/подписки; пунктир — создание и dependency injection.
@@ -290,13 +336,14 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-  participant Caller as matched / Next / Apply
+  participant Caller as matched / Next
   participant TC as TrainingController
   participant TM as TaskManager
   participant Repo as TaskRepository
-  Caller->>TC: advance(reason) or apply(task)
-  TC->>TM: request transition(expected task + cursor revision)
-  TM->>TM: project cursor (or reset both to 0 for Apply)
+  participant UC as ApplyTaskUseCase
+  Caller->>TC: advance(reason)
+  TC->>TM: advanceCursor(expected task + revision)
+  TM->>TM: project next cursor
   TM->>Repo: persist projection
   alt write failed/cancelled
     Repo-->>TM: failure
@@ -304,13 +351,19 @@ sequenceDiagram
   else committed
     Repo-->>TM: committed
     TM->>TM: commit immutable snapshot + publish event
-    TM-->>TC: confirmed task snapshot
-    TC->>TC: resolve phraseUid / phraseIndex; Apply clears old uid first
+    TM-->>TC: confirmed snapshot by result/read API
+    TC->>TC: resolve phraseUid / phraseIndex
     TC-->>Caller: transition complete
   end
+  Caller->>UC: Apply(draft), separate coordinated path
+  UC->>TM: prepare + commit reset (indf=0, indr=0)
+  TM->>Repo: persist task and cursors
+  Repo-->>TM: committed
+  TM-->>UC: immutable versioned snapshot
+  UC->>TC: synchronizeTask(snapshot); clear old uid
 ```
 
-Cursor persistence выполняется TaskManager repository boundary. Controller видит новый cursor только после commit. Для Apply порядок подготовки речевой отмены описан в диаграмме 2; общий паттерн подтверждения task-state здесь тот же.
+Cursor persistence выполняется TaskManager repository boundary. Изменение в памяти и новый phraseUid видимы только после commit. Ошибка/отмена возвращает явный результат без изменения cursor, phrase и controller snapshot. Apply — отдельный coordinated reset command: оба cursor становятся 0 только после commit. Событие не является единственным путём передачи значения: вызывающий получает versioned snapshot из результата команды или повторно читает его.
 
 ### Диаграмма 4. Речевая операция и отмена
 
@@ -335,7 +388,41 @@ ASR engine/session registry, event routing и lifecycle считаются су�
 
 ## 9. Reverse mode и настройки
 
-Операция `TrainingController.setDirection(value)` должна быть единственной точкой изменения направления для тренировки. Она сериализуется с переходами, просит TaskManager/SettingsRepository сохранить `reverseMode`, затем выбирает cursor направления из подтверждённого task snapshot и заново разрешает phrase uid. ASR engine id пересчитывается по уже существующей `getAsrEngineId()` логике после публикации настройки. Пока миграция не завершена, `Settings` вызывает фасад, который внутри синхронно обновляет settings и информирует controller; прямой setter в компоненте постепенно запрещается.
+Единственная публичная команда — `SetTrainingDirectionUseCase.execute(reverseMode)`. Настройка остаётся app setting, а не полем TaskManager. Use case сериализуется с cursor transition, сначала сохраняет новое значение, затем передаёт только подтверждённое направление TrainingController. При ошибке persistence старое направление остаётся активным; controller восстанавливает прежнее состояние.
+
+При неактивной тренировке controller сохраняет inactive phase и разрешает phraseUid по cursor нового направления, но не запускает речь. При активной тренировке use case сначала сохраняет recovery snapshot и отменяет текущую речевую операцию, поскольку изменятся вопрос/ответ и потенциально ASR engine; после persistence controller выбирает отдельный сохранённый cursor `indr`/`indf`, разрешает новую phraseUid и запускает новую операцию. Отменённая session не переиспользуется. Если setting persistence падает, восстанавливается старая phrase/direction; если тренировка была активна — запускается новая речевая операция с прежней настройкой.
+
+Направление не разворачивает `itemUids`: текущий тренажёр использует `toReverse(rawItem)` для ориентации пары, а индекс получает через выбранный cursor. Выбор cursor и разрешение phraseUid выполняет только TrainingController по одному подтверждённому `reverseMode`; остальные компоненты получают snapshot.
+
+```mermaid
+sequenceDiagram
+  actor UI as Settings
+  participant UC as SetTrainingDirectionUseCase
+  participant Repo as SettingsRepository
+  participant TC as TrainingController
+  participant SO as SpeechOrchestrator
+  UI->>UC: execute(reverseMode)
+  UC->>TC: capture prior state
+  opt training active
+    UC->>TC: suspend
+    TC->>SO: cancel current speech operation
+  end
+  UC->>Repo: persist reverseMode
+  alt persistence fails
+    Repo-->>UC: error; old setting retained
+    UC->>TC: restore old phrase/direction/phase
+    opt was active
+      TC->>SO: start a new old-direction operation
+    end
+  else persisted
+    Repo-->>UC: confirmed direction
+    UC->>TC: synchronize direction + task snapshot
+    TC->>TC: select saved indr/indf; resolve phraseUid
+    opt was active
+      TC->>SO: start new operation for selected phrase
+    end
+  end
+```
 
 Для неизменяемости task state: `getAppSettingValue('taskList')` временно возвращает deep clone для массивов/объектов и setter клонирует input. Долгосрочно task ключи доступны только repository/TaskManager; generic settings API исключает `taskList`/`selectedTaskName` из публичного write type либо помечается deprecated. Чтение прочих scalar settings остаётся без изменений. Совместимость persisted JSON сохраняется: имена полей и legacy selected task normalization прежние.
 
@@ -344,7 +431,7 @@ Cloud sync обрабатывает payload через один `SettingsSyncSer
 ## 10. TaskEditor / ErrorItems / функции построения
 
 - Разделить `TaskDraft` от `LearnTask`. Любое изменение slider/topic/selection меняет только локальный draft; выбор dropdown выбирает объект draft, не выбранный активный task.
-- `TaskManager.preview(draft, {now})` или чистая функция `buildTaskItems(input)` принимает `items`, task config, `errorItemUids`, `reverseMode`, `now`. Ни чтения settings, ни React, ни `Date.now()` внутри domain logic.
+- `TaskManager.preview(draft, {now})` или чистая функция `buildTaskItems(input)` принимает `items`, task config, `errorItemUids`, confirmed `reverseMode`, `now`. Ни чтения settings, ни React, ни `Date.now()` внутри domain logic.
 - Инжектировать `Clock.now()` в TaskManager/use case и `CreateTask`-замену; один `now` передавать во все категории/preview строки, чтобы таблица и список совпадали.
 - `ErrorItems` остаётся специальной задачей в application/domain: `addErrorItem(uid)` idempotent, не дублирует uid, ограничение task count и политика удаления задаются явным контрактом. Константы не экспортировать из TaskEditor.
 - `Apply` обновляет активный выбранный task атомарно по правилам выше. `Save as` создаёт и сохраняет новый task, но отдельно решить, должен ли он активироваться немедленно; текущий UI сохраняет его selected. `Reload` возвращает draft из активного TaskManager snapshot и заново строит preview на локальном `loadedItems`.
@@ -356,11 +443,11 @@ Cloud sync обрабатывает payload через один `SettingsSyncSer
 2. **SpeechTrainerPhrase:** оставить отображение, сравнение текста/кнопки и подписку; переносить phrase state, match/Next transition, current phrase resolution и cancellation в TrainingController небольшими подэтапами. ErrorItems вызывает TaskManager.
 3. **TrainerActions/voice commands:** dependency `nextPhrase` заменяется injection `TrainingController.next`; voice-command executor сохраняет cancellation predicate и не обращается к React refs.
 4. **Score:** заменить `getSelectedTaskTopics/getItemUid/GetLearnTaskUid` на read snapshots/selectors. Не давать Score право менять cursor.
-5. **Settings:** reverse mode направить через controller/settings facade. Остальные settings оставить на generic API. Cloud sync — через SettingsSyncService.
+5. **Settings:** reverse mode направить только через `SetTrainingDirectionUseCase`. Остальные settings оставить на generic API. Cloud sync — через SettingsSyncService.
 6. **debugCommands:** команды диагностики читают TaskManager; cloud import использует внешнюю snapshot команду. Удалить только после миграции API.
 7. **AsrService:** `getAsrEngineId` продолжает получать подтверждённый direction. AudioCapture/PCM routing/lifecycle не менять в рамках этой задачи.
 
-Порядок создания в `App.tsx`: settings repository + phrase/result repositories → SpeechOrchestrator (адаптер над существующими сервисами) → TaskManager → TrainingController (получает task port и speech port) → Apply coordinator/SettingsSyncService → TrainerActions (получает controller) → React tree. Связь event subscription и teardown принадлежит composition root. Чтобы избежать цикла TaskManager↔TrainingController, `ApplyTaskUseCase` получает оба порта и оркестрирует prepare/cancel → persistence → commit/sync.
+Порядок создания в `App.tsx`: settings repository + phrase/result repositories → SpeechOrchestrator (адаптер над существующими сервисами) → TaskManager → TrainingController (получает task read/transition port и speech port) → `ApplyTaskUseCase`, `SetTrainingDirectionUseCase` и SettingsSyncService → TrainerActions (получает controller) → React tree. Связь event subscription и teardown принадлежит composition root. TaskManager не инжектирует controller; только use cases получают оба порта и координируют межкомпонентный процесс без циклических импортов.
 
 ## 12. План рефакторинга
 
@@ -368,11 +455,11 @@ Cloud sync обрабатывает payload через один `SettingsSyncSer
 |---|---|---|---|---|
 | 1. Контракты и characterization | Новые `tasks/*Contracts`, `training/*Contracts`; тесты cursor/apply semantics | Пока ничего | Зафиксировать wrap, direction, persistence errors, existing ASR guards | Контракты согласованы; исходные гарантии покрыты тестами |
 | 2. Task domain | Новый чистый builder/model; `getNextItemUid.ts`, `TaskEditor.tsx` | `CreateTask` с неявным `Date.now`, скрытое чтение store в build | Builder boundary/time/ErrorItems inputs, preview determinism | Одинаковый набор входов даёт одинаковые itemUids |
-| 3. TaskManager и repository | `settings.ts`, новый TaskManager/SettingsTaskRepository | Прямой task setter и `getItemUid('next')` | Load/save/select/create/draft/error/failure/copy mutation/cursor transaction | Task mutations принадлежат менеджеру; persisted JSON совместим |
+| 3. TaskManager и repository | `settings.ts`, новый TaskManager/SettingsTaskRepository | Прямой task setter и `getItemUid('next')` | Load/save/select/create/draft/error/failure/copy mutation/cursor transaction; заменить тест, ожидающий advance при persistence failure | Task mutations принадлежат менеджеру; persisted JSON совместим; cursor меняется только после commit |
 | 4. TaskEditor integration | `TaskEditor.tsx` | UI сохранение через settings; local taskList как источник активного state | draft isolation, Save as, Reload stale array, Apply failure | Любое редактирование до Apply не меняет active task |
-| 5. TrainingController | Новый controller, `SpeechTrainerPhrase.tsx`, cursor helpers | React phraseIndex как primary state; matched/Next duplicate paths | forward/reverse/empty/uid resolve; persistence errors не меняют cursor | Controller без React и владеет phraseUid/transition |
+| 5. TrainingController | Новый controller, `SpeechTrainerPhrase.tsx`, cursor helpers | React phraseIndex как primary state; matched/Next duplicate paths | forward/reverse/empty/uid resolve; failure/cancel не меняют cursor/phrase; recovery snapshot | Controller без React и владеет phraseUid/transition |
 | 6. Speech/actions integration | `TrainerActions.ts`, `SpeechTrainerPhrase.tsx`, `speechOrchestrator.ts` при нужде только API | `nextPhraseHandlerRef`, UI callback DI | cancel in-flight, stale session, old generation, repeat/Next | TrainerActions вызывает controller; orchestrator отдельный |
-| 7. Score/Settings/cloud sync | `Score.tsx`, `Settings.tsx`, `debugCommands.ts`, `settings.ts` | Все прямые task/reverse writes через store; внешний cloud replace | stats selectors, reverse sync, cloud update/reload and active task event | Нет устаревшего TaskManager cache; прочие settings не теряются |
+| 7. Score/Settings/cloud sync | `Score.tsx`, `Settings.tsx`, `debugCommands.ts`, `settings.ts`, `SetTrainingDirectionUseCase` | Все прямые task/reverse writes через store; внешний cloud replace | stats selectors, единственная direction command, cloud update/reload and active task reconciliation | Нет устаревшего TaskManager cache; прочие settings не теряются |
 | 8. Удаление legacy и проверка | consumers, helpers, `App.tsx`, tests | Deprecated task APIs после нулевого числа потребителей | полный регрессионный набор persistence/cancellation/ASR | Поиск не находит обходов; инварианты и runtime wiring подтверждены |
 
 Каждый этап должен быть отдельным небольшим изменением. На этапах 3–7 временный compatibility adapter допускает старые читатели, но все новые записи направляются в TaskManager. Не удалять helper API, пока `rg` не подтвердит отсутствие потребителей.
@@ -382,25 +469,24 @@ Cloud sync обрабатывает payload через один `SettingsSyncSer
 Набор тестов расширять вместе с этапами, сохраняя существующие тесты как characterization.
 
 - **TaskManager:** загрузка/нормализация и совместимость JSON; create/update/select; draft isolation; ErrorItems deduplication; builder deterministic `now`; repository failure; read/write copy isolation; только task patch меняет task поля и не теряет остальные settings.
-- **TrainingController:** initial sync по активному cursor; phraseUid→loaded index; matched/Next единый переход; wrap; обе стороны `indf`/`indr`; direction switch; пустое задание; Apply всегда очищает старый uid, даже если он присутствует в новом списке; новое задание начинается с индекса 0.
-- **Apply integration/concurrency:** happy path event order; сохранение падает до activation; cancel вызванной операции + восстановление старой phrase; stale ASR after Apply; две быстрые Apply; cursor update одновременно с подготовкой Apply; task revision mismatch; внешний cloud replace.
-- **Settings persistence:** сохранить текущие `settingsTaskCursorPersistence.test.ts` guarantees: cancellation до/во время DELETE/INSERT, race native commit. Расширить транзакционный тест для полного Task Apply, сериализованных settings writers, сохранения не связанных task настроек.
+- **TrainingController:** initial sync по активному cursor; phraseUid→loaded index; matched/Next единый переход; wrap; обе стороны `indf`/`indr`; direction switch через единственную use case; пустое задание; Apply всегда очищает старый uid, даже если он присутствует в новом списке; новое задание начинается с индекса 0; recovery без повторного использования старой ASR session.
+- **Apply integration/concurrency:** happy path event order; сохранение падает до activation; cancel активной операции + восстановление старой phrase и запуск новой session только если ранее active; stale ASR после Apply и recovery; две быстрые Apply; cursor update одновременно с подготовкой Apply; task revision mismatch; успешная persistence при временном sync failure, идемпотентный reconciliation и отбрасывание stale revision; внешний cloud replace.
+- **Settings persistence:** сохранить `settingsTaskCursorPersistence.test.ts` гарантии транзакционной отмены до/во время DELETE/INSERT и race native commit. Расширить тесты на полный Task Apply, serialized writers и сохранение unrelated settings.
 - **Speech regression:** сохранить `AsrServiceLifecycle`, `AsrSessionRegistry`, `AsrEventRouter`, `speechOrchestrator`, `trainingAsrResultHandler`, command session manager tests. Не менять model engineId/sessionId, role routing, PCM/AudioCapture lifecycle.
 - **UI thinness:** компонентные тесты для подписки/unsubscribe, отображения snapshots, нажатий как вызовов сервисов; не тестировать там domain cursor algorithm.
 
 Найденные релевантные текущие тесты: `__tests__/taskCursorAdvance.test.ts`, `settingsTaskCursorPersistence.test.ts`, `TrainerActions.test.ts`, `speechOrchestrator.test.ts`, `trainingAsrResultHandler.test.ts`, `AsrServiceLifecycle.test.ts`, `AsrSessionRegistry.test.ts`, `AsrEventRouter.test.ts`, `App.test.tsx`. Тестов непосредственно TaskEditor/SpeechTrainerPhrase в просмотренном списке нет.
 
+Текущий `taskCursorAdvance.test.ts` содержит тест `persistence failure still advances for the existing Skip Phrase behavior`. Его ожидаемый результат нужно намеренно изменить: метод возвращает `{status:'failed', error}`, active task cursor остаётся прежним и setter не вызывается. Проверки успешного persistence, cancellation, wrap и отсутствия двойного шага сохранить. `settingsTaskCursorPersistence.test.ts` сохраняет проверку cancellation/rollback; дополнительно подтвердить, что ни при одной ошибке/отмене in-memory cursor не коммитится. Это целевое изменение поведения, а не попытка сохранить старую семантику helper.
+
 ## 14. Открытые продуктовые/технические вопросы
 
-1. Подтвердить, что «первая фраза reverse» — `itemUids[0]` с reverse mapping вопрос/ответ (так работает текущий код), а не последний элемент.
-2. При переключении reverse mode оставлять отдельный progress каждого направления или удерживать текущий phrase uid? Сегодня используются отдельные cursors; код поддерживает первый вариант.
-3. При неудаче Apply после успешной отмены, автоматически возобновлять старый prompt/ASR или оставаться в idle с той же видимой фразой и кнопкой продолжения? Для инварианта достаточно не терять phrase/cursor.
-4. Должна ли Save as активировать новый task? Текущая реализация выбирает его и сохраняет как selected.
-5. Что делать с пустым заданием: разрешить Apply с `phraseUid=null` и остановленной речью или считать draft невалидным?
-6. Нужно ли применять новую конфигурацию ErrorItems к активному task немедленно при каждой ошибке ответа, и как удалять uid из неё после успешного ответа?
-7. При cloud sync, меняющем активное задание, использовать Apply semantics (reset cursor/phrase) или восстанавливать облачные cursors? Текущая payload синхронизация заменяет весь taskList; отдельного правила нет.
-8. Допустимы ли повторные быстрые Apply как FIFO или latest-wins до начала persistence? Нужна UX политика для disable Apply/in-progress.
-9. Следует ли разделить task storage в отдельную таблицу в будущей миграции, или JSON snapshot является долгосрочным форматом? Для описанного рефакторинга изменение схемы не требуется.
+1. Должна ли Save as активировать новый task? Текущая реализация выбирает его и сохраняет как selected; новый Apply coordinator может оставить сохранение отделённым от Apply.
+2. Нужно ли применять новую конфигурацию ErrorItems к активному task немедленно при каждой ошибке ответа, и как удалять uid из неё после успешного ответа?
+3. При cloud sync, меняющем активное задание, использовать Apply semantics (reset cursor/phrase) или восстанавливать облачные cursors? Текущая payload синхронизация заменяет весь taskList; отдельного правила нет.
+4. Следует ли разделить task storage в отдельную таблицу в будущей миграции, или JSON snapshot является долгосрочным форматом? Для описанного рефакторинга изменение схемы не требуется.
+
+Решены данным уточнением и больше не являются открытыми: reverse использует отдельные сохранённые cursors без перестановки массива; неудачный Apply возобновляет ранее активную фразу новой речевой операцией; пустой task приводит к `phraseUid=null`; быстрые Apply сериализуются; успешная persistence с временной ошибкой синхронизации сохраняет новый active task и требует идемпотентного reconciliation.
 
 ## 15. Файлы, изученные при анализе
 
