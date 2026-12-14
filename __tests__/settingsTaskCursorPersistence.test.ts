@@ -7,14 +7,20 @@ jest.mock('../src/db/speechDb', () => {
   };
 });
 
-import {applyAppSettingsPayload, commitTaskSettingsProjection, getAppSettingValue, setAppSettingValue} from '../src/db/settings';
+import {
+  applyAppSettingsPayload,
+  commitTaskSettingsProjection,
+  getAppSettingValue,
+  publishTaskSettings,
+  runTaskTrainingCommand,
+  setAppSettingValue,
+} from '../src/db/settings';
 import {
   saveTaskCursorProjectionToDb,
   saveTaskSettingsProjectionToDb,
   TaskCursorPersistenceOutcomeUnknownError,
 } from '../src/db/settings';
 import {advanceTaskCursorIfActive, LearnTask} from '../src/helpers/getNextItemUid';
-import {trainingCommandQueue} from '../src/application/TrainingCommandQueue';
 
 type Query = {
   sql: string;
@@ -56,16 +62,15 @@ describe('task cursor settings persistence', () => {
       };
       return promise;
     });
-    await trainingCommandQueue.run('test-seed-task-settings', () => {
-      setAppSettingValue('taskList', [{...task}]);
-      setAppSettingValue('selectedTaskName', task.name);
+    await runTaskTrainingCommand('test-seed-task-settings', context => {
+      publishTaskSettings([{...task}], task.name, context);
     });
   });
 
   test('aborts the transaction before inserting a projected cursor when cancelled during DELETE', async () => {
     let cancelled = false;
     const projected = [{...task, indf: 1}];
-    const saving = trainingCommandQueue.run('test-cursor-write', () => saveTaskCursorProjectionToDb(projected, () => cancelled));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
 
     expect(queries[0].sql).toBe('DELETE FROM appSettings;');
@@ -105,7 +110,7 @@ describe('task cursor settings persistence', () => {
   test('aborts if cancellation arrives while the projected INSERT is pending', async () => {
     let cancelled = false;
     const projected = [{...task, indf: 1}];
-    const saving = trainingCommandQueue.run('test-cursor-write', () => saveTaskCursorProjectionToDb(projected, () => cancelled));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
 
     queries[0].success?.(tx, {});
@@ -119,7 +124,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('commits the projected settings snapshot when the transition remains active', async () => {
-    const saving = trainingCommandQueue.run('test-cursor-write', () => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
     const insert = queries[1];
@@ -133,7 +138,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('persists TaskEditor cursor projection without changing in-memory settings first', async () => {
-    const saving = trainingCommandQueue.run('test-settings-write', () => saveTaskSettingsProjectionToDb([{...task, indf: 1}], 'Cursor task'));
+    const saving = runTaskTrainingCommand('test-settings-write', context => saveTaskSettingsProjectionToDb([{...task, indf: 1}], 'Cursor task', context));
     await new Promise<void>(resolve => setImmediate(resolve));
 
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
@@ -150,8 +155,8 @@ describe('task cursor settings persistence', () => {
   });
 
   test('task snapshot persistence and publication reject callers outside the shared queue', async () => {
-    await expect(saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false))
-      .rejects.toThrow('must run inside TrainingCommandQueue');
+    await expect(saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false, undefined as never))
+      .rejects.toThrow('active TrainingCommandQueue context');
     expect(() => setAppSettingValue('taskList', [{...task, indf: 1}]))
       .toThrow('can only be published from a TrainingCommandQueue command');
     expect(queries).toHaveLength(0);
@@ -159,7 +164,7 @@ describe('task cursor settings persistence', () => {
 
   test('TaskEditor projection waits behind an active cursor command and publishes after commit', async () => {
     let release!: () => void;
-    const blocker = trainingCommandQueue.run('pending-cursor', () => new Promise<void>(resolve => { release = resolve; }));
+    const blocker = runTaskTrainingCommand('pending-cursor', async () => new Promise<void>(resolve => { release = resolve; }));
     const committing = commitTaskSettingsProjection([{...task, indf: 1}], 'Cursor task');
     await Promise.resolve();
     expect(queries).toHaveLength(0);
@@ -178,7 +183,7 @@ describe('task cursor settings persistence', () => {
 
   test('external settings replacement is queued and published only after its snapshot commits', async () => {
     let release!: () => void;
-    const blocker = trainingCommandQueue.run('pending-cursor', () => new Promise<void>(resolve => { release = resolve; }));
+    const blocker = runTaskTrainingCommand('pending-cursor', async () => new Promise<void>(resolve => { release = resolve; }));
     const replacement = applyAppSettingsPayload({taskList: [{...task, indf: 1}], selectedTaskName: 'Cursor task'});
     await Promise.resolve();
     expect(queries).toHaveLength(0);
@@ -223,7 +228,7 @@ describe('task cursor settings persistence', () => {
       return Promise.resolve();
     });
 
-    const saving = trainingCommandQueue.run('test-cursor-write', () => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     firstQueries[0].success?.(firstTransaction, {});
     firstQueries[1].success?.(firstTransaction, {});
@@ -260,7 +265,7 @@ describe('task cursor settings persistence', () => {
       return Promise.reject(new Error('compensating settings write failed'));
     });
 
-    const saving = trainingCommandQueue.run('test-cursor-write', () => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     firstQueries[0].success?.(firstTransaction, {});
     firstQueries[1].success?.(firstTransaction, {});

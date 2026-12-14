@@ -14,11 +14,11 @@ import {
   commitTaskSettingsProjection,
   getAppSettingValue,
   loadAppSettingsFromDb,
+  publishTaskList,
+  runTaskTrainingCommand,
   saveTaskSettingsProjectionToDb,
   SettingsSnapshotOutcomeUnknownError,
-  setAppSettingValue,
 } from '../db/settings';
-import {trainingCommandQueue} from '../application/TrainingCommandQueue';
 import {
   initSpeechDb,
   loadAllPhrases,
@@ -266,7 +266,7 @@ function TaskSlider({
 export const ErrorItemsTask = "ErrorItems";
 export const ErrorItemsTaskTopic = "Err";
 export async function addItemToErrorTask(item: SpItem) {
-  await trainingCommandQueue.run('append-error-item-task', async () => {
+  await runTaskTrainingCommand('append-error-item-task', async context => {
   const taskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({
     ...task,
     itemUids: [...task.itemUids],
@@ -282,10 +282,10 @@ export async function addItemToErrorTask(item: SpItem) {
     errTask.itemUids.push(item.uid);
   }
   const selectedTaskName = getAppSettingValue<string>('selectedTaskName');
-  const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName);
+  const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context);
   if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
   if (outcome.status !== 'committed') throw new Error('ErrorItems settings were not committed');
-  setAppSettingValue('taskList', taskList);
+  publishTaskList(taskList, context);
   });
 }
 

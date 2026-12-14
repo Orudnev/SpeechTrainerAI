@@ -1,37 +1,30 @@
 jest.mock('../src/db/settings', () => ({
   getAppSettingValue: jest.fn(),
   setAppSettingValue: jest.fn(),
+  publishTaskList: jest.fn((value: LearnTask[]) => setAppSettingValue('taskList', value)),
+  runTaskTrainingCommand: jest.fn((_command: string, execute: (context: unknown) => unknown) => execute({})),
 }));
 jest.mock('../src/db/speechDb', () => ({MSS: jest.fn()}));
 jest.mock('../src/helpers/buildResultUpdate', () => ({minItemInterval: 0}));
 
 import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
 import {
-  advanceTaskCursorIfActive as advanceCursor,
+  advanceTaskCursorIfActive,
   CursorTransitionOutcomeUnknownError,
   getItemUid,
   getNextTaskCursor,
   getTaskItemIndex,
   LearnTask,
 } from '../src/helpers/getNextItemUid';
-import {TrainingCommandQueue} from '../src/application/TrainingCommandQueue';
 
 const task: LearnTask = {
   name: 'Task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
   itemUids: ['first', 'second'], indf: 0, indr: 0,
 };
 let taskList: LearnTask[];
-let taskQueue: TrainingCommandQueue;
-
-function advanceTaskCursorIfActive(
-  ...args: Parameters<typeof advanceCursor>
-) {
-  return advanceCursor(...args, taskQueue);
-}
 
 describe('task cursor advancement', () => {
   beforeEach(() => {
-    taskQueue = new TrainingCommandQueue();
     taskList = [{...task}];
     (getAppSettingValue as jest.Mock).mockImplementation((key: string) => {
       if (key === 'taskList') return taskList;

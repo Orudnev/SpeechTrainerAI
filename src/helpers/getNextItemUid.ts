@@ -1,7 +1,7 @@
-import { getAppSettingValue, setAppSettingValue } from "../db/settings";
+import {getAppSettingValue, publishTaskList, runTaskTrainingCommand} from '../db/settings';
 import { MSS, SpItem } from "../db/speechDb";
 import { minItemInterval } from "./buildResultUpdate";
-import {PersistenceOutcome, TrainingCommandQueue, trainingCommandQueue} from '../application/TrainingCommandQueue';
+import type {CommandContext, PersistenceOutcome} from '../application/TrainingCommandQueue';
 
 export function getInterval(item: SpItem, isReverse: boolean) {
   return isReverse ? item.intr ?? 0 : item.intf ?? 0;
@@ -147,16 +147,9 @@ export function projectTaskCursor(
   cursor: number,
 ): LearnTask[] {
   return taskList.map(candidate => {
-    if (candidate !== task) return candidate;
+    if (candidate.name !== task.name) return candidate;
     return isReverse ? {...candidate, indr: cursor} : {...candidate, indf: cursor};
   });
-}
-
-/** Applies a previously persisted cursor to the in-memory task state. */
-function setTaskCursor(task: LearnTask, isReverse: boolean, cursor: number): void {
-  if (isReverse) task.indr = cursor;
-  else task.indf = cursor;
-  setAppSettingValue('taskList', getAppSettingValue<LearnTask[]>('taskList'));
 }
 
 export class CursorTransitionOutcomeUnknownError extends Error {
@@ -174,11 +167,14 @@ export async function advanceTaskCursorIfActive(
   task: LearnTask,
   isReverse: boolean,
   isCancelled: () => boolean,
-  persistProjection: (taskList: LearnTask[], isCancelled: () => boolean) => Promise<boolean | PersistenceOutcome>,
+  persistProjection: (
+    taskList: LearnTask[],
+    isCancelled: () => boolean,
+    context: CommandContext,
+  ) => Promise<boolean | PersistenceOutcome>,
   onPersistenceError: (error: unknown) => void,
-  queue: TrainingCommandQueue = trainingCommandQueue,
 ): Promise<LearnTask | null> {
-  return queue.run(isReverse ? 'advance-reverse-cursor' : 'advance-forward-cursor', async () => {
+  return runTaskTrainingCommand(isReverse ? 'advance-reverse-cursor' : 'advance-forward-cursor', async context => {
     if (isCancelled()) return null;
     const confirmedCursor = isReverse ? task.indr : task.indf;
     const nextCursor = getNextTaskCursor(task, isReverse);
@@ -187,7 +183,7 @@ export async function advanceTaskCursorIfActive(
 
     let persistenceOutcome: boolean | PersistenceOutcome;
     try {
-      persistenceOutcome = await persistProjection(projectedTaskList, isCancelled);
+      persistenceOutcome = await persistProjection(projectedTaskList, isCancelled, context);
     } catch (error) {
       onPersistenceError(error);
       if (error && typeof error === 'object' &&
@@ -221,15 +217,16 @@ export async function advanceTaskCursorIfActive(
     }
 
     const currentTaskList = getAppSettingValue<LearnTask[]>('taskList');
-    const currentCursor = isReverse ? task.indr : task.indf;
-    if (!currentTaskList.includes(task) || currentCursor !== confirmedCursor) {
+    const currentTask = currentTaskList.find(candidate => candidate.name === task.name);
+    const currentCursor = currentTask && (isReverse ? currentTask.indr : currentTask.indf);
+    if (!currentTask || currentCursor !== confirmedCursor) {
       throw new CursorTransitionOutcomeUnknownError(
         'Task or cursor changed while its persisted projection was pending; reconciliation is required',
       );
     }
 
-    setTaskCursor(task, isReverse, nextCursor);
-    return task;
+    publishTaskList(projectedTaskList, context);
+    return projectedTaskList.find(candidate => candidate.name === task.name) ?? null;
   });
 }
 

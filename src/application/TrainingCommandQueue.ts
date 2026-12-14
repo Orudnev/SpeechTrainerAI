@@ -1,19 +1,44 @@
-export type ReconciliationBarrier = {
-  readonly id: number;
+import {TrainingReconciliationCoordinator, ReconciliationBarrier, ReconciliationDiagnostic} from './TrainingReconciliationCoordinator';
+
+declare const commandContextBrand: unique symbol;
+export type CommandContext = {
+  readonly commandId: number;
+  readonly generation: number;
   readonly command: string;
-  readonly cause: unknown;
-  readonly createdAt: number;
+  readonly [commandContextBrand]: true;
 };
 
-export type ReconciliationHandler = (barrier: ReconciliationBarrier) => Promise<void>;
 export type PersistenceOutcome =
   | {status: 'committed'}
   | {status: 'not-committed'; reason?: unknown}
   | {status: 'unknown'; error: unknown};
 
+export type ReconciliationToken = {
+  readonly barrierId: number;
+  readonly commandGeneration: number;
+  readonly recoveryGeneration: number;
+};
+
+export type ReconciliationRead<S> = (
+  token: ReconciliationToken,
+  signal: AbortSignal,
+) => Promise<S>;
+export type ReconciliationPublish<S> = (snapshot: S, token: ReconciliationToken) => boolean;
+
+export type TrainingCommandRuntime<S> = {
+  run<T>(command: string, execute: (context: CommandContext) => Promise<T> | T, signal?: AbortSignal): Promise<T>;
+  assertActiveContext(context: CommandContext): void;
+  getActiveBarrier(): Readonly<ReconciliationBarrier> | null;
+  getReconciliationDiagnostics(): ReconciliationDiagnostic[];
+  retryPendingReconciliation(): Promise<void>;
+  cancelActiveReconciliation(): void;
+  shutdown(reason?: unknown): void;
+};
+
 type QueueEntry = {
   command: string;
-  execute: () => Promise<unknown> | unknown;
+  generation: number;
+  execute: (context: CommandContext) => Promise<unknown> | unknown;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
   signal?: AbortSignal;
@@ -21,116 +46,138 @@ type QueueEntry = {
   cancelled: boolean;
 };
 
-/** The sole FIFO/barrier owner for shared Task/Training persistence commands. */
-export class TrainingCommandQueue {
-  private readonly pending: QueueEntry[] = [];
-  private running = false;
-  private executingCommand = false;
-  private closed = false;
-  private barrier: ReconciliationBarrier | null = null;
-  private nextBarrierId = 1;
-  private reconciliationHandler: ReconciliationHandler | null = null;
+/** Creates one encapsulated queue/coordinator pair; app code receives no barrier controls. */
+export function createTrainingCommandRuntime<S>(
+  readPersistedSnapshot: ReconciliationRead<S>,
+  publishRecoveredSnapshot: ReconciliationPublish<S>,
+): TrainingCommandRuntime<S> {
+  const pending: QueueEntry[] = [];
+  const activeContexts = new WeakSet<object>();
+  let running = false;
+  let closed = false;
+  let nextCommandId = 1;
+  let nextGeneration = 1;
+  let activeBarrier: ReconciliationBarrier | null = null;
+  let coordinator!: TrainingReconciliationCoordinator<S>;
 
-  setReconciliationHandler(handler: ReconciliationHandler): void {
-    this.reconciliationHandler = handler;
-  }
-
-  run<T>(command: string, execute: () => Promise<T> | T, signal?: AbortSignal): Promise<T> {
-    if (this.closed) return Promise.reject(new Error('TrainingCommandQueue is shut down'));
-    if (signal?.aborted) return Promise.reject(new Error(`Command cancelled before enqueue: ${command}`));
-
-    return new Promise<T>((resolve, reject) => {
-      const entry: QueueEntry = {
-        command, execute, resolve: value => resolve(value as T), reject, signal, cancelled: false,
-      };
-      if (signal) {
-        entry.abortListener = () => {
-          if (this.pending.includes(entry)) {
-            entry.cancelled = true;
-            reject(new Error(`Command cancelled while queued: ${command}`));
-            void this.pump();
-          }
-        };
-        signal.addEventListener('abort', entry.abortListener, {once: true});
-      }
-      this.pending.push(entry);
-      void this.pump();
-    });
-  }
-
-  get activeBarrier(): ReconciliationBarrier | null {
-    return this.barrier;
-  }
-
-  get isExecutingCommand(): boolean {
-    return this.executingCommand;
-  }
-
-  /** Only the reconciliation coordinator can release a barrier, by exact id. */
-  confirmReconciled(barrierId: number): void {
-    if (!this.barrier || this.barrier.id !== barrierId) return;
-    this.barrier = null;
-    void this.pump();
-  }
-
-  shutdown(reason: unknown = new Error('TrainingCommandQueue shut down')): void {
-    if (this.closed) return;
-    this.closed = true;
-    for (const entry of this.pending.splice(0)) {
-      if (entry.signal && entry.abortListener) entry.signal.removeEventListener('abort', entry.abortListener);
-      if (!entry.cancelled) entry.reject(reason);
+  const assertActiveContext = (context: CommandContext): void => {
+    if (!context || !activeContexts.has(context as object)) {
+      throw new Error('Task/Training mutation requires the active TrainingCommandQueue context');
     }
-  }
+  };
 
-  private async pump(): Promise<void> {
-    if (this.running || this.closed || this.barrier) return;
-    this.running = true;
+  const releaseBarrier = (barrierId: number): void => {
+    // This closure is held only by the coordinator instance and is never returned.
+    if (!activeBarrier || activeBarrier.id !== barrierId) return;
+    activeBarrier = null;
+    void pump();
+  };
+
+  coordinator = new TrainingReconciliationCoordinator<S>(
+    readPersistedSnapshot,
+    publishRecoveredSnapshot,
+    releaseBarrier,
+  );
+
+  const establishBarrier = (entry: QueueEntry, cause: unknown): void => {
+    if (activeBarrier) return;
+    activeBarrier = Object.freeze({
+      id: nextCommandId++,
+      command: entry.command,
+      commandGeneration: entry.generation,
+      cause,
+      createdAt: Date.now(),
+    });
+    // Coordinator owns recovery and catches failures into its diagnostic state.
+    coordinator.notify(activeBarrier);
+  };
+
+  const pump = async (): Promise<void> => {
+    if (running || closed || activeBarrier) return;
+    running = true;
     try {
-      while (!this.closed && !this.barrier && this.pending.length > 0) {
-        const entry = this.pending.shift()!;
+      while (!closed && !activeBarrier && pending.length > 0) {
+        const entry = pending.shift()!;
         if (entry.signal && entry.abortListener) entry.signal.removeEventListener('abort', entry.abortListener);
         if (entry.cancelled) continue;
+        const context = Object.freeze({
+          commandId: nextCommandId++,
+          generation: entry.generation,
+          command: entry.command,
+        }) as CommandContext;
+        activeContexts.add(context as object);
         try {
-          this.executingCommand = true;
-          try {
-            const result = await entry.execute();
-            if (isUnknownPersistenceOutcome(result)) {
-              this.establishBarrier(entry.command, result.error);
-            }
-            entry.resolve(result);
-          } finally {
-            this.executingCommand = false;
-          }
+          const result = await entry.execute(context);
+          if (isUnknownOutcome(result)) establishBarrier(entry, result.error);
+          entry.resolve(result);
         } catch (error) {
           entry.reject(error);
-          if (isReconciliationRequired(error)) this.establishBarrier(entry.command, error);
+          if (requiresReconciliation(error)) establishBarrier(entry, error);
+        } finally {
+          activeContexts.delete(context as object);
         }
       }
     } finally {
-      this.running = false;
-      if (!this.closed && !this.barrier && this.pending.length > 0) void this.pump();
+      running = false;
+      if (!closed && !activeBarrier && pending.length > 0) void pump();
     }
-  }
+  };
 
-  private establishBarrier(command: string, cause: unknown): void {
-    if (this.barrier) return;
-    const barrier: ReconciliationBarrier = {
-      id: this.nextBarrierId++, command, cause, createdAt: Date.now(),
-    };
-    // Set synchronously before another queued command can be picked up.
-    this.barrier = barrier;
-    if (this.reconciliationHandler) void this.reconciliationHandler(barrier).catch(() => undefined);
-  }
+  const run = <T>(
+    command: string,
+    execute: (context: CommandContext) => Promise<T> | T,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    if (closed) return Promise.reject(new Error('TrainingCommandQueue is shut down'));
+    if (signal?.aborted) return Promise.reject(new Error(`Command cancelled before enqueue: ${command}`));
+    return new Promise<T>((resolve, reject) => {
+      const entry: QueueEntry = {
+        command,
+        generation: nextGeneration++,
+        execute,
+        resolve: value => resolve(value as T),
+        reject,
+        signal,
+        cancelled: false,
+      };
+      if (signal) {
+        entry.abortListener = () => {
+          if (!pending.includes(entry)) return;
+          entry.cancelled = true;
+          reject(new Error(`Command cancelled while queued: ${command}`));
+          void pump();
+        };
+        signal.addEventListener('abort', entry.abortListener, {once: true});
+      }
+      pending.push(entry);
+      void pump();
+    });
+  };
+
+  return {
+    run,
+    assertActiveContext,
+    getActiveBarrier: () => activeBarrier,
+    getReconciliationDiagnostics: () => coordinator.getDiagnostics(),
+    retryPendingReconciliation: () => coordinator.retryPending(),
+    cancelActiveReconciliation: () => coordinator.cancelActiveRecovery(),
+    shutdown: (reason = new Error('TrainingCommandQueue shut down')) => {
+      if (closed) return;
+      closed = true;
+      for (const entry of pending.splice(0)) {
+        if (entry.signal && entry.abortListener) entry.signal.removeEventListener('abort', entry.abortListener);
+        if (!entry.cancelled) entry.reject(reason);
+      }
+    },
+  };
 }
 
-function isReconciliationRequired(error: unknown): boolean {
+function requiresReconciliation(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' &&
     (error as {requiresReconciliation?: unknown}).requiresReconciliation === true);
 }
 
-function isUnknownPersistenceOutcome(value: unknown): value is {status: 'unknown'; error: unknown} {
+function isUnknownOutcome(value: unknown): value is {status: 'unknown'; error: unknown} {
   return Boolean(value && typeof value === 'object' &&
     (value as {status?: unknown}).status === 'unknown');
 }
-
-export const trainingCommandQueue = new TrainingCommandQueue();

@@ -1,10 +1,15 @@
 import {initSpeechDb, openSpeechDb} from './speechDb';
 import {SQLiteDatabase, SQLiteTransaction} from 'react-native-sqlite-storage';
-import { TDiagramPeriodName } from '../helpers/statistics';
-import { LearnTask } from '../helpers/getNextItemUid';
+import type {TDiagramPeriodName} from '../helpers/statistics';
+import type {LearnTask} from '../helpers/getNextItemUid';
 import { dataRows } from '../debug/testPhraseData';
-import {PersistenceOutcome, trainingCommandQueue} from '../application/TrainingCommandQueue';
-import {trainingReconciliationCoordinator} from '../application/TrainingReconciliationCoordinator';
+import {
+  CommandContext,
+  PersistenceOutcome,
+  ReconciliationToken,
+  TrainingCommandRuntime,
+  createTrainingCommandRuntime,
+} from '../application/TrainingCommandQueue';
 
 const defaultTaskSelectedTopics = Array.from(
   new Set(
@@ -92,6 +97,36 @@ const AppSettings: TsettingsItem[] = [
     defaultValue:[["he's", "he is"]]
   }
 ];
+
+let confirmedTaskSettingsRevision = 0;
+let latestConfirmedCommandGeneration = 0;
+let latestRecoveryGeneration = 0;
+let lastPublishedRecoveryGeneration = 0;
+let trainingRuntime: TrainingCommandRuntime<Record<TSettingName, any>>;
+
+function clonePlainSettingValue<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(item => clonePlainSettingValue(item)) as T;
+  if (value && typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype === Object.prototype || prototype === null) {
+      const copy: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        copy[key] = clonePlainSettingValue(item);
+      }
+      return copy as T;
+    }
+  }
+  // Preserve runtime objects such as Date, Map, class instances and functions.
+  return value;
+}
+
+function cloneTaskList(taskList: LearnTask[]): LearnTask[] {
+  return taskList.map(task => ({
+    ...task,
+    selectedTopics: [...task.selectedTopics],
+    itemUids: [...task.itemUids],
+  }));
+}
 
 function getAppSettingOrFail(name: TSettingName): TsettingsItem {
   const found = AppSettings.find(setting => setting.name === name);
@@ -188,13 +223,75 @@ function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingN
       continue;
     }
 
-    normalized[item.name] = payload[item.name] ?? item.defaultValue;
+    normalized[item.name] = clonePlainSettingValue(payload[item.name] ?? item.defaultValue);
   }
   return normalized;
 }
 
 function publishSettingsSnapshot(payload: Record<TSettingName, any>): void {
-  for (const item of AppSettings) item.value = payload[item.name];
+  for (const item of AppSettings) {
+    item.value = item.name === 'taskList'
+      ? cloneTaskList(payload.taskList)
+      : clonePlainSettingValue(payload[item.name]);
+  }
+}
+
+function recordConfirmedTaskSettings(commandGeneration: number): void {
+  confirmedTaskSettingsRevision += 1;
+  latestConfirmedCommandGeneration = Math.max(latestConfirmedCommandGeneration, commandGeneration);
+}
+
+function publishCommandSettingsSnapshot(
+  payload: Record<TSettingName, any>,
+  context: CommandContext,
+): void {
+  trainingRuntime.assertActiveContext(context);
+  publishSettingsSnapshot(payload);
+  recordConfirmedTaskSettings(context.generation);
+}
+
+export function publishTaskList(taskList: LearnTask[], context: CommandContext): void {
+  trainingRuntime.assertActiveContext(context);
+  const isolatedTaskList = cloneTaskList(taskList);
+  const selectedTask = normalizeSelectedTask(
+    getAppSettingValue<string>('selectedTaskName'),
+    isolatedTaskList,
+    getAppSettingOrFail('selectedTaskName').defaultValue,
+  );
+  getAppSettingOrFail('taskList').value = isolatedTaskList;
+  getAppSettingOrFail('selectedTaskName').value = selectedTask;
+  recordConfirmedTaskSettings(context.generation);
+}
+
+export function publishTaskSettings(
+  taskList: LearnTask[],
+  selectedTaskName: string,
+  context: CommandContext,
+): void {
+  trainingRuntime.assertActiveContext(context);
+  const isolatedTaskList = cloneTaskList(taskList);
+  const normalizedSelectedTask = normalizeSelectedTask(
+    selectedTaskName,
+    isolatedTaskList,
+    getAppSettingOrFail('selectedTaskName').defaultValue,
+  );
+  getAppSettingOrFail('taskList').value = isolatedTaskList;
+  getAppSettingOrFail('selectedTaskName').value = normalizedSelectedTask;
+  recordConfirmedTaskSettings(context.generation);
+}
+
+function publishRecoveredSnapshot(
+  snapshot: Record<TSettingName, any>,
+  token: ReconciliationToken,
+): boolean {
+  if (token.commandGeneration < latestConfirmedCommandGeneration) return false;
+  if (token.recoveryGeneration < latestRecoveryGeneration) return false;
+  if (token.recoveryGeneration === lastPublishedRecoveryGeneration) return true;
+  publishSettingsSnapshot(snapshot);
+  confirmedTaskSettingsRevision += 1;
+  latestConfirmedCommandGeneration = Math.max(latestConfirmedCommandGeneration, token.commandGeneration);
+  lastPublishedRecoveryGeneration = token.recoveryGeneration;
+  return true;
 }
 
 function normalizeSettingValueByDefaultValue(
@@ -226,8 +323,8 @@ export function getAppSettingValue<T = any>(name: TSettingName): T {
   const result = normalizeSettingValueByDefaultValue(
     setting.value,
     setting.defaultValue,
-  ) as T;
-  return result;
+  );
+  return clonePlainSettingValue(result) as T;
 }
 
 export function getSelectedTask():LearnTask|undefined{
@@ -241,11 +338,25 @@ export function getSelectedTask():LearnTask|undefined{
 }
 
 export function setAppSettingValue(name: TSettingName, value: any) {
-  if ((name === 'taskList' || name === 'selectedTaskName') && !trainingCommandQueue.isExecutingCommand) {
-    throw new Error(`${name} can only be published from a TrainingCommandQueue command`);
+  if (name === 'taskList' || name === 'selectedTaskName') {
+    throw new Error(`${name} must be published with a queue-owned task-state publication API`);
   }
   const setting = getAppSettingOrFail(name);
-  setting.value = value;
+  setting.value = clonePlainSettingValue(value);
+}
+
+export function getConfirmedTaskSettingsSnapshot(): {
+  revision: number;
+  commandGeneration: number;
+  taskList: LearnTask[];
+  selectedTaskName: string;
+} {
+  return {
+    revision: confirmedTaskSettingsRevision,
+    commandGeneration: latestConfirmedCommandGeneration,
+    taskList: getAppSettingValue<LearnTask[]>('taskList'),
+    selectedTaskName: getAppSettingValue<string>('selectedTaskName'),
+  };
 }
 
 function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> {
@@ -280,13 +391,13 @@ function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> 
 
 export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
   const snapshot = settingsObjectFromPayload(payload);
-  await trainingCommandQueue.run('replace-app-settings-payload', async () => {
+  await runTaskTrainingCommand('replace-app-settings-payload', async context => {
     await initSpeechDb();
     const db = await openSpeechDb();
     const outcome = await writeSettingsSnapshot(db, snapshot);
     if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
     if (outcome.status === 'not-committed') throw new Error('Settings payload was not committed');
-    publishSettingsSnapshot(snapshot);
+    publishCommandSettingsSnapshot(snapshot, context);
   });
 }
 
@@ -316,21 +427,21 @@ function buildSettingsObjectFromMemory(
       continue;
     }
 
-    nextPayload[item.name] = item.value ?? item.defaultValue;
+    nextPayload[item.name] = clonePlainSettingValue(item.value ?? item.defaultValue);
   }
 
   return nextPayload;
 }
 
 export async function loadAppSettingsFromDb() {
-  await trainingCommandQueue.run('reload-app-settings', async () => {
+  await runTaskTrainingCommand('reload-app-settings', async context => {
     const snapshot = await readPersistedSettingsSnapshot();
-    publishSettingsSnapshot(snapshot);
+    publishCommandSettingsSnapshot(snapshot, context);
   });
 }
 
 export async function saveAppSettingsToDb() {
-  await trainingCommandQueue.run('save-app-settings', async () => {
+  await runTaskTrainingCommand('save-app-settings', async () => {
     await initSpeechDb();
     const db = await openSpeechDb();
     const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory());
@@ -363,9 +474,11 @@ export class SettingsSnapshotOutcomeUnknownError extends Error {
   }
 }
 
-function assertTrainingCommandOwnership(operation: string): void {
-  if (!trainingCommandQueue.isExecutingCommand) {
-    throw new Error(`${operation} must run inside TrainingCommandQueue`);
+function assertTrainingCommandOwnership(operation: string, context: CommandContext): void {
+  try {
+    trainingRuntime.assertActiveContext(context);
+  } catch {
+    throw new Error(`${operation} requires its active TrainingCommandQueue context`);
   }
 }
 
@@ -412,8 +525,9 @@ async function writeSettingsSnapshot(
 export async function saveTaskCursorProjectionToDb(
   projectedTaskList: LearnTask[],
   isCancelled: () => boolean,
+  context: CommandContext,
 ): Promise<PersistenceOutcome> {
-  assertTrainingCommandOwnership('Task cursor persistence');
+  assertTrainingCommandOwnership('Task cursor persistence', context);
   await initSpeechDb();
   const db = await openSpeechDb();
   if (isCancelled()) return {status: 'not-committed', reason: 'cancelled-before-write'};
@@ -447,8 +561,9 @@ export async function saveTaskCursorProjectionToDb(
 export async function saveTaskSettingsProjectionToDb(
   taskList: LearnTask[],
   selectedTaskName: string,
+  context: CommandContext,
 ): Promise<PersistenceOutcome> {
-  assertTrainingCommandOwnership('Task settings persistence');
+  assertTrainingCommandOwnership('Task settings persistence', context);
   await initSpeechDb();
   const db = await openSpeechDb();
   const payload = buildSettingsObjectFromMemory(taskList, selectedTaskName);
@@ -460,12 +575,11 @@ export async function commitTaskSettingsProjection(
   taskList: LearnTask[],
   selectedTaskName: string,
 ): Promise<void> {
-  await trainingCommandQueue.run('task-editor-apply-or-save-as', async () => {
-    const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName);
+  await runTaskTrainingCommand('task-editor-apply-or-save-as', async context => {
+    const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context);
     if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
     if (outcome.status !== 'committed') throw new Error('Task settings projection was not committed');
-    setAppSettingValue('taskList', taskList);
-    setAppSettingValue('selectedTaskName', selectedTaskName);
+    publishTaskSettings(taskList, selectedTaskName, context);
   });
 }
 
@@ -486,17 +600,36 @@ async function readPersistedSettingsSnapshot(): Promise<Record<TSettingName, any
   return settingsObjectFromPayload(parsed);
 }
 
-trainingReconciliationCoordinator.configureRecovery(async () => {
-  // This read is deliberately outside TrainingCommandQueue: the active barrier
-  // blocks commands, while reconciliation itself must still reach persistence.
-  const confirmed = await readPersistedSettingsSnapshot();
-  publishSettingsSnapshot(confirmed);
-  return {
-    taskCount: confirmed.taskList.length,
-    selectedTaskName: confirmed.selectedTaskName,
-    source: 'persisted-snapshot',
-  };
-});
+trainingRuntime = createTrainingCommandRuntime(
+  async (_token, _signal) => {
+    // Reconciliation reads outside the FIFO because the barrier blocks commands.
+    // The generation is recorded before the async read so older reads go stale.
+    const token = _token;
+    latestRecoveryGeneration = Math.max(latestRecoveryGeneration, token.recoveryGeneration);
+    return readPersistedSettingsSnapshot();
+  },
+  publishRecoveredSnapshot,
+);
+
+export function runTaskTrainingCommand<T>(
+  command: string,
+  execute: (context: CommandContext) => Promise<T> | T,
+  signal?: AbortSignal,
+): Promise<T> {
+  return trainingRuntime.run(command, execute, signal);
+}
+
+export function getTaskTrainingReconciliationDiagnostics() {
+  return trainingRuntime.getReconciliationDiagnostics();
+}
+
+export function retryTaskTrainingReconciliation(): Promise<void> {
+  return trainingRuntime.retryPendingReconciliation();
+}
+
+export function cancelTaskTrainingReconciliation(): void {
+  trainingRuntime.cancelActiveReconciliation();
+}
 
 export function getSelectedTaskTopics(): string[] {
   const taskList = getAppSettingValue<LearnTask[]>('taskList');
