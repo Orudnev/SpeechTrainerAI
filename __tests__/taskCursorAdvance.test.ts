@@ -8,6 +8,7 @@ jest.mock('../src/helpers/buildResultUpdate', () => ({minItemInterval: 0}));
 import {getAppSettingValue, setAppSettingValue} from '../src/db/settings';
 import {
   advanceTaskCursorIfActive,
+  getItemUid,
   getNextTaskCursor,
   getTaskItemIndex,
   LearnTask,
@@ -79,6 +80,45 @@ describe('task cursor advancement', () => {
     expect(setAppSettingValue).not.toHaveBeenCalled();
   });
 
+  test('cancellation after persistence leaves durable projection ahead of the live cursor', async () => {
+    let cancelled = false;
+    let persistedCursor: number | null = null;
+    const activeTask = taskList[0];
+
+    const result = await advanceTaskCursorIfActive(
+      activeTask,
+      false,
+      () => cancelled,
+      async projected => {
+        persistedCursor = projected[0].indf;
+        cancelled = true;
+        return true;
+      },
+      jest.fn(),
+    );
+
+    expect(result).toBeNull();
+    expect(persistedCursor).toBe(1);
+    expect(activeTask.indf).toBe(0);
+    expect(setAppSettingValue).not.toHaveBeenCalled();
+  });
+
+  test('legacy matched cursor helper mutates the live cursor before its caller persists settings', () => {
+    (getAppSettingValue as jest.Mock).mockImplementation((key: string) => {
+      if (key === 'taskList') return taskList;
+      if (key === 'reverseMode') return false;
+      if (key === 'selectedTaskName') return 'Task';
+      throw new Error(`Unexpected setting: ${key}`);
+    });
+    const activeTask = taskList[0];
+
+    const nextTask = getItemUid('next');
+
+    expect(nextTask).toBe(activeTask);
+    expect(activeTask.indf).toBe(1);
+    expect(setAppSettingValue).toHaveBeenCalledWith('taskList', taskList);
+  });
+
   test('successful advancement commits and persists exactly one cursor step', async () => {
     const activeTask = taskList[0];
     let persistedCursor: number | null = null;
@@ -96,7 +136,7 @@ describe('task cursor advancement', () => {
     expect(setAppSettingValue).toHaveBeenCalledTimes(1);
   });
 
-  test('persistence failure still advances for the existing Skip Phrase behavior', async () => {
+  test('legacy behavior: persistence failure still advances for Skip Phrase', async () => {
     const activeTask = taskList[0];
     const saveError = new Error('settings database unavailable');
     const reportError = jest.fn();

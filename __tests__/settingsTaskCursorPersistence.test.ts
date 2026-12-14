@@ -161,4 +161,41 @@ describe('task cursor settings persistence', () => {
 
     await expect(saving).resolves.toBe(false);
   });
+
+  test('rejects when the compensating settings write fails after cancellation races native commit', async () => {
+    let cancelled = false;
+    const firstQueries: Query[] = [];
+    let firstTransaction: any;
+    db.transaction.mockImplementationOnce((callback: (transaction: any) => void) => new Promise<void>((resolve, reject) => {
+      const transaction = {
+        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
+          firstQueries.push({sql, params, success});
+        },
+      };
+      firstTransaction = transaction;
+      callback(transaction);
+      control = {resolve, reject};
+    })).mockImplementationOnce((callback: (transaction: any) => void) => {
+      const compensationQueries: Query[] = [];
+      const transaction = {
+        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
+          compensationQueries.push({sql, params, success});
+        },
+      };
+      callback(transaction);
+      expect(compensationQueries[0].sql).toBe('DELETE FROM appSettings;');
+      compensationQueries[0].success?.(transaction, {});
+      expect(JSON.parse(String(compensationQueries[1].params[0])).taskList[0].indf).toBe(0);
+      return Promise.reject(new Error('compensating settings write failed'));
+    });
+
+    const saving = saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    firstQueries[0].success?.(firstTransaction, {});
+    firstQueries[1].success?.(firstTransaction, {});
+    cancelled = true;
+    control.resolve();
+
+    await expect(saving).rejects.toThrow('compensating settings write failed');
+  });
 });
