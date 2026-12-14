@@ -1,13 +1,14 @@
 import { normalizeText } from "../components/SpeechCompare";
 import { MSS, SpItem, SpItemResult } from "../db/speechDb";
 import { clamp, getCnt, getInterval, getStreak } from "./getNextItemUid";
+import { minItemInterval } from '../tasks/taskBuilder';
 
 type ResultUpdate = {
   patch: Partial<SpItem>;
   resultToPersist: SpItemResult;
 };
 
-export const minItemInterval = 60000 * 2; //2 минуты 
+export { minItemInterval };
 
 function CalcInterval(item: SpItem, reverseMode: boolean, isError: boolean) {
   const MIN = 60000;

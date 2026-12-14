@@ -28,10 +28,15 @@ import {
 import { Dropdown } from 'react-native-element-dropdown';
 import {
   convertToTaskDisplayItem,
-  CreateTask,
   LearnTask,
   TaskDisplayItem,
 } from '../helpers/getNextItemUid';
+import {
+  buildTaskItems,
+  ErrorItemsTask,
+  ErrorItemsTaskTopic,
+} from '../tasks/taskBuilder';
+export { ErrorItemsTask, ErrorItemsTaskTopic } from '../tasks/taskBuilder';
 
 type LoadedTaskEditorSettings = {
   taskList: LearnTask[];
@@ -61,32 +66,6 @@ function clampSliderValue(value: number, min: number, max: number) {
 
 function getPreviewText(value: string, maxLength: number) {
   return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
-}
-
-function buildTaskItems(
-  items: SpItem[],
-  selectedTopics: string[],
-  plannedDayItemCount: number,
-  maxFreshItemCount: number,
-  isReverse: boolean,
-): SpItem[] {
-  if (!selectedTopics.includes(ErrorItemsTaskTopic)) {
-    var selectedTopicItems = items.filter(
-      item => selectedTopics.length === 0 || selectedTopics.includes(item.topic),
-    );
-  } else {
-    let tl = getAppSettingValue<LearnTask[]>('taskList');
-    let errTask = tl.find(itm=>itm.name == ErrorItemsTask);
-    selectedTopicItems = items.filter(item=>errTask?.itemUids.includes(item.uid));
-  }
-
-
-  return CreateTask(
-    selectedTopicItems,
-    plannedDayItemCount,
-    maxFreshItemCount,
-    isReverse,
-  );
 }
 
 function updateTaskDraft(
@@ -132,18 +111,22 @@ function calculateTaskEditorTableData(
   plannedDayItemCountInput: number,
   maxFreshItemCountInput: number,
   isReverse: boolean,
+  now: number,
 ): CalculatedTaskState {
   const currentTask = sourceTaskList.find(
     task => task.name === selectedTaskName,
   );
   const selectedTopics = currentTask?.selectedTopics ?? [];
-  const nextTaskItems = buildTaskItems(
-    allItems,
+  const errorItemUids = sourceTaskList.find(task => task.name === ErrorItemsTask)?.itemUids ?? [];
+  const nextTaskItems = buildTaskItems({
+    items: allItems,
     selectedTopics,
-    plannedDayItemCountInput,
-    maxFreshItemCountInput,
+    errorItemUids,
+    plannedDayItemCount: plannedDayItemCountInput,
+    maxFreshItemCount: maxFreshItemCountInput,
     isReverse,
-  );
+    now,
+  });
   const nextTaskList = updateTaskDraft(sourceTaskList, selectedTaskName, {
     plannedDayItemCount: plannedDayItemCountInput,
     maxFreshItemCount: maxFreshItemCountInput,
@@ -152,7 +135,7 @@ function calculateTaskEditorTableData(
 
   return {
     tableData: nextTaskItems.map(item =>
-      convertToTaskDisplayItem(item, isReverse, Date.now()),
+      convertToTaskDisplayItem(item, isReverse, now),
     ),
     taskList: nextTaskList,
   };
@@ -263,8 +246,6 @@ function TaskSlider({
   );
 }
 
-export const ErrorItemsTask = "ErrorItems";
-export const ErrorItemsTaskTopic = "Err";
 export async function addItemToErrorTask(item: SpItem) {
   await runTaskTrainingCommand('append-error-item-task', async context => {
   const taskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({
@@ -363,6 +344,7 @@ export function TaskEditor() {
       nextPlannedDayItemCountInput,
       nextMaxFreshItemCountInput,
       isReverse,
+      Date.now(),
     );
 
     applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
@@ -404,6 +386,7 @@ export function TaskEditor() {
         loadedSettings.plannedDayItemCountInput,
         loadedSettings.maxFreshItemCountInput,
         loadedReverseMode,
+        Date.now(),
       );
       applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
       setHasData(true);
@@ -527,6 +510,7 @@ export function TaskEditor() {
         loadedSettings.plannedDayItemCountInput,
         loadedSettings.maxFreshItemCountInput,
         isReverse,
+        Date.now(),
       );
       const resetTaskList = resetCurrentTaskIndices(
         calculatedState.taskList,
