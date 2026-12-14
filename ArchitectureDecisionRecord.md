@@ -38,7 +38,7 @@ The target architecture must:
 3. Keep speech orchestration independent from task and training business logic.
 4. Coordinate cross-component operations through explicit application-level use cases.
 5. Ensure that persistence success is the prerequisite for committing state transitions.
-6. Preserve the previous confirmed state when an operation fails.
+6. Preserve the previous confirmed application state when an operation fails before a new state is published; a later side-effect failure does not undo an already published confirmed task state.
 7. Prevent stale asynchronous results from changing the current training state.
 8. Provide FIFO execution for conflicting training commands.
 9. Support recovery when the result of a persistence operation is uncertain.
@@ -66,7 +66,7 @@ Each component must have a clearly defined responsibility and must not take owne
 
 ### 3.1 TaskManager
 
-`TaskManager` is the single owner of task data and task-related operations.
+`TaskManager` is the single business-operation owner for task data and task-related operations. Shared task values are stored once in AppContext as specified in §3.8 and §4.1.
 
 Responsibilities:
 
@@ -76,7 +76,7 @@ Responsibilities:
 - Managing task configuration.
 - Managing `itemUids` and topics.
 - Maintaining compatibility with the existing `ErrorItems` behavior where required.
-- Managing task cursors (`indf` and `indr`).
+- Performing task cursor operations (`indf` and `indr`) through the task-state contract.
 - Persisting task-related state.
 - Publishing confirmed task-state changes.
 
@@ -92,16 +92,16 @@ TaskManager exposes public contracts through which other application components 
 
 ### 3.2 TrainingController
 
-`TrainingController` is the single owner of training state and lifecycle.
+`TrainingController` is the single business-operation owner for training navigation and lifecycle. Shared values it operates on are stored once in AppContext; it must not retain independent authoritative copies.
 
 Responsibilities:
 
-- Maintaining the active `phraseUid`.
+- Selecting/updating the shared active `phraseUid` through AppContext contracts, without a separate authoritative copy.
 - Managing phrase navigation.
-- Managing the `matched` state.
+- Handling matched training operations. A separate shared `matched` state exists only if multiple components actually consume it; current matched-word comparison state is local to the training UI flow.
 - Handling manual Next operations.
-- Synchronizing training state with the active task.
-- Managing the current training direction.
+- Coordinating training navigation against the shared active-task values.
+- Applying direction-dependent training behavior through the direction application contract.
 - Coordinating cancellation of the current speech operation.
 - Restoring training state after an unsuccessful Apply operation.
 - Ensuring that stale asynchronous events cannot modify the current training session.
@@ -112,9 +112,9 @@ Responsibilities:
 - Access the task repository directly.
 - Implement task persistence.
 - Manage the internal structure of task data.
-- Duplicate TaskManager's cursor ownership.
+- Retain independent copies of shared task cursors, active task, phrase UID, or direction.
 
-TrainingController interacts with task state through public application contracts and confirmed task snapshots.
+TrainingController reads and operates on task state through AppContext/public application contracts; no independent task snapshot copy is maintained.
 
 ### 3.3 SpeechOrchestrator
 
@@ -139,7 +139,7 @@ SpeechOrchestrator does not own task state, training navigation, or task persist
 
 ### 3.4 ApplyTaskUseCase
 
-`ApplyTaskUseCase` coordinates applying a task and synchronizing the training session.
+`ApplyTaskUseCase` coordinates applying a task, publishing its confirmed values into AppContext, and performing required training/runtime operations.
 
 It is an application-level use case that coordinates TaskManager and TrainingController through their public contracts.
 
@@ -176,6 +176,8 @@ It must not become the owner of task cursors or duplicate TrainingController's l
 
 It is responsible for dependency construction, dependency injection, and connecting the application components.
 
+`AppContext` is the single storage location for application state used by more than one component. It provides a consistent read view and controlled publication through application-level operations. It is not a business service: it must not build tasks, persist data, perform navigation decisions, or manage speech lifecycle. Shared-state consumers must not receive arbitrary setters. The current `AppContext` contains only `currPage`; expanding it to hold the shared state described in §4.1 is a target architecture, not current behavior.
+
 ### 3.9 TrainerActions
 
 `TrainerActions` remains an application-facing facade for training actions.
@@ -194,40 +196,56 @@ The purpose of these use cases is to coordinate operations, not to move ownershi
 
 The following rules apply:
 
-1. TaskManager remains the owner of task data and task cursors.
-2. TrainingController remains the owner of the active training state.
-3. SpeechOrchestrator remains the owner of speech-operation coordination.
-4. Cross-component operations use public contracts.
-5. A component must not modify another component's internal state directly.
-6. A successful persistence operation is required before the corresponding state transition is considered committed.
+1. AppContext is the single storage location for shared application state; it does not own the business rules for changing that state.
+2. TaskManager owns task operations and task-specific persistence, including cursor transitions; it publishes confirmed task values to AppContext and keeps no separate authoritative task-state copy.
+3. TrainingController owns training/navigation operations and lifecycle; it operates on the shared values through public contracts and keeps no independent copy of shared task, phrase, or direction state.
+4. SpeechOrchestrator remains the owner of speech-operation coordination.
+5. Cross-component operations use public contracts.
+6. A component must not modify another component's internal state directly.
+7. Successful persistence is required before a persisted task or direction change is published as confirmed.
 
-### 4.1 Confirmed Task Snapshot
+### 4.1 Shared AppContext State
 
-After successfully persisting a task-state change, TaskManager publishes an immutable confirmed snapshot.
+The current source inventory identifies the following multi-consumer state for the target AppContext:
+
+- Task list, selected task/active task view, `itemUids`, and persisted `indf`/`indr`: read through settings/helpers by TaskEditor, SpeechTrainerPhrase, Score, debug selectors, and task operations. TaskManager owns task and cursor operations; AppContext stores the single confirmed values.
+- `reverseMode`: read by Settings, SpeechTrainerPhrase, Score, result computation, and ASR engine selection. The direction application operation persists and coordinates the resulting training/speech behavior; AppContext stores the confirmed direction.
+- Current phrase identity (`phraseUid` or equivalent): required shared state for training operations and UI. Current code derives phrase identity through local `phraseIndex` and settings rather than exposing a shared `phraseUid`.
+- `asrModelType` and `openAiApiKey`: read by Settings and `AsrService`.
+- `groupingPeriod` and `groupingScope`: edited in BarChart and read by statistics helpers.
+- `currPage`: already stored in current AppContext and consumed by SpeechTrainerPhrase.
+
+`matched` is not currently an independent multi-component state value: matched-word/comparison data is held by `SpeechTrainerPhrase` and its `SpeechCompareEngine`. Treat matched as an operation/result unless multiple consumers are later identified. `synonyms` currently have one comparison-engine consumer. TTS readiness, phrase rows, phrase index, comparison buffers, current word, display counters, and editor draft are currently local to one component or service and are not added to shared state without a demonstrated multi-consumer need. This is a code inventory, not a claim that these values already reside in AppContext.
+
+AppContext exposes read-only values/selectors. TaskManager supplies confirmed task/cursor values after persistence; TrainingController resolves the shared phrase identity through its navigation operations; for Apply, the application use case publishes their combined transition into AppContext. The direction application operation persists `reverseMode` and coordinates lifecycle effects. Keep all domain operations outside the context provider. Do not expose arbitrary setters.
+
+### 4.2 Confirmed Task Snapshot
+
+After successfully persisting a task-state change, TaskManager provides immutable confirmed task values for publication into AppContext. For operations affecting multiple owners, the application use case coordinates one shared-state publication with those owners' confirmed results.
 
 The snapshot includes a revision or version that identifies the confirmed state.
 
-The snapshot is the authoritative representation of the task state that has been successfully persisted.
+AppContext is the single authoritative in-memory representation of successfully persisted task state; a TaskManager snapshot is a read contract over those values, not a second authoritative store.
 
 Events announcing task-state changes are notifications, not the sole source of truth.
 
-TrainingController must be able to synchronize from a confirmed snapshot, rather than depending exclusively on the delivery of a particular event.
+TrainingController and UI consumers read the same shared state. Apply does not copy an `activeTask` from TaskManager into an independent TrainingController task store.
 
-### 4.2 Idempotent Synchronization
+### 4.3 Idempotent Shared-State Operations and Speech Effects
 
-Synchronization from a confirmed snapshot must be idempotent.
+Repeated publication of the same confirmed shared state must not create an additional state transition or another authoritative copy.
 
-Receiving the same confirmed state more than once must not produce additional state transitions or duplicate side effects.
+This does not make speech side effects idempotent. Starting TTS/ASR is a separate effect; do not assume repeating speech startup is harmless because AppContext already contains the same task.
 
-TrainingController must reject stale snapshots whose revision is older than the state it has already accepted.
+TrainingController/application operations must reject stale commands or speech events whose task revision or operation identity is older than the current shared state.
 
-This allows synchronization to be retried safely when event delivery or asynchronous coordination is delayed.
+Any retry of speech lifecycle effects requires separate operation identity/status semantics.
 
-### 4.3 Concurrent Apply Operations
+### 4.4 Concurrent Apply Operations
 
-Multiple Apply operations must be serialized in FIFO order.
+Multiple Apply operations must be serialized in FIFO order through persistence and publication of the new shared state.
 
-A later Apply must not overtake an earlier Apply whose outcome has not yet been resolved.
+A later Apply must not overtake an earlier Apply whose application-level result has not yet been returned. Post-publication speech failure does not undo the published task state; its FIFO effect is described in §10 and remains an explicit command-boundary question.
 
 ---
 
@@ -235,7 +253,7 @@ A later Apply must not overtake an earlier Apply whose outcome has not yet been 
 
 Applying a task means immediately applying its changes to the active training session, including when a training session is already active.
 
-The operation must preserve consistency between persisted task state and the training state.
+For confirmed transitions, the operation must keep persisted task state and the shared training state consistent. An unknown Apply outcome before AppContext publication is the explicit exception in §5.2: AppContext remains on the previous confirmed state even though SQLite may contain the candidate.
 
 ### 5.1 Successful Apply
 
@@ -244,43 +262,63 @@ The operation follows this sequence:
 1. Prepare and validate the task draft.
 2. Cancel the current speech operation.
 3. Persist the new task state through TaskManager.
-4. Only after successful persistence, consider the new task state applied.
-5. Publish or obtain the confirmed task snapshot.
-6. Synchronize TrainingController with that confirmed snapshot.
-7. Continue training using the synchronized state.
+4. Obtain the confirmed task projection from TaskManager, with both applied cursors set to `0`.
+5. Have TrainingController resolve the selected phrase identity from that confirmed projection and current direction.
+6. Publish the confirmed task projection and resulting shared `phraseUid` together to AppContext as one coordinated state transition. AppContext remains the single store; no task snapshot is copied into TrainingController.
+7. Continue training using the newly published shared state.
+8. Start the next speech operation when the existing readiness conditions are met.
 
 After a successful Apply:
 
-- The previous `phraseUid` is reset.
+- The shared `phraseUid` is reset.
 - Both cursors (`indf` and `indr`) of the applied task are reset to `0`.
-- Training starts from the first phrase in the selected direction.
+- Training proceeds from the first phrase in the selected direction. In the current UI, the automatic loop starts when TTS is initialized, phrase data is loaded, and the current page is `main`; no separate Start button is required.
 - If the applied task is empty, `phraseUid` becomes `null`.
 
 ### 5.2 Persistence Failure
 
-If persistence fails:
+Any error before the new confirmed Apply state is published to AppContext makes the Apply application operation unsuccessful, including an error returned after SQLite may have committed or while processing the persistence result. In that case:
 
-- The new task must not become the active task.
-- The previous task remains active.
-- The previous task cursors remain unchanged.
-- TrainingController must restore or retain the previous training state.
+- Do not publish candidate task B; AppContext retains the previously confirmed task A, phrase UID, and both cursors.
+- Notify the user that Apply failed.
+- TrainingController retains/restores the prior runtime state.
 - The cancelled speech session must not be resumed.
 - If training was active before Apply, a new speech operation must be started for the previously active phrase.
-- If training was inactive before Apply, it must remain inactive.
+- If the old speech operation had already been cancelled, start a new operation for the previous phrase when required; never revive the old operation.
 
-The speech operation that was cancelled before persistence must never be resumed as if it were still active.
+For an unknown Apply persistence outcome, the application does not attempt to determine whether this Apply's SQLite `COMMIT` occurred. It does not require an Apply-specific operation ID, receipt, or durable proof; it does not publish the candidate or feed the Apply error into recovery in a way that adopts an uncertain candidate over AppContext A.
 
-If restoration requires speech, a new operation must be created.
+The Apply error must be handled inside its already-admitted queue execution so the shared runtime does not receive `{status:'unknown'}` or a `requiresReconciliation` error for this Apply and start generic recovery publication.
+
+This is an application-state policy, not a claim that SQLite rolled back. SQLite may contain B if `COMMIT` occurred but its result was lost. No compensating write is introduced. AppContext remains on A while the database may contain B; this divergence is an explicit limitation until a separate persistence policy is decided.
 
 Late events from the cancelled operation must not affect the restored training session.
+
+Logical cancellation invalidates the speech-operation identity immediately for all training-state mutations. Physical ASR drain/native cleanup may complete later. A draining ASR session is not authorization for its events to update AppContext or current training state.
 
 ### 5.3 Cancellation and Commit Boundary
 
 Cancelling the current speech operation is a preparation step, not the commit point of Apply.
 
-The new task state becomes active only after persistence succeeds.
+The new task state becomes confirmed in AppContext only after persistence success is received and publication completes.
 
-Consequently, cancellation of speech followed by persistence failure must result in restoration of the previous training state, not activation of the new task.
+An uncertain result before AppContext publication follows §5.2, even if SQLite may have committed. The application treats the Apply as failed and keeps A; it does not claim a physical database rollback.
+
+### 5.4 Post-Publication Action Failure
+
+Once B is persisted successfully and published to AppContext as the new confirmed shared state, a later failure does not roll B back to A. Examples include resolving/preparing the current phrase or starting the next speech operation. These are post-publication runtime side effects, not persistence failures.
+
+All components continue reading the same AppContext values; no component may proceed from a private stale copy of A. Report the later-action error separately. Do not invent automatic speech restart or a retry API. If the error leaves training unable to proceed, its user-facing resolution and the FIFO policy for subsequent commands remain open; it is not sent to `TrainingReconciliationCoordinator` as an unknown persistence result.
+
+### 5.5 Application Startup and Training Activation
+
+On startup, load and normalize the persisted confirmed settings/task state, then publish the shared values into AppContext before training commands consume them. The current `App.tsx` defaults `currPage` to `main`. `SpeechTrainerPhrase` loads settings and phrase rows, waits for `TtsService.waitReady()`, and its trainer-loop effect calls `speakAndListen()` after TTS is ready, data is present, and the current page is `main`.
+
+After process restart, the previous process's ASR/TTS operation is not resumed. When those existing readiness conditions hold, the application starts a new speech operation with a new runtime/session identity. Do not model startup as waiting for a Start button or assert a dedicated `isTrainingActive` flag; neither exists in the current code.
+
+### 5.6 Post-Publication Speech Event Validity
+
+On cancellation or supersession, the operation identity becomes invalid for state changes immediately, even if the associated native ASR session remains in a physical `draining` or cleanup phase. The controller/event boundary must reject final, partial, and error events from that invalid operation. This is a target requirement; the current `AsrSessionRegistry` can accept final/error events while a session is `draining` and does not alone meet it.
 
 ---
 
@@ -303,8 +341,8 @@ A cursor transition must follow this sequence:
 1. Calculate the proposed cursor projection without mutating the current in-memory cursor.
 2. Persist the proposed projection.
 3. Verify the operation's cancellation state and persistence result.
-4. Only after successful persistence, apply the new in-memory cursor.
-5. Notify or synchronize TrainingController with the committed state.
+4. Only after successful persistence, publish the new cursor into AppContext.
+5. TrainingController and UI consumers use the same published state; do not copy it into a second controller-owned task store.
 
 The in-memory cursor must not be changed before the persistence operation is confirmed.
 
@@ -343,10 +381,9 @@ The operation must:
 
 1. Persist the requested direction.
 2. Wait for successful persistence.
-3. Activate the new direction in TrainingController.
-4. Select the cursor corresponding to that direction.
-5. Synchronize the active training phrase.
-6. Start a new speech operation if training was active.
+3. Have the direction/training operation select the cursor and phrase for that direction from shared state.
+4. Publish the confirmed `reverseMode` and resulting `phraseUid` together in AppContext.
+5. Start a new speech operation when the existing lifecycle/readiness conditions require it.
 
 The new direction must not become active before persistence succeeds.
 
@@ -371,7 +408,7 @@ The new direction determines the active phrase through its own cursor.
 
 An active speech operation must be cancelled when the direction changes.
 
-After successful persistence and synchronization, a new speech operation must be started for the phrase selected in the new direction.
+After successful persistence and shared-state publication, a new speech operation must be started for the phrase selected in the new direction when the existing readiness conditions hold.
 
 If training was inactive, changing direction must not start speech.
 
@@ -506,10 +543,13 @@ Responsibilities:
 It must not become a second command queue.
 
 It must not independently implement FIFO scheduling.
+It does not determine or recover the outcome of an Apply handled as failed under §5.2.
 
 ### 10.3 Barrier and Recovery Protocol
 
-When a persistence operation has an uncertain outcome:
+When a persistence operation has an uncertain outcome, the normal reconciliation protocol below applies unless it is an Apply whose application-level failure is handled under §5.2. The Apply error is consumed inside the admitted queue execution as an ordinary application failure, not returned as `{status:'unknown'}` or thrown with `requiresReconciliation`. An uncertain Apply does not trigger recovery that publishes its candidate over the previously confirmed AppContext values. No Apply-specific commit proof is required.
+
+For an operation covered by reconciliation:
 
 1. `TrainingCommandQueue` establishes a barrier.
 2. Conflicting commands remain blocked.
@@ -519,7 +559,7 @@ When a persistence operation has an uncertain outcome:
 6. The queue releases the barrier.
 7. Pending commands continue in their original FIFO order.
 
-No conflicting command may execute while the persistence outcome remains unresolved.
+No conflicting command may execute while the persistence outcome remains unresolved for an operation covered by reconciliation. An Apply error is returned as an application-level failure and preserves the prior AppContext state; its possible database divergence is the explicit §5.2 limitation. The existing queue and coordinator remain the sole FIFO/barrier and reconciliation owners for other operations.
 
 ### 10.4 Recovery Guarantees
 
@@ -527,7 +567,7 @@ Reconciliation must not repeat business effects that have already been committed
 
 It must not restore stale state over a newer confirmed state.
 
-Recovery must establish the actual confirmed result and allow the command queue to continue safely.
+Recovery must establish the actual persisted result for operations covered by this protocol and allow the command queue to continue safely. It does not determine whether an uncertain Apply committed or publish an Apply candidate as recovered state.
 
 ---
 
