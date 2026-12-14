@@ -33,6 +33,10 @@ type Query = {
 type TransactionControl = {resolve: () => void; reject: (error: unknown) => void};
 const db = (require('../src/db/speechDb') as any).__mockDb;
 
+async function flushAsyncQueueMicrotasks(): Promise<void> {
+  for (let index = 0; index < 10; index += 1) await Promise.resolve();
+}
+
 const task: LearnTask = {
   name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
   itemUids: ['first', 'second'], indf: 0, indr: 0,
@@ -68,6 +72,10 @@ describe('task cursor settings persistence', () => {
     db.executeSql.mockResolvedValue([{
       rows: {length: 1, item: () => ({settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: false})})},
     }]);
+    await setAppSettingValue('fullAccess', false);
+    await setAppSettingValue('groupingPeriod', '1 minute');
+    await setAppSettingValue('groupingScope', 'Phrase');
+    await setAppSettingValue('asrModelType', 'vosk');
     await runTaskTrainingCommand('test-seed-task-settings', context => {
       publishTaskSettings([{...task}], task.name, context);
     });
@@ -228,6 +236,30 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
   });
 
+  test('recovery reads the latest persisted independent setting after an unknown write', async () => {
+    await setAppSettingValue('fullAccess', true);
+    const confirmedSave = saveAppSettingsToDb();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    queries[0].success?.(tx, {});
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await confirmedSave;
+
+    db.executeSql.mockResolvedValueOnce([{
+      rows: {length: 1, item: () => ({settings: JSON.stringify({
+        taskList: [{...task}], selectedTaskName: task.name, reverseMode: false, fullAccess: true,
+      })})},
+    }]);
+    const reverseUpdate = setTrainingReverseMode(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    control.reject(new Error('native transaction outcome uncertain'));
+    await expect(reverseUpdate).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
+    await flushAsyncQueueMicrotasks();
+
+    expect(getAppSettingValue<boolean>('fullAccess')).toBe(true);
+    expect(getAppSettingValue<boolean>('reverseMode')).toBe(false);
+  });
+
   test('full settings snapshot save is ordered after a pending reverseMode update', async () => {
     const previous = getAppSettingValue<boolean>('reverseMode');
     const update = setTrainingReverseMode(!previous);
@@ -251,6 +283,93 @@ describe('task cursor settings persistence', () => {
     await genericSave;
   });
 
+  test('queues fullAccess changes behind reverseMode persistence and includes them in the next snapshot', async () => {
+    const reverseUpdate = setTrainingReverseMode(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(queries).toHaveLength(1);
+
+    let independentUpdateFinished = false;
+    const independentUpdate = setAppSettingValue('fullAccess', true).then(() => {
+      independentUpdateFinished = true;
+    });
+    expect(independentUpdateFinished).toBe(false);
+    expect(getAppSettingValue<boolean>('fullAccess')).toBe(false);
+
+    queries[0].success?.(tx, {});
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await reverseUpdate;
+    await independentUpdate;
+    expect(getAppSettingValue<boolean>('reverseMode')).toBe(true);
+    expect(getAppSettingValue<boolean>('fullAccess')).toBe(true);
+
+    const queryStart = queries.length;
+    const nextSave = saveAppSettingsToDb();
+    await flushAsyncQueueMicrotasks();
+    expect(queries[queryStart].sql).toBe('DELETE FROM appSettings;');
+    queries[queryStart].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
+    const nextSnapshot = JSON.parse(String(queries[queryStart + 1].params[0]));
+    expect(nextSnapshot).toMatchObject({reverseMode: true, fullAccess: true});
+    queries[queryStart + 1].success?.(tx, {});
+    control.resolve();
+    await nextSave;
+  });
+
+  test('queues a different independent setting behind reverseMode persistence', async () => {
+    const reverseUpdate = setTrainingReverseMode(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const independentUpdate = setAppSettingValue('asrModelType', 'openai');
+    expect(getAppSettingValue<string>('asrModelType')).toBe('vosk');
+
+    queries[0].success?.(tx, {});
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await reverseUpdate;
+    await independentUpdate;
+    expect(getAppSettingValue<string>('asrModelType')).toBe('openai');
+
+    const queryStart = queries.length;
+    const nextSave = saveAppSettingsToDb();
+    await flushAsyncQueueMicrotasks();
+    queries[queryStart].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
+    expect(JSON.parse(String(queries[queryStart + 1].params[0])).asrModelType).toBe('openai');
+    queries[queryStart + 1].success?.(tx, {});
+    control.resolve();
+    await nextSave;
+  });
+
+  test('queues an independent setting change behind a full cursor snapshot', async () => {
+    const liveTask = getAppSettingValue<LearnTask[]>('taskList')[0];
+    const cursorAdvance = advanceTaskCursorIfActive(
+      liveTask, false, () => false, saveTaskCursorProjectionToDb, error => { throw error; },
+    );
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const settingUpdate = setAppSettingValue('groupingPeriod', '5 minutes');
+    expect(getAppSettingValue<string>('groupingPeriod')).toBe('1 minute');
+
+    queries[0].success?.(tx, {});
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await cursorAdvance;
+    await settingUpdate;
+    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
+    expect(getAppSettingValue<string>('groupingPeriod')).toBe('5 minutes');
+
+    const queryStart = queries.length;
+    const nextSave = saveAppSettingsToDb();
+    await flushAsyncQueueMicrotasks();
+    queries[queryStart].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
+    const nextSnapshot = JSON.parse(String(queries[queryStart + 1].params[0]));
+    expect(nextSnapshot.taskList[0].indf).toBe(1);
+    expect(nextSnapshot.groupingPeriod).toBe('5 minutes');
+    queries[queryStart + 1].success?.(tx, {});
+    control.resolve();
+    await nextSave;
+  });
+
   test('TaskEditor projection waits behind an active cursor command and publishes after commit', async () => {
     let release!: () => void;
     const blocker = runTaskTrainingCommand('pending-cursor', async () => new Promise<void>(resolve => { release = resolve; }));
@@ -271,6 +390,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('external settings replacement is queued and published only after its snapshot commits', async () => {
+    await setAppSettingValue('groupingPeriod', '5 minutes');
     let release!: () => void;
     const blocker = runTaskTrainingCommand('pending-cursor', async () => new Promise<void>(resolve => { release = resolve; }));
     const replacement = applyAppSettingsPayload({taskList: [{...task, indf: 1}], selectedTaskName: 'Cursor task'});
@@ -282,11 +402,14 @@ describe('task cursor settings persistence', () => {
     await blocker;
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
+    const replacementSnapshot = JSON.parse(String(queries[1].params[0]));
+    expect(replacementSnapshot.groupingPeriod).toBe('1 minute');
     queries[1].success?.(tx, {});
     control.resolve();
     await replacement;
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
     expect(getAppSettingValue<string>('selectedTaskName')).toBe('Cursor task');
+    expect(getAppSettingValue<string>('groupingPeriod')).toBe('1 minute');
   });
 
   test('restores the old cursor if cancellation races the native commit callback', async () => {

@@ -288,7 +288,7 @@ export async function asrshutdown() {
 }
 
 export async function grantFullAccess() {
-  setAppSettingValue("fullAccess", true);
+  await setAppSettingValue("fullAccess", true);
   await saveAppSettingsToDb();
   console.log("Full access granted");
 }

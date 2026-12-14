@@ -339,12 +339,14 @@ export function getSelectedTask():LearnTask|undefined{
   }    
 }
 
-export function setAppSettingValue(name: TSettingName, value: any) {
+export function setAppSettingValue(name: TSettingName, value: any): Promise<void> {
   if (name === 'taskList' || name === 'selectedTaskName' || name === 'reverseMode') {
     throw new Error(`${name} must be published through its queue-owned state API`);
   }
-  const setting = getAppSettingOrFail(name);
-  setting.value = clonePlainSettingValue(value);
+  return runTaskTrainingCommand(`set-app-setting-${name}`, () => {
+    const setting = getAppSettingOrFail(name);
+    setting.value = clonePlainSettingValue(value);
+  });
 }
 
 export function getConfirmedTaskSettingsSnapshot(): {

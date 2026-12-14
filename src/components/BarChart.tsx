@@ -318,8 +318,8 @@ export const BarChart: React.FC<TBarChartProps> = ({
                     value={pn}
                     status={groupingPeriod === pn ? 'checked' : 'unchecked'}
                     onPress={async () => {
+                        await setAppSettingValue('groupingPeriod', pn);
                         setGroupingPeriod(pn as TDiagramPeriodName);
-                        setAppSettingValue('groupingPeriod', pn);
                         await saveAppSettingsToDb()
                         onPeriodSelected(pn as TDiagramPeriodName);
                     }}
@@ -339,8 +339,8 @@ export const BarChart: React.FC<TBarChartProps> = ({
                     value={pn}
                     status={groupingScope === pn ? 'checked' : 'unchecked'}
                     onPress={async () => {
+                        await setAppSettingValue('groupingScope', pn);
                         setGroupingScope(pn as TDiagramScopeName);
-                        setAppSettingValue('groupingScope', pn);
                         await saveAppSettingsToDb()
                         onScopeSelected(pn as TDiagramScopeName);
                     }}

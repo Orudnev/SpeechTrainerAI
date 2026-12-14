@@ -56,8 +56,11 @@ export function Settings() {
                                 style={{ width: 300 }}
                                 value={asrModelType}
                                 onValueChange={(newValue) => {
-                                    setAsrModelType(newValue);
-                                    setAppSettingValue('asrModelType', newValue);
+                                    void setAppSettingValue('asrModelType', newValue).then(() => {
+                                        setAsrModelType(newValue);
+                                    }).catch(error => {
+                                        console.warn('Failed to update ASR engine setting', error);
+                                    });
                                 }}
                                 buttons={[
                                     {
@@ -82,8 +85,9 @@ export function Settings() {
                                     mode="outlined"
                                     value={openAiApiKey}
                                     onChangeText={text => {
-                                        setAppSettingValue('openAiApiKey', text);
-                                        setSettingsVersion(prev => prev + 1);
+                                        void setAppSettingValue('openAiApiKey', text).then(() => {
+                                            setSettingsVersion(prev => prev + 1);
+                                        }).catch(error => console.warn('Failed to update API key setting', error));
                                     }}
                                     placeholder="sk-..."
                                     autoCapitalize="none"
@@ -111,8 +115,9 @@ export function Settings() {
                                     mode="outlined"
                                     value={rowsCloudDataSource}
                                     onChangeText={text => {
-                                        setAppSettingValue('rowsCloudDataSource', text);
-                                        setSettingsVersion(prev => prev + 1);
+                                        void setAppSettingValue('rowsCloudDataSource', text).then(() => {
+                                            setSettingsVersion(prev => prev + 1);
+                                        }).catch(error => console.warn('Failed to update cloud source setting', error));
                                     }}
                                     placeholder="https://example.com/source.json"
                                 />
