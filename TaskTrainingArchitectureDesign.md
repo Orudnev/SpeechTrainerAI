@@ -5,9 +5,9 @@
 - Ветка: `master`
 - HEAD при первоначальном анализе: `7c9f82fc4875cc0252ae0ab5c80068779cf8f77e`
 - HEAD при предыдущем уточнении: `071b510928f9be3e35f63bba16d58feaa08ea034`
-- HEAD при текущей редакции: `c68aa277f4ed50f314e8f25366c5b51fe70a16e9`
-- Перед текущей редакцией в рабочем дереве уже был изменён этот документ; его существующее содержимое сохранено. Других файлов с изменениями не обнаружено.
-- Проверены изменения после `071b510` до текущего HEAD: в Git history изменялся только `TaskTrainingArchitectureDesign.md`; исходники и ключевые cursor tests не изменялись. Дополнительно повторно проверена согласованность самого документа.
+- HEAD при предыдущем уточнении: `c68aa277f4ed50f314e8f25366c5b51fe70a16e9`
+- HEAD перед текущей редакцией: `36631bb390deb07f9e627d4496a9a6999f52d852` (ветка `master`).
+- Между ожидаемым HEAD и актуальным HEAD изменялся только `TaskTrainingArchitectureDesign.md`; рабочее дерево было чистым. Эта редакция продолжает актуальный файл, не заменяя его устаревшей копией.
 - В этой доработке изменяется только данный документ.
 
 ## 2. Краткий вывод
@@ -132,7 +132,7 @@ src/
       TaskManager.ts               # владелец списка, active task, draft operations, события
       TaskContracts.ts             # repository, clock, event types
     infrastructure/
-      SettingsTaskRepository.ts    # адаптер старого JSON/settings + атомарные операции
+      TrainingApplicationRepository.ts # общий task/settings JSON adapter и transaction boundary
   training/
     application/
       TrainingController.ts        # phraseUid, phase, transition, direction, Apply sync
@@ -145,24 +145,26 @@ src/
 
 Не заводить абстракцию repository для каждой сущности: достаточно TaskRepository и портов уже имеющихся phrase/result/speech сервисов. React подписывается на snapshot через `subscribe(listener): unsubscribe`; сервисы не импортируют React.
 
+Task и settings операции могут иметь отдельные application ports, но их единственный persisted writer — `TrainingApplicationRepository`; TaskRepository/SettingsRepository не создают собственные очереди или транзакционные boundaries.
+
 ### 5.3. Контракты (эскиз)
 
 ```ts
 interface TaskManager {
-  getSnapshot(): Readonly<VersionedTaskSnapshot>;
+  getSnapshot(): Readonly<TrainingApplicationSnapshot>;
   subscribe(listener: () => void): () => void;
-  getActiveTaskSnapshot(): Readonly<VersionedTaskSnapshot>;
   selectDraftTask(name: string): TaskDraft;
   createDraft(input: TaskDraftInput): TaskDraft;
-  prepareDraft(draft: TaskDraft, expectedRevision: number,
-    context: QueueContext): PreparedTaskChange;
-  commitPreparedChange(change: PreparedTaskChange, context: QueueContext): Promise<PersistTaskResult>;
-  saveAs(draft: TaskDraft, name: string, context: QueueContext): Promise<void>;
-  addErrorItem(uid: string, context: QueueContext): Promise<void>;
+  prepareDraft(draft: TaskDraft, snapshot: TrainingApplicationSnapshot): PreparedTaskChange;
+  commitPreparedChange(change: PreparedTaskChange,
+    context: QueueContext): Promise<TaskMutationResult>;
+  saveAs(draft: TaskDraft, name: string, context: QueueContext): Promise<TaskMutationResult>;
+  addErrorItem(uid: string, context: QueueContext): Promise<TaskMutationResult>;
   advanceCursor(expected: CursorExpectation, direction: Direction,
     context: QueueContext): Promise<CursorPersistenceResult>;
-  replaceFromExternalSnapshot(payload: unknown, context: QueueContext): Promise<void>;
-  reload(context: QueueContext): Promise<void>;
+  replaceFromExternalSnapshot(payload: unknown,
+    context: QueueContext): Promise<TrainingApplicationSnapshot>;
+  reload(context: QueueContext): Promise<TrainingApplicationSnapshot>;
 }
 
 interface TrainingController {
@@ -171,52 +173,118 @@ interface TrainingController {
   start(options?: {signal?: AbortSignal}): Promise<void>;
   stop(options?: {signal?: AbortSignal}): Promise<void>;
   handleAsrResult(event: AsrResultEvent): Promise<void>;
-  next(options?: {signal?: AbortSignal}): Promise<CursorResult>; // delegates through injected AdvanceTrainingUseCase port
-  onMatched(result: MatchResult, options?: {signal?: AbortSignal}): Promise<CursorResult>;
+  next(options?: {signal?: AbortSignal}): Promise<CommandResult<CursorResult>>; // delegates through injected AdvanceTrainingUseCase port
+  onMatched(result: MatchResult, options?: {signal?: AbortSignal}): Promise<CommandResult<CursorResult>>;
   captureForApply(): TrainingRecoverySnapshot;
   suspendForApply(snapshot: TrainingRecoverySnapshot, context: QueueContext): Promise<void>;
   restoreAfterFailedApply(snapshot: TrainingRecoverySnapshot, context: QueueContext): Promise<void>;
-  syncWithTaskSnapshot(snapshot: ConfirmedTrainingSnapshot,
+  syncWithTaskSnapshot(snapshot: TrainingApplicationSnapshot, policy: SnapshotSyncPolicy,
     context: QueueContext): Promise<SyncResult>; // atomic, idempotent, monotonic revision
 }
 
 interface ApplyTaskUseCase {
-  execute(draft: TaskDraft, options?: {signal?: AbortSignal}): Promise<ApplyResult>;
-  retryPendingReconciliation(): Promise<SyncResult>;
+  execute(draft: TaskDraft, options?: {signal?: AbortSignal}): Promise<CommandResult<ApplyResult>>;
 }
 
 interface SetTrainingDirectionUseCase {
-  execute(reverseMode: boolean, options?: {signal?: AbortSignal}): Promise<DirectionChangeResult>;
-  retryPendingReconciliation(): Promise<SyncResult>;
+  execute(reverseMode: boolean, options?: {signal?: AbortSignal}): Promise<CommandResult<DirectionChangeResult>>;
 }
 
 interface AdvanceTrainingUseCase {
-  execute(expected: CursorExpectation, options?: {signal?: AbortSignal}): Promise<CursorResult>;
+  execute(expected: CursorExpectation, options?: {signal?: AbortSignal}): Promise<CommandResult<CursorResult>>;
 }
 
 interface ErrorTaskCommand {
-  addItem(uid: string, options?: {signal?: AbortSignal}): Promise<TaskMutationResult>;
+  addItem(uid: string, options?: {signal?: AbortSignal}): Promise<CommandResult<TaskMutationResult>>;
 }
 
-interface ApplicationStateCommandQueue {
+interface TrainingCommandQueue {
   getSnapshot(): Readonly<QueueSnapshot>;
   subscribe(listener: () => void): () => void;
-  enqueue<T>(kind: StateCommandKind, work: (context: QueueContext) => Promise<T>,
-    options?: {signal?: AbortSignal}): Promise<T>;
-  commitStateRevision(context: QueueContext): number; // call only after persistence commit
-  holdForReconciliation(owner: ReconciliationOwner, revision: number): void;
-  retryBlockedCommand(): Promise<SyncResult>;
+  enqueue<T>(command: TrainingCommand<T>): Promise<CommandResult<T>>;
+  setTrainingStateAdapter(adapter: TrainingStateAdapter): () => void;
+  retryPendingReconciliation(): Promise<ReconciliationResult>;
 }
 
-type QueueContext = {
-  sequence: number;
-  baseStateRevision: number;
+type TrainingCommand<T> = {
+  kind: 'apply' | 'set-direction' | 'cursor-transition' |
+        'save-as' | 'error-item' | 'external-replace' | 'reload';
+  execute(context: QueueContext): Promise<T>;
   signal?: AbortSignal;
-}; // issued for one active command; required for every repository-backed mutation
+};
+type CommandResult<T> = { commandId: string; sequence: number; value: T };
+type QueueContext = Readonly<{
+  commandId: string;
+  sequence: number;
+  signal?: AbortSignal;
+  snapshotOf(payload: CommittedTrainingPayload): TrainingApplicationSnapshot;
+  confirmCommit(payload: CommittedTrainingPayload): TrainingApplicationSnapshot;
+  reconcileLatest(payload: CommittedTrainingPayload): TrainingApplicationSnapshot;
+  syncSnapshot(snapshot: TrainingApplicationSnapshot, policy: SnapshotSyncPolicy): Promise<SyncResult>;
+  requireReconciliation(snapshot: TrainingApplicationSnapshot, policy: SnapshotSyncPolicy): void;
+}>;
+// snapshotOf is read-only; confirmCommit is valid once and only after durable commit;
+// reconcileLatest advances revision only if committed training content differs;
+// syncSnapshot uses the composition-root handler inside this queue slot;
+// requireReconciliation asks the queue to retain the one pending barrier record.
+type QueueSnapshot = Readonly<{ nextSequence: number; pendingCount: number;
+  runningCommandId?: string; reconciliation?: PendingReconciliation }>;
 
-interface SettingsRepository {
-  persistReverseMode(value: boolean, context: QueueContext): Promise<ConfirmedTrainingSnapshot>;
-  getConfirmedTrainingSnapshot(context: QueueContext): Promise<ConfirmedTrainingSnapshot>;
+type TrainingApplicationSnapshot = Readonly<{
+  revision: number;
+  tasks: readonly Readonly<TaskSnapshot>[];
+  selectedTaskName: string;
+  activeTaskName: string | null;
+  activeTask: Readonly<TaskSnapshot> | null;
+  itemUids: readonly string[];
+  indf: number;
+  indr: number;
+  reverseMode: boolean;
+}>;
+type CommittedTrainingPayload = Omit<TrainingApplicationSnapshot, 'revision'>;
+type RepositoryCommitResult = {status:'committed'; payload:CommittedTrainingPayload} |
+  {status:'conflict'; currentPayload:CommittedTrainingPayload};
+type TrainingStatePatch = Readonly<{
+  tasks?: readonly TaskSnapshot[];
+  selectedTaskName?: string;
+  reverseMode?: boolean;
+}>;
+type PendingReconciliation = Readonly<{
+  commandId: string;
+  sequence: number;
+  committedRevision: number;
+  snapshot: TrainingApplicationSnapshot;
+  policy: SnapshotSyncPolicy;
+  attempts: number;
+}>;
+type SnapshotSyncPolicy = 'apply-reset' | 'direction' | 'cursor' |
+  'preserve-active-phrase' | 'external-replace';
+interface TrainingStateAdapter {
+  readLatestPayload(context: QueueContext): Promise<CommittedTrainingPayload>;
+  sync(snapshot: TrainingApplicationSnapshot, policy: SnapshotSyncPolicy,
+    context: QueueContext): Promise<SyncResult>;
+}
+type ReconciliationResult = {status:'complete'; revision:number} |
+  {status:'pending'; revision:number; error:unknown} | {status:'none'};
+type TaskMutationResult = {status:'committed'; snapshot:TrainingApplicationSnapshot} |
+  {status:'failed'|'cancelled'|'conflict'; error?:unknown;
+   currentSnapshot?:TrainingApplicationSnapshot};
+type ApplyResult = {status:'not-committed'; reason:'failed'|'cancelled'|'validation-error'|'conflict';
+  error?:unknown; currentSnapshot?:TrainingApplicationSnapshot} |
+  {status:'committed'; snapshot:TrainingApplicationSnapshot; trainingSync:'complete'} |
+  {status:'committed'; snapshot:TrainingApplicationSnapshot; trainingSync:'pending'; syncError:unknown};
+type DirectionChangeResult = ApplyResult;
+type CursorResult = {status:'advanced'; snapshot:TrainingApplicationSnapshot; trainingSync:'complete'} |
+  {status:'committed'; snapshot:TrainingApplicationSnapshot; trainingSync:'pending'; syncError:unknown} |
+  {status:'failed'|'cancelled'; error?:unknown} |
+  {status:'conflict'; currentSnapshot:TrainingApplicationSnapshot};
+type SyncResult = {status:'applied'|'already-current'|'stale'} |
+  {status:'failed'; error:unknown};
+
+interface TrainingApplicationRepository {
+  readPayload(context: QueueContext): Promise<CommittedTrainingPayload>;
+  commit(patch: TrainingStatePatch, expectedBase: TrainingApplicationSnapshot,
+    context: QueueContext): Promise<RepositoryCommitResult>;
 }
 
 interface SpeechOrchestrator {
@@ -226,15 +294,23 @@ interface SpeechOrchestrator {
 }
 ```
 
-`VersionedTaskSnapshot` — глубокая immutable копия списка task с active task, `itemUids`, обоими cursor, selected name и монотонной task `revision`. Если reverseMode входит в тот же атомарно подтверждённый settings snapshot, он также включается. В противном случае use case формирует `ConfirmedTrainingSnapshot {taskSnapshot, reverseMode, stateRevision}` из подтверждённых значений. Единственная `ApplicationStateCommandQueue` присваивает `stateRevision` успешным связанным операциям task/cursor/direction; все координаторы используют его для stale comparison. TaskManager остаётся владельцем только task revision/state и не становится владельцем reverseMode.
+`TrainingApplicationSnapshot` — единый глубоко immutable снимок согласованного состояния: `tasks`, `selectedTaskName`, `activeTaskName`, `activeTask`, `itemUids`, `indf`, `indr`, подтверждённый `reverseMode` и монотонный `revision`. Для совместимости активный task идентифицируется существующим уникальным именем; `activeTaskName` равен нормализованному `selectedTaskName`, если такая задача существует, иначе `null`. Все поля строятся из одного прочитанного settings payload; ни один consumer не компонует отдельные task/direction snapshots. `TrainingCommandQueue` присваивает revision только после durable commit. Revision монотонна в пределах процесса и используется только для сравнения снимков этой очереди; запуск процесса начинает новую revision epoch, когда старые async callbacks уже уничтожены. Repository внутри DB transaction сравнивает task/direction fields текущего payload с `expectedBase`; несовпадение возвращает текущий payload как `conflict`. Несвязанные settings не вызывают конфликт и сохраняются из свежего payload. TaskManager владеет task-предметной частью, а TrainingApplicationRepository — цельным persistence snapshot и reverseMode.
 
-`syncWithTaskSnapshot(snapshot)` атомарно готовит полное новое training state во временном значении. Revision меньше принятой игнорируется; равная revision возвращает успех без повторного reset; большая revision применяется целиком и становится последней синхронизированной только после успешной подготовки/commit внутри controller. При ошибке предыдущее согласованное training state остаётся неизменным. Возвращается явный `SyncResult = {status:'applied'|'already-current'|'stale'} | {status:'failed', error}`.
+`syncWithTaskSnapshot(snapshot, policy)` атомарно готовит полное новое training state во временном значении. Revision меньше принятой игнорируется; равная revision возвращает успех без повторного reset; большая revision применяется целиком и становится последней синхронизированной только после успешной подготовки/commit внутри controller. При ошибке предыдущее согласованное training state остаётся неизменным. Возвращается явный `SyncResult = {status:'applied'|'already-current'|'stale'} | {status:'failed', error}`.
 
-`PersistTaskResult` различает `{status:'committed', snapshot}` и `{status:'failed'|'cancelled', error?}`. `CursorPersistenceResult` различает `{status:'advanced', snapshot}` / `{status:'failed', error}` / `{status:'cancelled'}` / `{status:'conflict', currentSnapshot}`. Ни одна неуспешная cursor операция не меняет в памяти cursor или phrase. `PreparedTaskChange` содержит validated draft, base revision и target task; candidate строится заново из актуального snapshot при начале исполнения очередного запроса. `TrainingRecoverySnapshot` содержит прежний `phraseUid`, оба сохранённых cursor values, reverseMode, phase и `wasActive`.
+`SnapshotSyncPolicy` не позволяет общей синхронизации случайно сбросить progress: `apply-reset` очищает старый uid и выбирает первый `itemUids[0]`; `direction` выбирает cursor нового направления; `cursor` разрешает phrase по подтверждённому активному cursor; `preserve-active-phrase` оставляет текущий uid, если он есть в новом active task, иначе использует активный cursor; `external-replace` — явно задаваемая cloud policy, остающаяся открытым продуктовым решением. Каждый policy обновляет весь snapshot атомарно, а не отдельные поля.
 
-`ApplyResult` имеет три раздельных исхода: `{status:'not-committed', reason:'failed'|'cancelled', error?}`; `{status:'committed', snapshot, trainingSync:'complete'}`; `{status:'committed', snapshot, trainingSync:'pending', syncError}`. `superseded` исключён: FIFO означает, что принятый запрос обрабатывается, не заменяется более новым. `DirectionChangeResult` различает `{status:'not-committed', reason:'failed'|'cancelled', error?}`, `{status:'committed', snapshot, trainingSync:'complete'}` и `{status:'committed', snapshot, trainingSync:'pending', syncError}`. Повторная установка уже подтверждённого направления идемпотентна; запоздавший вызов всё равно проходит FIFO и становится очередным применённым запросом, а не обгоняет более ранний. Публичные методы с изменениями передают cancellation signal; уже начатый commit доводится до однозначного committed/rolled-back исхода, после committed cancellation не маскирует commit.
+`CursorPersistenceResult` различает `{status:'advanced', snapshot}` / `{status:'failed', error}` / `{status:'cancelled'}` / `{status:'conflict', currentSnapshot}`. Ни одна неуспешная cursor операция не меняет в памяти cursor или phrase. `PreparedTaskChange` содержит validated draft и target task; candidate строится из актуального snapshot при начале исполнения команды. `TrainingRecoverySnapshot` содержит прежний `phraseUid`, оба сохранённых cursor values, reverseMode, phase и `wasActive`.
 
-`ApplicationStateCommandQueue` — одна локальная FIFO очередь для Apply, direction changes, cursor transitions и других команд, меняющих согласованный task/training state. Use cases не создают собственные конкурирующие очереди. `ApplyTaskUseCase`, `SetTrainingDirectionUseCase`, `AdvanceTrainingUseCase` и `ErrorTaskCommand` получают её через DI и помещают в неё полную операцию, включая persistence и controller synchronization/recovery. TaskManager и TrainingController не вызывают друг друга напрямую: controller вызывает injected use case ports; use case взаимодействует с TaskManager и возвращает controller подтверждённый snapshot/result. TaskManager notifications не вызывают методы controller.
+`ApplyResult` и `DirectionChangeResult` различают `{status:'not-committed', reason:'failed'|'cancelled'|'validation-error'|'conflict', error?, currentSnapshot?}`, `{status:'committed', snapshot, trainingSync:'complete'}` и `{status:'committed', snapshot, trainingSync:'pending', syncError}`. Принятая команда не вытесняется более новой. Revision conflict — технический отказ конкретной команды, не потеря/замена запроса; Apply может один раз пересобрать candidate внутри своего FIFO slot по свежему снимку, сохранив draft config и намеренный reset обоих cursors. Cursor transition на conflict возвращает актуальный snapshot и не повторяет advance автоматически. Повторная установка уже подтверждённого направления идемпотентна. После commit отмена не маскирует committed результат.
+
+`TrainingCommandQueue` — единственный application-level сериализатор, создаваемый composition root; у него один FIFO и один последовательный worker. Каждый вызов получает собственный Promise, `commandId` и `sequence`; FIFO определяется синхронным моментом принятия командой queue. Apply, SetTrainingDirection и cursor transition (matched и ручной Next) всегда входят в этот pipeline. Use cases не создают очередь и передают work в неё ровно один раз; TaskManager не создаёт queue. TaskManager mutations, способные изменить tasks, активный выбор, cursor или snapshot (`saveAs`, `addErrorItem`, external replace, state-changing reload), также входят в ту же очередь. Repository mutation доступен только с `QueueContext`; UI и generic settings API не пишут эти поля напрямую. Прочие settings могут обновляться отдельно только если они не меняют training payload; полный settings writer обязан слить patch в актуальный payload внутри той же DB-транзакции и не затереть training fields.
+
+Очередь выполняет одну команду до однозначного результата, включая persistence и обязательную синхронизацию controller. Ошибка команды завершает только её Promise; worker продолжает следующий элемент. Ожидающую команду можно отменить: удаляется только её элемент, sequence остальных не меняются. Выполняющаяся команда проверяет signal до commit boundary. Начатая запись завершается commit или rollback; если commit состоялся, Promise сообщает committed независимо от последующего abort. При reconciliation barrier новые команды остаются в FIFO без side effects, пока retry не завершится.
+
+TaskEditor SaveAs/Reload, `ErrorTaskCommand` и external replace — application commands того же worker, не прямые вызовы TaskManager из UI. После успешной записи они вызывают `context.syncSnapshot` в своём queue slot до его освобождения: task changes, сохраняющие прежнюю активную фразу, используют `preserve-active-phrase`; `ErrorItems` применяет тот же режим, чтобы при изменении активного списка сохранить uid или разрешить новый uid через confirmed cursor. Направление и Apply используют собственные режимы. Cloud replace передаёт `external-replace`; конкретный выбор cursor/phrase policy после внешней замены остаётся открытым продуктовым решением. Ни одна TaskManager mutation не меняет TrainingController вне queue.
+
+Команды используют внутренние `executeInQueue(context)` методы, чтобы не допустить вложенного enqueue/deadlock. TrainingController вызывает `AdvanceTrainingUseCase` port; Apply/Direction use cases вызывают controller и repository ports. TaskManager и TrainingController друг друга напрямую не вызывают.
 
 ### 5.4. События
 
@@ -242,18 +318,18 @@ interface SpeechOrchestrator {
 - TrainingController: публикует единый неизменяемый `TrainingState` snapshot; отдельное событие для каждого поля не требуется.
 - SpeechOrchestrator/ASR события остаются в текущем `AsrService` контракте (`engineId`, `sessionId`, `sessionRole`).
 - Все подписки возвращают disposer. React подписывается в effect и вызывает disposer при unmount.
-- Обычные подписчики получают уведомление и затем читают текущий immutable snapshot. Для критической синхронизации Apply `ApplyTaskUseCase` получает task snapshot из результата commit, компонует его с подтверждённым reverseMode и вызывает idempotent `syncWithTaskSnapshot(confirmedSnapshot)`. TaskManager notification не вызывает controller и не запускает второй параллельный sync. После успешной синхронизации controller публикует TrainingState для UI.
+- Обычные подписчики получают уведомление и затем читают текущий `TrainingApplicationSnapshot`. Для критической синхронизации Apply use case получает цельный snapshot от queue после repository commit и передаёт его controller. Никакой use case не компонует раздельные task/direction snapshots. TaskManager notification не вызывает controller и не запускает второй sync.
 - До синхронизации task snapshot и TrainingState не сливаются UI в видимость «успешно применённой тренировки». TrainingController не публикует частичное состояние; очередь публикует `committed-sync-pending`, а TaskEditor может показать, что task уже сохранён, но синхронизация тренировки ожидает восстановления. Training UI получает новый согласованный state только после успешного `syncWithTaskSnapshot`.
 
-### 5.5. Общая сериализация команд и очередь Apply
+### 5.5. TrainingCommandQueue и запись состояния
 
-`ApplicationStateCommandQueue` — единственная локальная FIFO очередь для `ApplyTaskUseCase`, `SetTrainingDirectionUseCase`, `AdvanceTrainingUseCase`, `ErrorTaskCommand` и прочих команд, меняющих связанный task/training state. Запрос принят в момент, когда очередь синхронно назначила ему sequence/position и добавила в FIFO; этот порядок определяет очередность исполнения.
+`TrainingCommandQueue` создаётся один раз composition root и является единственным владельцем FIFO, sequence allocator, serial worker, process-local revision counter и единственной записи `PendingReconciliation`. Все critical commands (`apply`, `set-direction`, `cursor-transition`) и любые TaskManager операции, способные менять training snapshot, ставятся в этот pipeline. Методы use case публичны и enqueue один раз; их приватные `executeInQueue(context)` функции не вызывают queue повторно. `TaskManager` принимает `QueueContext` и обращается к `TrainingApplicationRepository`, но не владеет сериализацией. Поэтому нельзя выполнить `saveAs`, `addErrorItem`, внешний replace или state-changing reload параллельно с Apply/direction/cursor write.
 
-Очередь выполняет одну полную операцию до однозначного результата, включая persistence, controller synchronization/recovery и reconciliation bookkeeping. Следующая операция не начинает side effects до завершения предыдущей. В начале обработки каждый queued draft валидируется заново относительно последней подтверждённой revision; конфигурация остаётся переданным draft, а task progress/settings берутся из свежего snapshot. Ошибка одного work item возвращается как его результат, освобождает очередь и не мешает следующим элементам.
+Очередь присваивает `commandId` и возрастающий `sequence` при синхронном принятии запроса; это единственная точка определения FIFO. Worker запускает только голову очереди. Promise каждой команды разрешается её собственным `{commandId, sequence, value}`; `value` — типизированный исход команды (`cancelled`, `conflict`, `not-committed` или `committed`). Ошибка одной команды не отменяет следующие. Отмена до старта удаляет только ожидающую команду и разрешает её Promise как `cancelled`; остальные sequence не меняются. Во время исполнения отмена проверяется до side effect и до durable commit; после старта DB transaction repository однозначно завершает commit/rollback. После commit abort не преобразует результат в `cancelled`.
 
-Queued cancellation до старта снимает только этот элемент и возвращает `cancelled`; порядок оставшихся не меняется. Для выполняющейся операции signal проверяется на безопасных границах. Repository доводит уже начатую запись до однозначного commit/rollback; если commit состоялся, результат сообщает committed и выполняет sync/reconciliation, даже если вызывающий UI отменил ожидание. UI получает `queued/running/committed-sync-complete/committed-sync-pending/not-committed/cancelled` и sequence/позицию ожидания.
+`TrainingApplicationRepository` — единственная persistence boundary для training payload. `commit(patch, expectedBase)` читает актуальный settings payload внутри DB transaction, сравнивает его training fields с `expectedBase`, применяет patch к `taskList`, `selectedTaskName` и/или `reverseMode`, сохраняет весь JSON payload одной транзакцией и возвращает committed payload. Несовпадение task/direction fields даёт `conflict` и актуальный payload; scalar settings из свежего payload всегда сохраняются. Use case, получивший conflict, возвращает конкретный запрос как `not-committed/conflict` и синхронизирует controller с актуальным committed snapshot до продолжения FIFO; если эта синхронизация не проходит, queue создаёт обычный reconciliation barrier. Так конфликт не считается выполнением запроса и не оставляет controller на состоянии, которое уже не соответствует repository. Это не требует миграции существующего JSON. Команды, меняющие одновременно task и direction, передают единый patch и делают один commit. После durable commit `context.confirmCommit(payload)` назначает ему следующий revision и формирует immutable `TrainingApplicationSnapshot`; до commit revision не меняется и никакое новое состояние не публикуется. Cursor transition на conflict не повторяется автоматически; Apply может пересобрать только свой candidate в текущем FIFO slot; другие операции завершаются conflict для явного разрешения.
 
-Cursor transitions и direction changes используют ту же очередь. `TrainingController.next/onMatched` инициируют transition через injected `AdvanceTrainingUseCase` port; он возвращает подтверждённый snapshot/result, который controller применяет после commit. TaskManager и TrainingController не вызывают друг друга напрямую. Не создаются отдельные очереди, конкурирующие за revision.
+При `syncWithTaskSnapshot` failure после commit любого critical command use case вызывает `context.requireReconciliation(snapshot, policy)`. Только queue создаёт `PendingReconciliation {commandId, sequence, committedRevision, snapshot, policy, attempts}` и блокирует старт следующих state commands. Исходная команда немедленно получает результат `committed/trainingSync:'pending'`; queue остаётся на reconciliation barrier, а следующие Promise ждут. Composition root регистрирует единый `TrainingStateAdapter`: `syncSnapshot` внутри текущего queue slot вызывает TrainingController, а `readLatestPayload` используется при retry. Queue владеет record/barrier, но не зависит от controller и не образует циклического DI с `AdvanceTrainingUseCase`. Явный `retryPendingReconciliation()` — control path того же worker: он читает актуальный payload через adapter, формирует snapshot через `context.reconcileLatest(payload)` и повторно вызывает `adapter.sync(snapshot, policy, context)`. Revision растёт, только если committed training payload отличается от pending snapshot; при одинаковых данных повторно используется та же revision. Успех снимает barrier и продолжает FIFO; failure обновляет pending record и оставляет очередь заблокированной. Timer loop, event recursion и повторный владелец в use case отсутствуют. UI может запросить retry, но не содержит snapshot и не владеет восстановлением. Controller готовит новое состояние целиком и публикует его только после успешного применения полного snapshot; старая версия меньшей revision игнорируется, равная — no-op.
 
 ## 6. Семантика cursor и reverseMode
 
@@ -262,26 +338,27 @@ Cursor transitions и direction changes используют ту же очер�
 3. На Apply новый `itemUids` берётся из draft preview. Оба курсора устанавливаются в 0; пустой список также использует 0 как inert cursor. TaskManager валидирует boundary при загрузке/external replacement: непустой task требует целочисленные cursors в `[0, length-1]`; некорректный snapshot не активируется, а возвращает validation error и требует явного reload/repair. Обычный cursor transition не исправляет ошибочное состояние скрытой мутацией.
 4. Controller хранит `phraseUid`; загруженный индекс вычисляет selector `findIndex`. Если uid не найден после обновления массива, состояние разрешается через TaskManager-confirmed current cursor, не через устаревший index.
 5. `SetTrainingDirectionUseCase` сериализуется с cursor transition. По текущему поведению при переключении направления выбирается uid на сохранённом cursor другого направления, а не сохраняется текущий uid. Это сохраняет существующую семантику двух независимых прогрессов. UI, ASR engine selection и TrainingController получают одно подтверждённое значение reverse mode.
-6. Требуется продуктово решить: должно ли изменение направления выбирать противоположный сохранённый cursor (текущее поведение), либо сохранять текущую фразу и переставлять только ориентацию; также что делать с cursor при удалении/переформировании `itemUids` вне Apply.
 
 ### Единый cursor transition
 
-`TrainingController.next/onMatched` инициируют `AdvanceTrainingUseCase` через injected порт. Use case помещает весь transition в общую FIFO queue, передаёт TaskManager expected task/cursor revision и получает явный persistence result. После commit возвращает controller актуальный snapshot для выбора phraseUid; после failed/cancelled/conflict controller оставляет своё согласованное состояние неизменным. `matched` и UI/voice Next используют этот же путь; Apply использует отдельный coordinated reset с обоими cursor в 0. Безуспешная запись не продвигает cursor ни в памяти, ни в UI.
+`TrainingController.next/onMatched` инициируют `AdvanceTrainingUseCase` через injected порт. И matched, и ручной Next входят в один `TrainingCommandQueue` как `cursor-transition` с expected task/cursor/revision. После commit use case вызывает `context.syncSnapshot(snapshot, 'cursor')`; только после успешного sync controller меняет phraseUid/state. При failed/cancelled/conflict controller оставляет своё состояние неизменным. При conflict он получает current snapshot для последующей безопасной синхронизации, но не повторяет advance. Apply ставит reset обоих cursor в ту же очередь. Безуспешная запись не продвигает cursor ни в памяти, ни в UI.
+
+После успешной cursor persistence, если TrainingController не смог атомарно применить snapshot, команда всё равно имеет исход `committed/trainingSync:'pending'`; она не сообщается как failed и не откатывает уже сохранённый cursor. `AdvanceTrainingUseCase` запрашивает barrier через `QueueContext.requireReconciliation`. Повторный Apply/direction/cursor/task mutation ждёт общего retry; после reconciliation controller читает выбранный cursor и разрешает phraseUid из committed snapshot.
 
 ## 7. Apply: согласованность, отмена и concurrency
 
 ### 7.1. Предлагаемый алгоритм
 
-`ApplyTaskUseCase` — отдельный application-level coordinator и единственная точка входа Apply. Он сериализует операции Apply. TaskManager владеет task state/repository, TrainingController — training state/recovery; ни один не импортирует другой. Алгоритм:
+`ApplyTaskUseCase` — отдельный application-level coordinator и единственная точка входа Apply. Он передаёт команду в `TrainingCommandQueue`; сама очередь сериализует Apply вместе с direction, cursor и task mutations. TaskManager владеет task-domain operations, TrainingController — training state/recovery; ни один не импортирует другой. Алгоритм:
 
-1. Получить immutable draft и base revision. До Apply изменения draft не касаются активного state.
+1. Получить immutable draft. До Apply изменения draft не касаются активного state.
 2. TrainingController `captureForApply()` возвращает полный `TrainingRecoverySnapshot`: phraseUid, оба cursor values, направление, phase и `wasActive`. Snapshot живёт у coordinator до конца операции.
-3. На актуальной revision TaskManager валидирует draft и строит immutable candidate. Если draft был поставлен в очередь до cursor/task update, его конфигурация остаётся пользовательским draft, но cursors и другие persisted поля берутся из последнего подтверждённого snapshot. Удаление выбранного task или иная невалидность возвращает `not-committed/validation-error`, а не `superseded`. В candidate обоим cursor задаётся 0; пустой список допустим.
+3. В начале FIFO slot use case читает актуальный `TrainingApplicationSnapshot`, валидирует draft и строит immutable candidate. Draft config сохраняется, а неизменяемые поля/данные берутся из свежего snapshot; оба cursor намеренно ставятся в 0. Если данные из внешнего источника конфликтуют с candidate, use case делает одно повторное построение в том же slot; нерешаемая коллизия возвращает `not-committed/conflict`. Пустой список допустим.
 4. TrainingController `suspendForApply(snapshot)` инвалидирует generation старой операции и отменяет текущие TTS/ASR действия существующим SpeechOrchestrator/AsrService механизмом. Она не меняет курсор и не подтверждает matched. Coordinator ждёт завершения cancellation boundary перед записью.
-5. TaskManager `commitPreparedChange(candidate)` сохраняет task list + selected name атомарно в актуальном settings snapshot и только после успешного commit активирует immutable snapshot с новой общей revision. Cursor transitions и direction changes сериализуются той же `ApplicationStateCommandQueue`; transition использует expected revision/cursor и при конфликте возвращает conflict без перезаписи прогресса. Apply reset обоих cursor — намеренная операция на актуальном revision после сериализации.
-6. Coordinator получает возвращённый подтверждённый `ConfirmedTrainingSnapshot` непосредственно из commit result. Событие TaskManager служит только уведомлением. Coordinator вызывает `TrainingController.syncWithTaskSnapshot(snapshot)`: идемпотентный вызов игнорирует revision не новее уже применённой, сбрасывает прежний phraseUid и выбирает `itemUids[0]` либо `null` для пустого задания. Тренировка сохраняет прежний active/inactive режим: если она была активна и новый список непустой — после успешного sync запускается новая речь для первой фразы; если была неактивна, речь не стартует; для пустого списка речь не запускается. Это синхронная часть успешного Apply до ответа UI.
+5. TaskManager просит `TrainingApplicationRepository.commit({tasks, selectedTaskName}, expectedBase)` сделать один транзакционный commit актуального settings payload. При конфликте TaskManager передаёт актуальный snapshot use case для единственного пересоздания candidate. После durable commit TaskManager вызывает `context.confirmCommit(payload)`: queue присваивает revision и возвращает полный `TrainingApplicationSnapshot`; до commit active snapshot/cursors не меняются. Все прочие training writes проходят через тот же queue и ту же repository boundary.
+6. Coordinator получает полный committed `TrainingApplicationSnapshot`; событие TaskManager служит только уведомлением. Он вызывает `context.syncSnapshot(snapshot, 'apply-reset')`; queue передаёт это зарегистрированному `TrainingStateAdapter`, который атомарно применяет snapshot: сбрасывает прежний phraseUid и выбирает `itemUids[0]` либо `null` для пустого задания. Тренировка сохраняет active/inactive режим: если активна и список непустой — после sync стартует новая речь; если неактивна или список пуст — речь не стартует. Это обязательная часть команды до её `trainingSync:'complete'` результата.
 7. Если persistence завершился ошибкой/cancellation до commit, TaskManager сохраняет старое active state. Coordinator вызывает `restoreAfterFailedApply(snapshot)`. Controller восстанавливает phraseUid, прежние оба cursor values, направление, фазу и активность. Отменённая ASR session не переиспользуется: если `wasActive`, controller запускает новую речевую операцию с прежним phraseUid, новым operation generation и новой ASR session; иначе остаётся stopped/inactive. Ошибка Apply возвращается UI.
-8. Если запись успешна, но `syncWithTaskSnapshot` завершился ошибкой, новое задание остаётся committed. `ApplyTaskUseCase` хранит свой `PendingReconciliation` с последней подтверждённой revision/snapshot и регистрирует себя владельцем barrier в общей очереди. TrainingController сохраняет прежний согласованный state до успешного sync. Перед retry use case читает наиболее новую согласованную revision, поэтому запоздавший retry не применит старое состояние. Retry инициирует явный вызов `retryPendingReconciliation()` (например, от UI или следующего application bootstrap); допускается один bounded immediate retry, но не timer loop/event recursion. `SetTrainingDirectionUseCase` применяет то же правило к committed-настройке направления. Общая очередь хранит один pending barrier/owner и удерживает следующие state commands; recovery control владельца повторяет reconciliation в том же queue slot через `retryBlockedCommand()`. При повторной ошибке UI видит `committed-sync-pending`, controller не публикует частичный state, очередь остаётся остановленной до явного retry. Persistence failure одного запроса, напротив, завершает этот запрос и очередь продолжает следующий элемент.
+8. Если запись успешна, но `syncWithTaskSnapshot` завершился ошибкой, изменение остаётся committed, а TrainingController сохраняет прежнее целое состояние. Только `TrainingCommandQueue` хранит один `PendingReconciliation` и владеет barrier; use case возвращает `{status:'committed', snapshot, trainingSync:'pending', syncError}` и не хранит отдельную копию для retry. Следующие state commands ожидают. Явный `TrainingCommandQueue.retryPendingReconciliation()` перечитывает актуальный payload и синхронизирует его snapshot в том же worker; stale snapshot не применяется. При повторной ошибке pending record сохраняется; при успехе barrier снимается и FIFO продолжается. Нет timer loop/event recursion. Direction change использует точно такую же политику. Persistence failure до commit завершает только исходную команду, после чего очередь продолжает следующий элемент.
 
 **Восстановление тренировки** не означает восстановление старой ASR session. Controller владеет snapshot и восстановлением state; coordinator гарантирует вызов правильной ветки; после неудачного persistence, активная до Apply тренировка начинает новый речевой цикл на старом вопросе. Новая операция отличается локальной lifecycle generation, а ASR результаты по-прежнему фильтруются штатными `engineId`/`sessionId` и active-session registry. Результат старой session отклоняется registry; уже доставленный callback дополнительно отсекается старым controller generation.
 
@@ -291,7 +368,7 @@ Cursor transitions и direction changes используют ту же очер�
 - **TTS/ASR в полёте:** Apply ждёт cancellation boundary/завершение операции, не считает текущую фразу завершённой и не делает cursor advance.
 - **Старый ASR result:** `AsrSessionRegistry`/`AsrService.isActiveSession(engineId, sessionId)` остаются первым фильтром. Controller дополнительно проверяет, что capture generation операции совпадает с актуальной тренировкой до обработки matched. Это guard состояния, не замена ASR session identity.
 - **Быстрый повторный Apply:** каждый принятый запрос получает FIFO position/sequence и завершается до старта следующего. При persistence failure его результат не ломает очередь, следующий запрос продолжает работу. При committed-sync-pending очередь ставит связанный state command поток на паузу до reconciliation retry, не меняя порядок уже ожидающих запросов.
-- **Cursor успел измениться после открытия draft:** на старте Apply candidate строится из draft плюс latest committed task/settings snapshot. Cursor transition, принятый раньше, полностью завершится прежде Apply; принятый позже ждёт. Общая очередь устраняет параллельный конфликт revision внутри процесса, а persistence repository проверяет expected revision на случай внешней замены/cloud sync. Такой конфликт требует reload/rebuild, не перезаписи старого cursor списка.
+- **Cursor успел измениться после открытия draft:** в начале Apply slot candidate строится из draft плюс latest committed `TrainingApplicationSnapshot`. Cursor transition, принятый раньше, полностью завершится прежде Apply; принятый позже ждёт. Общая очередь устраняет параллельный конфликт revision внутри процесса, а repository transaction защищает от внешней замены/cloud sync. Apply выполняет одно повторное построение на актуальном снимке или возвращает conflict; cursor не теряется.
 - **Unsaved full settings collision:** все settings writers должны использовать общую очередь/транзакционный patch repository. Task write не может сериализовать давний копированный AppSettings и потерять, например, новый reverseMode/cloud preference.
 
 ### Диаграмма 2. Apply
@@ -300,14 +377,14 @@ Cursor transitions и direction changes используют ту же очер�
 sequenceDiagram
   actor UI as TaskEditor
   participant UC as ApplyTaskUseCase
-  participant AQ as ApplicationStateCommandQueue
+  participant AQ as TrainingCommandQueue
   participant TM as TaskManager
   participant TC as TrainingController
   participant SO as SpeechOrchestrator
   participant ASR as Existing ASR session registry
-  participant Repo as TaskRepository/settings
+  participant Repo as TrainingApplicationRepository
   UI->>UC: execute(immutable draft)
-  UC->>AQ: enqueue Apply; assign sequence
+  UC->>AQ: enqueue Apply(execute, signal)
   AQ-->>UC: execute when prior state command finishes
   UC->>TC: captureForApply()
   TC-->>UC: recovery snapshot (phrase/cursors/direction/phase/active)
@@ -319,7 +396,9 @@ sequenceDiagram
   TC->>SO: cancelTrainingOperation()
   SO-->>TC: speech stopped; old session is not reusable
   UC->>TM: commitPreparedChange(candidate)
-  TM->>Repo: save task list + selected task (atomic)
+  TM->>Repo: commit task patch with expectedBase into latest full settings payload
+  Repo->>Repo: one DB transaction; preserve unrelated settings
+  Note over TM,Repo: On storage revision conflict, rebuild once from current snapshot; unresolved conflict returns not-committed/conflict
   alt persistence fails
     Repo-->>TM: error / rollback
     TM-->>UC: persistence error; old active snapshot retained
@@ -333,25 +412,19 @@ sequenceDiagram
     UC->>AQ: finish failed request; continue FIFO
     UC-->>UI: not-committed + prior state
   else commit succeeds
-    Repo-->>TM: committed
-    TM->>TM: activate task revision; publish notification
-    TM-->>UC: committed immutable task snapshot
-    UC->>AQ: assign next shared stateRevision
-    UC->>TC: syncWithTaskSnapshot(confirmed snapshot)
+    Repo-->>TM: committed payload
+    TM->>AQ: context.confirmCommit(payload)
+    AQ->>AQ: assign monotonic revision; freeze full snapshot
+    AQ-->>TM: committed TrainingApplicationSnapshot
+    TM-->>UC: committed TrainingApplicationSnapshot
+    UC->>AQ: context.syncSnapshot(snapshot, apply-reset)
+    AQ->>TC: TrainingStateAdapter.sync(snapshot, apply-reset)
+    TC-->>AQ: sync result
+    AQ-->>UC: sync result
     alt synchronization fails
-      UC->>UC: retain PendingReconciliation(snapshot, revision)
-      UC->>TC: one bounded idempotent retry
-      alt retry succeeds
-        TC-->>UC: synchronized
-        TC->>TC: clear old uid; choose first phrase or null
-        opt training was active and phrase exists
-          TC->>SO: start new operation for first phrase
-          SO->>ASR: new sessionId
-        end
-      else retry still fails
-        UC->>AQ: hold FIFO at committed-sync-pending
-        UC-->>UI: committed; reconciliation pending
-      end
+      UC->>AQ: context.requireReconciliation(snapshot)
+      AQ->>AQ: retain pending record; hold FIFO barrier
+      UC-->>UI: committed; reconciliation pending
     else synchronized
       TC->>TC: clear old uid; choose itemUids[0] or null
       opt training was active and phrase exists
@@ -360,7 +433,7 @@ sequenceDiagram
       end
     end
     opt sync complete
-      UC->>AQ: release queue slot; continue FIFO
+      AQ->>AQ: release queue slot; continue FIFO
       UC-->>UI: committed + synchronized
     end
   end
@@ -370,7 +443,7 @@ sequenceDiagram
 
 ## 8. Целевые зависимости и речевой поток
 
-`TaskManager` зависит от `TaskRepository`, domain функций, clock и event publisher. `TrainingController` зависит от phrase/result ports, SpeechOrchestrator и `AdvanceTrainingUseCase`/`ErrorTaskCommand` application ports; он получает task snapshots/transition results как значения, но не импортирует TaskManager и не обращается к repository. `ApplyTaskUseCase` получает TaskManager и TrainingController порты и единолично координирует Apply. TaskManager никогда не вызывает controller и не импортирует его. `SetTrainingDirectionUseCase` получает SettingsRepository и TrainingController; reverseMode не имеет параллельных setter команд.
+`TaskManager` зависит от `TrainingApplicationRepository`, domain функций, clock и event publisher. `TrainingController` зависит от phrase/result ports, SpeechOrchestrator и `AdvanceTrainingUseCase`/`ErrorTaskCommand` application ports; он получает цельные `TrainingApplicationSnapshot` и transition results, но не импортирует TaskManager и не обращается к repository. `ApplyTaskUseCase` получает TaskManager, TrainingApplicationRepository, TrainingCommandQueue и TrainingController ports. `SetTrainingDirectionUseCase` получает TrainingApplicationRepository, ту же очередь и TrainingController. TaskManager никогда не вызывает controller и не импортирует его. ReverseMode не имеет параллельных setter команд.
 
 `TrainerActions` получает `TrainingController.next` и другие действия через constructor DI. `SpeechOrchestrator` не знает о TaskManager, TrainingController или React. React не передаёт callbacks внутрь application services, а вызывает сервисы и рендерит подписанные snapshots.
 
@@ -382,29 +455,36 @@ flowchart LR
   TE -->|method: execute draft| AU[ApplyTaskUseCase]
   AU -->|prepare / commit| TM
   AU -->|capture / suspend / restore / sync| TC[TrainingController]
-  SU -->|confirmed direction| TC
-  AQ[ApplicationStateCommandQueue] -.->|FIFO serializes| AU
+  SU -->|confirmed TrainingApplicationSnapshot| TC
+  AQ[TrainingCommandQueue] -.->|FIFO serializes| AU
   AQ -.->|FIFO serializes| SU
   AQ -.->|FIFO serializes| AX[AdvanceTrainingUseCase]
   AQ -.->|FIFO serializes| EX[ErrorTaskCommand]
-  SU -->|persist setting| SettingsRepo[(SettingsRepository)]
+  AQ -.->|FIFO serializes task mutations| TM
+  AQ -->|registered sync callback| SA[TrainingStateAdapter]
+  SA -->|snapshot sync| TC
+  SU -->|state patch| Repo[TrainingApplicationRepository: TaskRepository + SettingsRepository ports]
   SP[SpeechTrainerPhrase UI] -->|method: next / start / stop| TC[TrainingController]
   SP -->|subscribe: TrainingState| TC
   TE -->|subscribe: task snapshot| TM
   TC -->|intent via injected port| AX
   AX -->|advance(expected revision)| TM
   EX -->|record error item| TM
-  TM -->|committed immutable snapshot| AU
+  TM -->|task result/value| AU
   AX -->|transition result + snapshot| TC
   TM -->|notification: tasksChanged| subscribers[Task snapshot subscribers]
-  TM -->|repository calls| Repo[(TaskRepository / settings)]
+  TM -->|task patch/read| Repo
+  SU -->|same transaction boundary| Repo
   TC -->|speech port| SO[SpeechOrchestrator]
   SO -->|TTS / ASR / AudioCapture| ASR[Existing speech services]
   ASR -->|events: engineId + sessionId| SO
   TA[TrainerActions facade] -.->|DI: controller port| TC
   TA -->|method: next| TC
-  App[App.tsx composition root] -.->|constructs/injects| TM
+  App[App.tsx composition root] -.->|creates single queue| AQ
+  App -.->|constructs/injects| Repo
+  App -.->|constructs/injects| TM
   App -.->|constructs/injects| TC
+  App -.->|registers| SA
   App -.->|constructs/injects| SO
   App -.->|constructs/injects| TA
   App -.->|constructs/injects| AU
@@ -423,38 +503,49 @@ sequenceDiagram
   participant Caller as UI / ASR matched input
   participant TC as TrainingController
   participant AX as AdvanceTrainingUseCase
-  participant AQ as ApplicationStateCommandQueue
+  participant AQ as TrainingCommandQueue
+  participant Adapter as TrainingStateAdapter
   participant TM as TaskManager
-  participant Repo as TaskRepository
-  participant UC as ApplyTaskUseCase
+  participant Repo as TrainingApplicationRepository
   Caller->>TC: matched / Next intent
   TC->>AX: execute(expected task + revision)
-  AX->>AQ: enqueue transition
+  AX->>AQ: enqueue cursor-transition(signal)
   AQ-->>AX: execute in FIFO order
   AX->>TM: advanceCursor(expected task + revision)
   TM->>TM: project next cursor
-  TM->>Repo: persist projection
+  TM->>Repo: commit cursor patch in current payload
   alt write failed/cancelled
-    Repo-->>TM: failure
-    TM-->>AX: explicit failed/cancelled result
+    Repo-->>TM: failure / rollback
+    TM-->>AX: explicit failed/cancelled result; no in-memory update
     AX-->>TC: no committed snapshot; keep current phrase/cursor
+  else revision conflict
+    Repo-->>TM: conflict + current payload
+    TM-->>AX: conflict + current snapshot
+    AX->>AQ: context.syncSnapshot(currentSnapshot, preserve-active-phrase)
+    AQ->>Adapter: sync current committed snapshot
+    Adapter->>TC: sync current snapshot if controller is stale
+    AX-->>Caller: not-committed/conflict; do not advance
   else committed
-    Repo-->>TM: committed
-    TM->>TM: commit immutable task snapshot + publish notification
-    TM-->>AX: confirmed versioned task snapshot
-    AX->>AQ: assign stateRevision
-    AX-->>TC: confirmed training snapshot/result
-    TC->>TC: resolve phraseUid / phraseIndex
-    TC-->>Caller: transition complete
+    Repo-->>TM: committed payload
+    TM->>AQ: context.confirmCommit(payload)
+    AQ->>AQ: assign revision; freeze full snapshot
+    AQ-->>TM: committed TrainingApplicationSnapshot
+    TM-->>AX: confirmed snapshot/result
+    AX->>AQ: context.syncSnapshot(snapshot, cursor)
+    AQ->>Adapter: sync snapshot with cursor policy
+    Adapter->>TC: syncWithTaskSnapshot(snapshot, cursor)
+    TC-->>Adapter: sync result
+    Adapter-->>AQ: sync result
+    AQ-->>AX: confirmed snapshot/result
+    alt controller applies snapshot
+      TC->>TC: resolve phraseUid / phraseIndex atomically
+      TC-->>Caller: advanced + trainingSync complete
+    else controller sync fails
+      AX->>AQ: context.requireReconciliation(snapshot)
+      AQ->>AQ: block following state commands
+      AX-->>Caller: committed + trainingSync pending
+    end
   end
-  Caller->>UC: Apply(draft), separate path in same queue
-  UC->>AQ: enqueue Apply
-  AQ-->>UC: execute after prior command
-  UC->>TM: prepare + commit reset (indf=0, indr=0)
-  TM->>Repo: persist task and cursors
-  Repo-->>TM: committed
-  TM-->>UC: immutable versioned snapshot
-  UC->>TC: syncWithTaskSnapshot(snapshot); clear old uid
 ```
 
 Cursor persistence выполняется TaskManager repository boundary. Изменение в памяти и новый phraseUid видимы только после commit. Ошибка/отмена возвращает явный результат без изменения cursor, phrase и controller snapshot. Apply — отдельный coordinated reset command: оба cursor становятся 0 только после commit. Событие не является единственным путём передачи значения: вызывающий получает versioned snapshot из результата команды или повторно читает его.
@@ -482,7 +573,7 @@ ASR engine/session registry, event routing и lifecycle считаются су�
 
 ## 9. Reverse mode и настройки
 
-Единственная публичная команда — `SetTrainingDirectionUseCase.execute(reverseMode)`. Настройка остаётся app setting, а не полем TaskManager. Use case сериализуется с Apply и cursor transition общей `ApplicationStateCommandQueue`. После попадания в FIFO запросы направления обрабатываются в порядке поступления; повторное значение сравнивается с подтверждённым значением на старте обработки и становится no-op sync без сброса cursor. Сначала SettingsRepository сохраняет направление, затем use case получает подтверждённый training snapshot/revision и вызывает `syncWithTaskSnapshot`. При ошибке persistence старое направление остаётся активным; если речевая операция уже была отменена, controller восстанавливает прежнее состояние и при прежней активности запускает новый old-direction цикл. После commit при sync failure reverseMode остаётся committed, старое согласованное training state не меняется, use case сохраняет pending snapshot/владельца barrier и retry/reconciliation следует общему механизму; committed setting не откатывается.
+Единственная публичная команда — `SetTrainingDirectionUseCase.execute(reverseMode)`. Настройка хранится в общем settings payload, но не принадлежит TaskManager. Команда использует тот же `TrainingCommandQueue`, что Apply и cursor transition. В FIFO slot она сравнивает запрошенное направление с текущим подтверждённым snapshot; совпадение — no-op без сброса cursor. Иначе use case при необходимости приостанавливает речь, затем `TrainingApplicationRepository` коммитит patch `{reverseMode}` внутри актуального полного payload одной DB-транзакцией. Queue присваивает revision; use case вызывает `context.syncSnapshot(snapshot, 'direction')`, и controller выбирает подтверждённый cursor нового направления. При ошибке до commit старое направление остаётся подтверждённым; если речь была приостановлена, controller восстанавливает прежнее состояние и при прежней активности запускает новый old-direction цикл. После commit при sync failure reverseMode остаётся committed, controller сохраняет прежнее целое состояние, а очередь удерживает следующие команды на единственном reconciliation barrier; use case не хранит snapshot/retry state.
 
 При неактивной тренировке controller сохраняет inactive phase и после подтверждённой записи разрешает phraseUid по cursor нового направления, но не запускает речь. При активной тренировке use case сначала сохраняет recovery snapshot и отменяет текущую речевую операцию, поскольку изменятся вопрос/ответ и потенциально ASR engine; после persistence controller выбирает отдельный сохранённый cursor `indr`/`indf`, разрешает новую phraseUid и запускает новую операцию. Текущий phraseUid автоматически не переносится между направлениями. Отменённая session не переиспользуется. Если setting persistence падает, восстанавливается старая phrase/direction; если тренировка была активна — запускается новая речевая операция с прежней настройкой. Запоздавшее пользовательское переключение не обгоняет ранее принятое FIFO изменение.
 
@@ -494,12 +585,12 @@ ASR engine/session registry, event routing и lifecycle считаются су�
 sequenceDiagram
   actor UI as Settings
   participant UC as SetTrainingDirectionUseCase
-  participant AQ as ApplicationStateCommandQueue
-  participant Repo as SettingsRepository
+  participant AQ as TrainingCommandQueue
+  participant Repo as TrainingApplicationRepository
   participant TC as TrainingController
   participant SO as SpeechOrchestrator
   UI->>UC: execute(reverseMode)
-  UC->>AQ: enqueue direction change
+  UC->>AQ: enqueue direction change(signal)
   AQ-->>UC: execute in FIFO order
   UC->>UC: if already confirmed, return idempotent success
   UC->>TC: capture prior state
@@ -507,16 +598,30 @@ sequenceDiagram
     UC->>TC: suspend
     TC->>SO: cancel current speech operation
   end
-  UC->>Repo: persist reverseMode
-  alt persistence fails
+  UC->>Repo: commit patch {reverseMode} with expectedBase
+  Repo->>Repo: one DB transaction; preserve tasks and unrelated settings
+  alt revision conflict
+    Repo-->>UC: conflict + current committed payload
+    UC->>AQ: context.reconcileLatest(payload)
+    UC->>AQ: context.syncSnapshot(currentSnapshot, preserve-active-phrase)
+    AQ->>TC: TrainingStateAdapter.sync(currentSnapshot, preserve-active-phrase)
+    opt conflict snapshot sync fails
+      UC->>AQ: context.requireReconciliation(currentSnapshot)
+    end
+    UC-->>UI: not-committed/conflict
+  else persistence fails or cancelled
     Repo-->>UC: error; old setting retained
     UC->>TC: restore old phrase/direction/phase
     opt was active
       TC->>SO: start a new old-direction operation
     end
   else persisted
-    Repo-->>UC: confirmed direction
-    UC->>TC: syncWithTaskSnapshot(confirmed training snapshot)
+    Repo-->>UC: committed payload
+    UC->>AQ: context.confirmCommit(payload)
+    AQ->>AQ: assign revision; freeze full snapshot
+    AQ-->>UC: committed TrainingApplicationSnapshot
+    UC->>AQ: context.syncSnapshot(snapshot, direction)
+    AQ->>TC: TrainingStateAdapter.sync(snapshot, direction)
     alt synchronization succeeds
       TC->>TC: select saved indr/indf; resolve phraseUid atomically
       opt was active
@@ -524,15 +629,44 @@ sequenceDiagram
       end
       UC->>AQ: release queue slot
     else synchronization fails
-      UC->>UC: retain committed snapshot for reconciliation
-      UC->>AQ: hold FIFO until explicit retry succeeds
+      AQ->>AQ: retain one pending snapshot and hold FIFO
     end
   end
 ```
 
 Для неизменяемости task state: `getAppSettingValue('taskList')` временно возвращает deep clone для массивов/объектов и setter клонирует input. Долгосрочно task ключи доступны только repository/TaskManager; generic settings API исключает `taskList`/`selectedTaskName` из публичного write type либо помечается deprecated. Чтение прочих scalar settings остаётся без изменений. Совместимость persisted JSON сохраняется: имена полей и legacy selected task normalization прежние.
 
-Cloud sync обрабатывает payload через один `SettingsSyncService`: валидирует/нормализует payload, сериализованно записывает полный snapshot, после commit вызывает TaskManager `replaceFromExternalSnapshot`, затем TrainingController синхронизируется по той же Apply-like правилам. Если облако меняет неактивные настройки, сохранить phrase/cursor можно; если active task/reverse меняется — продуктовая политика должна быть явной. Нельзя сперва менять глобальный singleton, а потом пытаться уведомить кэш.
+### Диаграмма 6. Reconciliation barrier и retry
+
+```mermaid
+sequenceDiagram
+  participant Queue as TrainingCommandQueue
+  participant Repo as TrainingApplicationRepository
+  participant Handler as Registered reconciliation handler
+  participant TC as TrainingController
+  participant UI as Recovery control
+  Queue->>Queue: retain pending(commandId, sequence, revision, snapshot)
+  Queue-->>UI: committed-sync-pending
+  Note over Queue: Later state commands remain FIFO queued with no side effects
+  UI->>Queue: retryPendingReconciliation()
+  Queue->>Repo: read latest committed training payload
+  Repo-->>Queue: payload
+  Queue->>Queue: reconcileLatest(payload); reject stale revision
+  Queue->>Handler: sync latest immutable snapshot
+  Handler->>TC: syncWithTaskSnapshot(snapshot)
+  alt snapshot applied, already current, or safely stale
+    TC-->>Handler: success
+    Handler-->>Queue: success
+    Queue->>Queue: clear barrier; resume FIFO
+  else sync still fails
+    TC-->>Handler: failed; retain prior controller state
+    Handler-->>Queue: failed
+    Queue->>Queue: keep pending record and barrier
+    Queue-->>UI: committed-sync-pending
+  end
+```
+
+Cloud sync обрабатывает payload через один `SettingsSyncService`: валидирует/нормализует payload и ставит внешнюю замену в `TrainingCommandQueue`. `TrainingApplicationRepository` записывает task/direction fields единым patch в одной транзакции, queue формирует snapshot, после чего controller синхронизируется либо ставится reconciliation barrier. Запрещена прямая замена settings singleton в обход очереди. Если облако меняет активное задание, применять Apply semantics или восстанавливать облачные cursors — оставленный открытый продуктовый вопрос; сама запись и синхронизация в любом случае идут по общей очереди.
 
 ## 10. TaskEditor / ErrorItems / функции построения
 
@@ -553,15 +687,15 @@ Cloud sync обрабатывает payload через один `SettingsSyncSer
 6. **debugCommands:** команды диагностики читают TaskManager; cloud import использует внешнюю snapshot команду. Удалить только после миграции API.
 7. **AsrService:** `getAsrEngineId` продолжает получать подтверждённый direction. AudioCapture/PCM routing/lifecycle не менять в рамках этой задачи.
 
-Порядок сборки в `App.tsx`: Settings/Task/Phrase repositories + единый `ApplicationStateCommandQueue` → SpeechOrchestrator → TaskManager → `AdvanceTrainingUseCase` и `ErrorTaskCommand` (queue + TaskManager ports) → TrainingController (speech/action ports; без TaskManager/repository) → `ApplyTaskUseCase` и `SetTrainingDirectionUseCase` (инжектируют controller, manager/settings ports и ту же queue) → SettingsSyncService → TrainerActions → React tree. Apply и Direction use cases создаются после controller; training task command ports до controller, поэтому циклического DI нет. TaskManager не инжектирует controller. Все подписки и teardown принадлежат composition root.
+Порядок сборки в `App.tsx`: TrainingApplicationRepository + единый `TrainingCommandQueue` → SpeechOrchestrator → TaskManager → `AdvanceTrainingUseCase` и `ErrorTaskCommand` (queue + TaskManager ports) → TrainingController (speech/action ports; без TaskManager/repository) → `ApplyTaskUseCase` и `SetTrainingDirectionUseCase` (инжектируют controller, manager/repository ports и ту же queue) → registration queue reconciliation handler → SettingsSyncService → TrainerActions → React tree. Apply и Direction use cases создаются после controller; handler подключает их dependency graph через composition root, а не прямую import-зависимость queue → controller. TaskManager не инжектирует controller. Все подписки и teardown принадлежат composition root.
 
 ## 12. План рефакторинга
 
 | Этап | Файлы / API | Удаляемые обходы | Тесты и инварианты | Критерий завершения |
 |---|---|---|---|---|
-| 1. Контракты и characterization | `tasks/*Contracts`, `training/*Contracts`, `ApplicationStateCommandQueue`, `ApplyTaskUseCase`, `SetTrainingDirectionUseCase`, `AdvanceTrainingUseCase`; cursor/apply tests | Пока ничего | Зафиксировать FIFO order, wrap, direction, persistence vs post-commit sync errors, ASR guards | Контракты согласованы; определены результаты, cancellation и revision |
+| 1. Контракты и characterization | `tasks/*Contracts`, `training/*Contracts`, `TrainingCommandQueue`, `ApplyTaskUseCase`, `SetTrainingDirectionUseCase`, `AdvanceTrainingUseCase`; cursor/apply tests | Пока ничего | Зафиксировать FIFO order, wrap, direction, persistence vs post-commit sync errors, ASR guards | Контракты согласованы; определены результаты, cancellation и revision |
 | 2. Task domain | Новый чистый builder/model; `getNextItemUid.ts`, `TaskEditor.tsx` | `CreateTask` с неявным `Date.now`, скрытое чтение store в build | Builder boundary/time/ErrorItems inputs, preview determinism | Одинаковый набор входов даёт одинаковые itemUids |
-| 3. TaskManager и repository | `settings.ts`, новый TaskManager/SettingsTaskRepository | Прямой task setter и `getItemUid('next')` | Load/save/select/create/draft/error/failure/copy mutation/cursor transaction; заменить тест, ожидающий advance при persistence failure | Task mutations принадлежат менеджеру; persisted JSON совместим; cursor меняется только после commit |
+| 3. TaskManager и repository | `settings.ts`, новый TaskManager/TrainingApplicationRepository | Прямой task setter и `getItemUid('next')` | Load/save/select/create/draft/error/failure/copy mutation/cursor transaction; заменить тест, ожидающий advance при persistence failure | Task mutations принадлежат менеджеру; persisted JSON совместим; cursor меняется только после commit |
 | 4. TaskEditor integration | `TaskEditor.tsx` | UI сохранение через settings; local taskList как источник активного state | draft isolation, Save as, Reload stale array, Apply failure | Любое редактирование до Apply не меняет active task |
 | 5. TrainingController | Новый controller, `SpeechTrainerPhrase.tsx`, cursor helpers | React phraseIndex как primary state; matched/Next duplicate paths | forward/reverse/empty/uid resolve; failure/cancel не меняют cursor/phrase; recovery snapshot | Controller без React и владеет phraseUid/transition |
 | 6. Speech/actions integration | `TrainerActions.ts`, `SpeechTrainerPhrase.tsx`, `speechOrchestrator.ts` при нужде только API | `nextPhraseHandlerRef`, UI callback DI | cancel in-flight, stale session, old generation, repeat/Next | TrainerActions вызывает controller; orchestrator отдельный |
