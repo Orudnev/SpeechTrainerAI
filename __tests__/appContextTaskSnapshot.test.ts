@@ -27,4 +27,25 @@ describe('AppContextStore task snapshot', () => {
     store.publishTaskSnapshot({taskList: [{...task, indf: 0, indr: 0, name: 'B'}], selectedTaskName: 'B', revision: 2, commandGeneration: 2});
     expect(observations).toEqual([[4, 'A'], [0, 'B']]);
   });
+
+  it('isolates subscriber exceptions and still completes publication for remaining listeners', () => {
+    const store = new AppContextStore();
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const notified = jest.fn();
+    store.subscribeTask(() => { throw new Error('broken consumer'); });
+    store.subscribeTask(notified);
+    expect(() => store.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', revision: 1, commandGeneration: 1})).not.toThrow();
+    expect(notified).toHaveBeenCalledTimes(1);
+    expect(store.getTaskSnapshot()?.revision).toBe(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    log.mockRestore();
+  });
+
+  it('exposes readonly task records and nested arrays in its snapshot type at runtime', () => {
+    const store = new AppContextStore();
+    const snapshot = store.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', revision: 1, commandGeneration: 1});
+    expect(Object.isFrozen(snapshot.taskList[0])).toBe(true);
+    expect(Object.isFrozen(snapshot.taskList[0].selectedTopics)).toBe(true);
+    expect(Object.isFrozen(snapshot.taskList[0].itemUids)).toBe(true);
+  });
 });

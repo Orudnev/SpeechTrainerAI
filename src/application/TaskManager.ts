@@ -1,6 +1,6 @@
 import type {CommandContext, PersistenceOutcome} from './TrainingCommandQueue';
 import type {SpItem} from '../db/speechDb';
-import {AppContextStore, SharedTaskSnapshot} from './AppContext';
+import {AppContextStore, ReadonlyLearnTask, SharedTaskSnapshot} from './AppContext';
 import {LearnTask} from '../helpers/getNextItemUid';
 import {buildTaskItems, ErrorItemsTask, ErrorItemsTaskTopic} from '../tasks/taskBuilder';
 import {TaskSnapshotRepository} from './TaskSnapshotRepository';
@@ -11,7 +11,7 @@ export type PreparedTaskProjection = Readonly<{
   plannedDayItemCount: number; maxFreshItemCount: number; itemUids: readonly string[];
 }>;
 export type TaskResult<T> =
-  | {status: 'committed'; value: T; snapshot: SharedTaskSnapshot}
+  | {status: 'committed'; value: T; snapshot: SharedTaskSnapshot; selectionRequest?: 'preserve-current' | 'select-created'}
   | {status: 'not-committed'; reason: unknown}
   | {status: 'unknown'; error: unknown};
 
@@ -24,11 +24,19 @@ export class ApplyPersistenceUnknownError extends Error {
   }
 }
 
-function cloneTask(task: LearnTask): LearnTask {
+function cloneTask(task: ReadonlyLearnTask | LearnTask): LearnTask {
   return {...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]};
 }
 function freezeProjection(value: PreparedTaskProjection): PreparedTaskProjection {
   return Object.freeze({...value, selectedTopics: Object.freeze([...value.selectedTopics]), itemUids: Object.freeze([...value.itemUids])});
+}
+function makeSnapshot(taskList: readonly (LearnTask | ReadonlyLearnTask)[], selectedTaskName: string,
+  revision: number, commandGeneration: number): SharedTaskSnapshot {
+  return Object.freeze({revision, commandGeneration, selectedTaskName,
+    taskList: Object.freeze(taskList.map(task => Object.freeze({...cloneTask(task),
+      selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
+    }))),
+  });
 }
 
 /** Owns task operations; confirmed values live only in AppContextStore. */
@@ -57,24 +65,28 @@ export class TaskManager {
   }
 
   prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number; maxFreshItemCount: number}; items: readonly SpItem[]; isReverse: boolean; now: number}): PreparedTaskProjection {
-    const errorTask = this.getSnapshot()?.taskList.find(task => task.name === ErrorItemsTask);
+    const confirmed = this.getSnapshot();
+    if (!confirmed) throw new Error('Task snapshot must be loaded before preparing a projection');
+    const errorTasks = confirmed.taskList.filter(task => task.name === ErrorItemsTask);
+    if (errorTasks.length > 1) throw new Error('ErrorItems task identity is ambiguous');
+    const errorTask = errorTasks[0];
     const errorItemUids = [...(errorTask?.itemUids ?? [])];
     const itemUids = buildTaskItems({items: input.items.map(item => ({...item})), selectedTopics: [...input.draft.selectedTopics], errorItemUids,
       plannedDayItemCount: input.draft.plannedDayItemCount, maxFreshItemCount: input.draft.maxFreshItemCount,
       isReverse: input.isReverse, now: input.now}).map(item => item.uid);
-    return freezeProjection({baseRevision: this.getSnapshot()?.revision ?? 0, taskName: input.draft.taskName,
+    return freezeProjection({baseRevision: confirmed.revision, taskName: input.draft.taskName,
       selectedTopics: input.draft.selectedTopics, plannedDayItemCount: input.draft.plannedDayItemCount,
       maxFreshItemCount: input.draft.maxFreshItemCount, itemUids});
   }
 
-  private async save(taskList: LearnTask[], selected: string, context: CommandContext): Promise<TaskResult<LearnTask[]>> {
+  private async save(taskList: LearnTask[], selected: string, context: CommandContext): Promise<TaskResult<SharedTaskSnapshot['taskList']>> {
     const outcome = await this.repository.persist(taskList, selected, context);
     if (outcome.status !== 'committed') return outcome.status === 'unknown' ? outcome : {status: 'not-committed', reason: outcome.reason};
     const snapshot = this.publish(taskList, selected, context);
-    return {status: 'committed', value: snapshot.taskList as LearnTask[], snapshot};
+    return {status: 'committed', value: snapshot.taskList, snapshot};
   }
 
-  async commitProjection(projection: PreparedTaskProjection, context: CommandContext): Promise<TaskResult<LearnTask>> {
+  async commitProjection(projection: PreparedTaskProjection, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== projection.baseRevision) throw new Error('Prepared task projection is stale');
     const old = current.taskList.find(task => task.name === projection.taskName);
@@ -82,20 +94,26 @@ export class TaskManager {
     const next = current.taskList.map(task => task.name === projection.taskName ? {...cloneTask(task), selectedTopics: [...projection.selectedTopics],
       plannedDayItemCount: projection.plannedDayItemCount, maxFreshItemCount: projection.maxFreshItemCount,
       itemUids: [...projection.itemUids], indf: 0, indr: 0} : cloneTask(task));
-    const result = await this.save(next, projection.taskName, context);
-    if (result.status === 'unknown') throw new ApplyPersistenceUnknownError(result.error);
-    return result.status === 'committed' ? {...result, value: result.snapshot.taskList.find(task => task.name === projection.taskName)!} : result;
+    const outcome = await this.repository.persist(next, projection.taskName, context);
+    if (outcome.status === 'unknown') throw new ApplyPersistenceUnknownError(outcome.error);
+    if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
+    const snapshot = makeSnapshot(next, projection.taskName, current.revision + 1, context.generation);
+    return {status: 'committed', value: snapshot.taskList.find(task => task.name === projection.taskName)!, snapshot};
   }
 
-  async saveAs(input: {name: string; projection: PreparedTaskProjection; selection: 'preserve-current' | 'select-created'}, context: CommandContext): Promise<TaskResult<LearnTask>> {
+  async saveAs(input: {name: string; projection: PreparedTaskProjection; selection: 'preserve-current' | 'select-created'}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.projection.baseRevision) throw new Error('Prepared task projection is stale');
     if (current.taskList.some(task => task.name === input.name)) throw new Error('Task name already exists');
     const created: LearnTask = {name: input.name, selectedTopics: [...input.projection.selectedTopics], plannedDayItemCount: input.projection.plannedDayItemCount,
       maxFreshItemCount: input.projection.maxFreshItemCount, itemUids: [...input.projection.itemUids], indf: 0, indr: 0};
-    const selected = input.selection === 'select-created' ? input.name : current.selectedTaskName;
+    // Save as always persists task creation against the currently confirmed selection.
+    // The explicit policy is retained for the application caller to coordinate any activation.
+    const selected = current.selectedTaskName;
     const result = await this.save([...current.taskList.map(cloneTask), created], selected, context);
-    return result.status === 'committed' ? {...result, value: result.snapshot.taskList.find(task => task.name === input.name)!} : result;
+    return result.status === 'committed'
+      ? {...result, value: result.snapshot.taskList.find(task => task.name === input.name)!, selectionRequest: input.selection}
+      : result;
   }
 
   async deleteTask(name: string, options: {replacementSelectedTaskName?: string}, context: CommandContext): Promise<TaskResult<void>> {
@@ -103,13 +121,13 @@ export class TaskManager {
     if (!current) throw new Error('Task state is not loaded');
     if (!options.replacementSelectedTaskName) throw new Error('Delete requires an explicit replacement selection');
     const target = current.taskList.filter(task => task.name === name);
-    const rest = current.taskList.filter(task => task.name !== name);
+    const rest = current.taskList.filter(task => task.name !== name).map(cloneTask);
     if (target.length !== 1 || !rest.length || !rest.some(task => task.name === options.replacementSelectedTaskName)) throw new Error('Delete policy or task identity is invalid');
     if (name !== current.selectedTaskName) return this.save(rest, current.selectedTaskName, context).then(r => r.status === 'committed' ? {...r, value: undefined} : r);
     return this.save(rest, options.replacementSelectedTaskName, context).then(r => r.status === 'committed' ? {...r, value: undefined} : r);
   }
 
-  async advanceCursor(input: {taskName: string; direction: 'forward' | 'reverse'; expectedCursor: number; expectedRevision: number}, context: CommandContext): Promise<TaskResult<LearnTask>> {
+  async advanceCursor(input: {taskName: string; direction: 'forward' | 'reverse'; expectedCursor: number; expectedRevision: number; isCancelled?: () => boolean}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.expectedRevision) throw new Error('Task revision is stale');
     const matches = current.taskList.filter(task => task.name === input.taskName);
@@ -118,11 +136,14 @@ export class TaskManager {
     if (task[key] !== input.expectedCursor) throw new Error('Task cursor is stale');
     const nextCursor = task.itemUids.length ? (task[key] + 1) % task.itemUids.length : 0;
     const list = current.taskList.map(value => value.name === task.name ? {...cloneTask(value), [key]: nextCursor} : cloneTask(value));
-    const result = await this.save(list, current.selectedTaskName, context);
-    return result.status === 'committed' ? {...result, value: result.snapshot.taskList.find(value => value.name === task.name)!} : result;
+    const outcome = await this.repository.persistCursor(list, input.isCancelled ?? (() => false), context);
+    if (outcome.status === 'unknown') return outcome;
+    if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
+    const snapshot = this.publish(list, current.selectedTaskName, context);
+    return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 
-  async addErrorItem(uid: string, context: CommandContext): Promise<TaskResult<LearnTask>> {
+  async addErrorItem(uid: string, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current) throw new Error('Task state is not loaded');
     const existing = current.taskList.filter(task => task.name === ErrorItemsTask);

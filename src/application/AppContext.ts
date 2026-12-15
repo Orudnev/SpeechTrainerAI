@@ -1,9 +1,14 @@
 import type {LearnTask} from '../helpers/getNextItemUid';
 
+export type ReadonlyLearnTask = Readonly<Omit<LearnTask, 'selectedTopics' | 'itemUids'> & {
+  selectedTopics: readonly string[];
+  itemUids: readonly string[];
+}>;
+
 export type SharedTaskSnapshot = Readonly<{
   revision: number;
   commandGeneration: number;
-  taskList: readonly LearnTask[];
+  taskList: readonly ReadonlyLearnTask[];
   selectedTaskName: string;
 }>;
 
@@ -29,11 +34,17 @@ export class AppContextStore {
       commandGeneration: input.commandGeneration,
       taskList: Object.freeze(isolate(input.taskList).map(task => Object.freeze({...task,
         selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
-      }) as LearnTask)),
+      }))),
       selectedTaskName: input.selectedTaskName,
     });
     this.snapshot = next;
-    for (const listener of [...this.listeners]) listener(next);
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(next);
+      } catch (error) {
+        console.error('AppContext task snapshot subscriber failed', error);
+      }
+    }
     return next;
   }
 }

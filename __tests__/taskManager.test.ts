@@ -1,6 +1,6 @@
 import {AppContextStore} from '../src/application/AppContext';
 import {TaskManager} from '../src/application/TaskManager';
-import {runTaskTrainingCommand} from '../src/db/settings';
+import {getTaskTrainingReconciliationDiagnostics, runTaskTrainingCommand} from '../src/db/settings';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
 const seed: LearnTask = {name: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 4, maxFreshItemCount: 2, itemUids: ['one', 'two'], indf: 0, indr: 1};
@@ -11,6 +11,7 @@ function setup() {
   const repository = {
     read: jest.fn(),
     persist: jest.fn(async () => ({status: 'committed' as const})),
+    persistCursor: jest.fn(async (_tasks: unknown, _cancelled: () => boolean, _context: unknown) => ({status: 'committed' as const})),
     publish: jest.fn(),
   };
   return {context, manager: new TaskManager(context, repository as any), repository};
@@ -36,6 +37,66 @@ describe('TaskManager', () => {
     expect(context.getTaskSnapshot()?.taskList[1].indf).toBe(0);
     await runTaskTrainingCommand('advance-test', command => manager.advanceCursor({taskName: 'Initial', direction: 'reverse', expectedCursor: 1, expectedRevision: 2}, command));
     expect(context.getTaskSnapshot()?.taskList[0].indr).toBe(0);
-    expect(repository.persist).toHaveBeenCalledTimes(2);
+    expect(repository.persist).toHaveBeenCalledTimes(1);
+    expect(repository.persistCursor).toHaveBeenCalledTimes(1);
+    expect(repository.persistCursor.mock.calls[0][1]()).toBe(false);
+  });
+
+  it('commits an Apply projection without publishing to AppContext or notifying subscribers', async () => {
+    const {context, manager, repository} = setup();
+    const received = jest.fn();
+    context.subscribeTask(received);
+    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
+      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], isReverse: false, now: 100});
+    const before = context.getTaskSnapshot();
+    const result = await runTaskTrainingCommand('apply-persist-only', command => manager.commitProjection(projection, command));
+    expect(result.status).toBe('committed');
+    expect(result.status === 'committed' && result.snapshot.taskList[0].itemUids).toEqual(['replacement']);
+    expect(context.getTaskSnapshot()).toBe(before);
+    expect(received).not.toHaveBeenCalled();
+    expect(repository.publish).not.toHaveBeenCalled();
+  });
+
+  it('retains AppContext after definite Apply persistence failure', async () => {
+    const {context, manager, repository} = setup();
+    repository.persist.mockResolvedValue({status: 'not-committed', reason: 'write failed'} as any);
+    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
+      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], isReverse: false, now: 100});
+    const before = context.getTaskSnapshot();
+    await runTaskTrainingCommand('apply-persistence-failure', command => manager.commitProjection(projection, command));
+    expect(context.getTaskSnapshot()).toBe(before);
+  });
+
+  it('surfaces unknown Apply persistence without entering generic recovery', async () => {
+    const {context, manager, repository} = setup();
+    repository.persist.mockResolvedValue({status: 'unknown', error: new Error('commit result lost')} as any);
+    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
+      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], isReverse: false, now: 100});
+    const before = context.getTaskSnapshot();
+    await expect(runTaskTrainingCommand('apply-unknown-no-recovery', command => manager.commitProjection(projection, command)))
+      .rejects.toMatchObject({name: 'ApplyPersistenceUnknownError'});
+    expect(context.getTaskSnapshot()).toBe(before);
+    expect(getTaskTrainingReconciliationDiagnostics().some(entry => entry.command === 'apply-unknown-no-recovery')).toBe(false);
+  });
+
+  it('requires a loaded snapshot and rejects ambiguous ErrorItems identity', () => {
+    const empty = new TaskManager(new AppContextStore(), {read: jest.fn(), persist: jest.fn(), persistCursor: jest.fn(), publish: jest.fn()} as any);
+    const input = {draft: {taskName: 'T', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1}, items: [], isReverse: false, now: 0};
+    expect(() => empty.prepareProjection(input)).toThrow('must be loaded');
+    const store = new AppContextStore();
+    store.publishTaskSnapshot({taskList: [seed, {...seed, name: 'ErrorItems'}, {...seed, name: 'ErrorItems'}],
+      selectedTaskName: seed.name, revision: 1, commandGeneration: 0});
+    expect(() => new TaskManager(store, {} as any).prepareProjection(input)).toThrow('ambiguous');
+  });
+
+  it('does not activate a Save as task for either unresolved policy', async () => {
+    for (const selection of ['preserve-current', 'select-created'] as const) {
+      const {context, manager} = setup();
+      const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
+        items: [{uid: 'new', topic: 'a', q: '', a: ''}], isReverse: false, now: 1});
+      const result = await runTaskTrainingCommand(`save-as-${selection}`, command => manager.saveAs({name: 'New', projection, selection}, command));
+      expect(context.getTaskSnapshot()?.selectedTaskName).toBe('Initial');
+      expect(result.status === 'committed' && result.selectionRequest).toBe(selection);
+    }
   });
 });
