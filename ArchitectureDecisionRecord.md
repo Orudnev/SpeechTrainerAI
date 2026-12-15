@@ -74,7 +74,6 @@ Responsibilities:
 - Creating, modifying, deleting, and saving tasks.
 - Managing task configuration.
 - Managing `itemUids` and topics.
-- Maintaining compatibility with the existing `ErrorItems` behavior where required.
 - Performing task cursor operations (`indf` and `indr`) through the task-state contract.
 - Persisting task-related state.
 - Publishing confirmed task-state changes.
@@ -445,21 +444,11 @@ Do not add an `operationId` solely for matched-operation idempotency. Do not ext
 
 This decision can be revisited only if implementation or production evidence demonstrates a concrete failure mode that the existing comparison flow and transactional persistence do not address.
 
-## 9. ErrorItems Compatibility
+## 9. ErrorItems Legacy Cleanup
 
-`ErrorItems` is a legacy subsystem and is not considered a mandatory part of the target architecture.
+`ErrorItems` is excluded from the target Task/Training architecture and from Stage 4B matched processing. The new architecture is not required to preserve, support, synchronize, migrate, or update `ErrorItems`. The `Can't Remember` matched path must not update `ErrorItems`.
 
-It may be removed or redesigned during the future refactoring of result counting.
-
-Until that refactoring:
-
-1. Existing behavior that requires `ErrorItems` must remain compatible.
-2. No additional management layers or independent coordination mechanisms should be introduced solely for `ErrorItems`.
-3. No new deduplication subsystem should be created specifically for `ErrorItems`.
-4. If the current matched operation changes `ErrorItems`, those changes must remain consistent with the other effects of the same matched operation.
-5. The future removal or redesign of `ErrorItems` belongs to the result-counting refactoring, not to the initial Task/Training architecture implementation.
-
-The matched-operation transaction must include any `ErrorItems` changes that are part of the existing matched behavior, without making `ErrorItems` a permanent architectural dependency.
+Any remaining legacy `ErrorItems` code may be removed in a separate cleanup task. That cleanup is outside Stage 4B; the presence of legacy code does not require the new architecture to use or maintain it.
 
 ---
 
