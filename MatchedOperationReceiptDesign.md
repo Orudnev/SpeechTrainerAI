@@ -11,8 +11,8 @@
 
 # Matched Operation Identity, Receipt Contract and Database Schema
 
-**Status:** Implementation proposal; no runtime or schema changes are included in this document's authoring stage.  
-**Authority:** `ArchitectureDecisionRecord.md` is authoritative. In particular, ADR §8 requires a separate `matched_operation` table and supersedes older design text that proposed receipt columns in `result`.
+**Historical status:** Superseded proposal; retained for audit trail only.  
+**Authority:** This document is not authoritative. The current decision is in `ArchitectureDecisionRecord.md`; ADR §8 explicitly rejects a separate `matched_operation` table and durable receipt protocol for Stage 4B.
 
 ## 1. Current implementation findings
 
