@@ -51,6 +51,11 @@ type CalculatedTaskState = {
   taskList: LearnTask[];
 };
 
+// The editor may unmount while AppContext still holds the pre-Apply snapshot.
+// Keep the retry lock for that store's lifetime so navigation/Reload cannot
+// silently re-enable persistence against the same confirmed state.
+const applyPublicationFailedStores = new WeakSet<object>();
+
 type TaskSliderProps = {
   label: string;
   value: number;
@@ -288,6 +293,9 @@ export function TaskEditor() {
   const [newTaskName, setNewTaskName] = useState('');
   const [saveAsError, setSaveAsError] = useState('');
   const [applyError, setApplyError] = useState('');
+  const [applyLocked, setApplyLocked] = useState(() => Boolean(
+    appContext && applyPublicationFailedStores.has(appContext.taskState),
+  ));
   const [isReverse, setIsReverse] = useState(false);
   const taskListRef = useRef<LearnTask[]>([]);
   const selectedTaskNameRef = useRef('Default Task');
@@ -483,6 +491,10 @@ export function TaskEditor() {
   }
 
   async function applyTaskPreview() {
+    if (appContext && applyPublicationFailedStores.has(appContext.taskState)) {
+      setApplyLocked(true);
+      return;
+    }
     setApplyError('');
     try {
       if (!appContext) throw new Error('Task application services are unavailable');
@@ -511,6 +523,8 @@ export function TaskEditor() {
         return;
       }
       if (result.status === 'persisted-publication-failed') {
+        applyPublicationFailedStores.add(appContext.taskState);
+        setApplyLocked(true);
         setApplyError('Task changes were saved, but the app could not publish the new state. Do not retry automatically.');
         return;
       }
@@ -676,7 +690,7 @@ export function TaskEditor() {
                 <View style={styles.previewActions}>
                   <Button
                     mode="contained"
-                    disabled={!isPreviewDirty}
+                    disabled={!isPreviewDirty || applyLocked}
                     onPress={() => {
                       applyTaskPreview().catch(err => {
                         console.warn(

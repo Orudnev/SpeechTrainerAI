@@ -16,8 +16,8 @@ jest.mock('react-native-paper', () => {
   const Native = require('react-native');
   const Button = ({children, onPress, disabled}: any) => ReactModule.createElement(Native.Text,
     {testID: `button-${String(children)}`, onPress, disabled}, children);
-  const Chip = ({children, onPress}: any) => ReactModule.createElement(Native.Text,
-    {testID: `chip-${String(children)}`, onPress}, children);
+  const Chip = ({children, onPress, selected}: any) => ReactModule.createElement(Native.Text,
+    {testID: `chip-${String(children)}`, onPress, accessibilityState: {selected}}, children);
   const TextInput = ({label, value, onChangeText}: any) => ReactModule.createElement(Native.Text,
     {testID: `input-${label}`, value, onChangeText}, label);
   return {Appbar: {Action: () => null}, Button, Chip, DataTable: Native.View, TextInput};
@@ -45,9 +45,12 @@ jest.mock('../src/db/speechDb', () => ({
   openSpeechDb: jest.fn(async () => ({executeSql: jest.fn(async () => [{rows: {length: 1, item: () => ({topic: 'topic-a'})}}])})),
 }));
 
-function makeTree(applyResult?: 'applied' | 'cancelled' | 'stale' | 'not-committed' | 'unknown' | 'error' | 'persisted-publication-failed') {
-  const store = new AppContextStore();
-  store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', revision: 1, commandGeneration: 1});
+function makeTree(
+  applyResult?: 'applied' | 'cancelled' | 'stale' | 'not-committed' | 'unknown' | 'error' | 'persisted-publication-failed',
+  existingStore?: AppContextStore,
+) {
+  const store = existingStore ?? new AppContextStore();
+  if (!existingStore) store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', revision: 1, commandGeneration: 1});
   const projection = {baseRevision: 1, taskName: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 5,
     maxFreshItemCount: 2, itemUids: ['phrase-1']};
   const manager = {
@@ -74,8 +77,8 @@ function makeTree(applyResult?: 'applied' | 'cancelled' | 'stale' | 'not-committ
   return {store, manager, useCase};
 }
 
-async function renderReady(result?: Parameters<typeof makeTree>[0]) {
-  const {store, manager, useCase} = makeTree(result);
+async function renderReady(result?: Parameters<typeof makeTree>[0], existingStore?: AppContextStore) {
+  const {store, manager, useCase} = makeTree(result, existingStore);
   let tree!: renderer.ReactTestRenderer;
   await act(async () => {
     tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase}}>
@@ -124,10 +127,36 @@ describe('TaskEditor Apply migration', () => {
     const {tree, store} = await renderReady(status);
     await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
     await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
-    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    const isPublicationFailure = status === 'persisted-publication-failed';
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(isPublicationFailure);
+    if (isPublicationFailure) {
+      expect(tree.root.findByProps({testID: 'chip-topic-a'}).props.accessibilityState.selected).toBe(false);
+    }
     expect(store.getTaskSnapshot()?.revision).toBe(1);
     if (expectedMessage) expect(JSON.stringify(tree.toJSON())).toContain(expectedMessage);
     await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps the publication-failure lock through edits, Reload and editor remount', async () => {
+    const first = await renderReady('persisted-publication-failed');
+    await act(async () => { first.tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    await act(async () => { await first.tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((first.useCase as any).execute).toHaveBeenCalledTimes(1);
+    expect(first.tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+
+    await act(async () => { await first.tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
+    expect(first.tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    expect((first.useCase as any).execute).toHaveBeenCalledTimes(1);
+    await act(async () => { first.tree.unmount(); });
+
+    const remounted = await renderReady(undefined, first.store);
+    expect(remounted.tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    await act(async () => { remounted.tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    expect(remounted.tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    await act(async () => { await remounted.tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((remounted.useCase as any).execute).not.toHaveBeenCalled();
+    expect(remounted.store.getTaskSnapshot()?.revision).toBe(1);
+    await act(async () => { remounted.tree.unmount(); });
   });
 
   it('keeps Save As and Reload on their existing settings path', async () => {
