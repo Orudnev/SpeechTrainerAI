@@ -10,8 +10,7 @@
 - The trainer loop's `useEffect` calls `speakAndListen()` after TTS is ready, phrase data is present, and `ctx.currPage === 'main'`. App starts on `main`; there is no separate Start button. Restart therefore creates a new runtime/ASR session when these conditions become true; it cannot resume the prior process's speech operation identity.
 - The current settings transaction deletes/reinserts the full `appSettings.settings` JSON row. `writeSettingsSnapshot()` can return `unknown`; TaskEditor currently throws `SettingsSnapshotOutcomeUnknownError` inside the shared `runTaskTrainingCommand()` path. The current queue recognizes `requiresReconciliation`, establishes a barrier, and the coordinator rereads/publishes the actual settings snapshot. That behavior is incompatible with the revised Apply policy if it publishes candidate B over prior AppContext state A. The current implementation must therefore not be described as already following the revised policy.
 - `AsrSessionRegistry` accepts final/error events from sessions in `draining` state; stopped sessions are rejected. `SpeechTrainerPhrase` routes accepted events through the ordinary recognition handler; Apply-specific immediate invalidation is not required.
-- The current `SpeechTrainerPhrase` page-change effect sets the trainer inactive and calls `TtsCoordinator.stop()`, then stops ASR/audio capture. This does not satisfy the target TaskEditor transition rule that an already-running TTS may complete naturally without forced termination.
-- The current queue runtime supports cancellation of individual waiting commands and shutdown, but has no TaskEditor activation path that clears only queued training commands while leaving in-flight TTS alone.
+- The TaskEditor transition boundary is now implemented: `App.tsx` clears queued commands tagged as training; the runtime leaves active work and unrelated queued application commands alone. `SpeechTrainerPhrase` cancels the old loop continuation without stopping an in-flight TTS, so the old `speakAndListen()` call returns before starting ASR.
 
 ## Shared AppContext state and ownership
 
@@ -135,4 +134,4 @@ The Apply and AppContext decisions in this document are settled. Open questions 
 
 ## Readiness
 
-This document records the accepted Apply semantics and AppContext ownership principle. Implementation gaps remain: AppContext still contains only `currPage`; current TaskEditor unknown outcomes enter generic reconciliation; the queue has no TaskEditor-specific clear-pending behavior; and the current page-change effect force-stops TTS. These are migration work, not open architecture decisions. No Apply-specific commit proof is required.
+This document records the accepted Apply semantics and AppContext ownership principle. The TaskEditor activation boundary has been implemented in the shared runtime and trainer loop. Other Stage 1/2 gaps remain, including legacy UI persistence paths and the absence of TrainingController. No Apply-specific commit proof is required.

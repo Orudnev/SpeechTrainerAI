@@ -5,7 +5,7 @@ import { registerDebugApi } from './src/debug/registerDebugApi';
 import { AsrService } from './src/speech/asr/AsrService';
 import { BottomNavigation, MD3DarkTheme, PaperProvider } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
+import { clearPendingTrainingCommands, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
@@ -65,6 +65,10 @@ export default function App() {
   async function handlePageChange(nextPage: TPages) {
     if (currPage === nextPage) {
       return;
+    }
+
+    if (nextPage === 'task') {
+      clearPendingTrainingCommands();
     }
 
     if (currPage === 'settings') {

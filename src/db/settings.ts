@@ -7,6 +7,7 @@ import {
   CommandContext,
   PersistenceOutcome,
   ReconciliationToken,
+  TrainingCommandKind,
   TrainingCommandRuntime,
   createTrainingCommandRuntime,
 } from '../application/TrainingCommandQueue';
@@ -485,7 +486,7 @@ export async function setTrainingReverseMode(value: boolean): Promise<void> {
     if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
     if (outcome.status !== 'committed') throw new Error('reverseMode was not persisted');
     publishCommandSettingsSnapshot(snapshot, context);
-  });
+  }, undefined, 'training');
 }
 
 const CANCELLED_SETTINGS_TRANSACTION_QUERY = 'SELECT * FROM __cancelled_task_cursor_write__';
@@ -699,8 +700,14 @@ export function runTaskTrainingCommand<T>(
   command: string,
   execute: (context: CommandContext) => Promise<T> | T,
   signal?: AbortSignal,
+  kind?: TrainingCommandKind,
 ): Promise<T> {
-  return trainingRuntime.run(command, execute, signal);
+  return trainingRuntime.run(command, execute, signal, kind);
+}
+
+/** Drop waiting training work on TaskEditor entry; the active queue command is untouched. */
+export function clearPendingTrainingCommands(): number {
+  return trainingRuntime.clearPendingTrainingCommands();
 }
 
 export function getTaskTrainingReconciliationDiagnostics() {

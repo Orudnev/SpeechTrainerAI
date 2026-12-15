@@ -221,9 +221,12 @@ export default function SpeechTrainerPhrase() {
   }, []);
 
   useEffect(() => () => {
+    const wasTrainerActive = trainerActiveRef.current;
     trainerActiveRef.current = false;
     void commandSessionManagerRef.current?.deactivate();
-    void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS on trainer exit', err));
+    if (wasTrainerActive) {
+      void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS on trainer exit', err));
+    }
     void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR on trainer exit', err));
     void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture on trainer exit', err));
   }, []);
@@ -233,7 +236,6 @@ export default function SpeechTrainerPhrase() {
       void commandSessionManagerRef.current?.deactivate();
       if (ctx?.currPage !== 'main') {
         trainerActiveRef.current = false;
-        void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS outside trainer', err));
       }
       void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR outside trainer', err));
       void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture outside trainer', err));
@@ -397,7 +399,11 @@ export default function SpeechTrainerPhrase() {
     return () => {
       cancelled = true;
       clearTimeout(timerId);
-      void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
+      // Let an utterance finish when leaving for TaskEditor. The cancellation
+      // predicate above prevents its continuation from allocating training ASR.
+      if (trainerActiveRef.current) {
+        void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
+      }
     };
   }, [phraseIndex, ttsInitialized, hasData, currentQuestion, ctx?.currPage]);
 

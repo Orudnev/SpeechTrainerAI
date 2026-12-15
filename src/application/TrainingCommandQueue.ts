@@ -13,6 +13,8 @@ export type PersistenceOutcome =
   | {status: 'not-committed'; reason?: unknown}
   | {status: 'unknown'; error: unknown};
 
+export type TrainingCommandKind = 'application' | 'training';
+
 export type ReconciliationToken = {
   readonly barrierId: number;
   readonly commandGeneration: number;
@@ -26,7 +28,8 @@ export type ReconciliationRead<S> = (
 export type ReconciliationPublish<S> = (snapshot: S, token: ReconciliationToken) => boolean;
 
 export type TrainingCommandRuntime = {
-  run<T>(command: string, execute: (context: CommandContext) => Promise<T> | T, signal?: AbortSignal): Promise<T>;
+  run<T>(command: string, execute: (context: CommandContext) => Promise<T> | T, signal?: AbortSignal, kind?: TrainingCommandKind): Promise<T>;
+  clearPendingTrainingCommands(reason?: unknown): number;
   assertActiveContext(context: CommandContext): void;
   isActiveContext(context: CommandContext): boolean;
   getActiveBarrier(): Readonly<ReconciliationBarrier> | null;
@@ -45,7 +48,15 @@ type QueueEntry = {
   signal?: AbortSignal;
   abortListener?: () => void;
   cancelled: boolean;
+  kind: TrainingCommandKind;
 };
+
+export class TrainingCommandClearedError extends Error {
+  constructor(command: string) {
+    super(`Queued training command cleared when TaskEditor became active: ${command}`);
+    this.name = 'TrainingCommandClearedError';
+  }
+}
 
 /** Creates one encapsulated queue/coordinator pair; app code receives no barrier controls. */
 export function createTrainingCommandRuntime<S>(
@@ -128,6 +139,7 @@ export function createTrainingCommandRuntime<S>(
     command: string,
     execute: (context: CommandContext) => Promise<T> | T,
     signal?: AbortSignal,
+    kind: TrainingCommandKind = 'application',
   ): Promise<T> => {
     if (closed) return Promise.reject(new Error('TrainingCommandQueue is shut down'));
     if (signal?.aborted) return Promise.reject(new Error(`Command cancelled before enqueue: ${command}`));
@@ -140,6 +152,7 @@ export function createTrainingCommandRuntime<S>(
         reject,
         signal,
         cancelled: false,
+        kind,
       };
       if (signal) {
         entry.abortListener = () => {
@@ -157,6 +170,18 @@ export function createTrainingCommandRuntime<S>(
 
   return {
     run,
+    clearPendingTrainingCommands: (reason?: unknown) => {
+      const queuedTraining = pending.filter(entry => entry.kind === 'training');
+      for (const entry of queuedTraining) {
+        const index = pending.indexOf(entry);
+        if (index < 0) continue;
+        pending.splice(index, 1);
+        entry.cancelled = true;
+        if (entry.signal && entry.abortListener) entry.signal.removeEventListener('abort', entry.abortListener);
+        entry.reject(reason ?? new TrainingCommandClearedError(entry.command));
+      }
+      return queuedTraining.length;
+    },
     assertActiveContext,
     isActiveContext: context => Boolean(context && activeContexts.has(context as object)),
     getActiveBarrier: () => activeBarrier,

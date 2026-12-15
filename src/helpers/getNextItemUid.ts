@@ -220,7 +220,7 @@ export async function advanceTaskCursorIfActive(
 
     publishTaskList(projectedTaskList, context);
     return projectedTaskList.find(candidate => candidate.name === currentTask.name) ?? null;
-  });
+  }, undefined, 'training');
 }
 
 export function GetLearnTaskUid(task:LearnTask,isReverse:boolean):string{

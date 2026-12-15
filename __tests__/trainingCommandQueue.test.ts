@@ -85,6 +85,23 @@ describe('TrainingCommandRuntime FIFO and reconciliation', () => {
     expect(events).toEqual(['active', 'final']);
   });
 
+  test('TaskEditor boundary clears waiting training work but preserves the active command and other queued work', async () => {
+    const gate = deferred<void>();
+    const events: string[] = [];
+    const runtime = createTrainingCommandRuntime<Snapshot>(async () => ({value: 'db'}), () => true);
+    const active = runtime.run('active-training', async () => { events.push('active-start'); await gate.promise; events.push('active-end'); }, undefined, 'training');
+    const nextTraining = runtime.run('next-training', () => events.push('cancelled-training'), undefined, 'training')
+      .catch(error => error);
+    const appWork = runtime.run('unrelated-settings', () => events.push('settings'));
+    expect(runtime.clearPendingTrainingCommands()).toBe(1);
+    expect(await nextTraining).toMatchObject({name: 'TrainingCommandClearedError'});
+    expect(events).toEqual(['active-start']);
+    gate.resolve();
+    await active;
+    await appWork;
+    expect(events).toEqual(['active-start', 'active-end', 'settings']);
+  });
+
   test('duplicate retry notifications reuse the in-flight recovery and publish once', async () => {
     const read = deferred<Snapshot>();
     let reads = 0;
