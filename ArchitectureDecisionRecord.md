@@ -622,6 +622,69 @@ Implementation documents, audits, and technical designs may provide additional d
 
 If implementation reveals a need to change an accepted decision, the change must be explicitly reviewed and recorded in an updated ADR.
 
+
+### 8.6 Discussion Resolution — Matched Operation Semantics
+
+The following decisions were explicitly reviewed and approved during the Stage 4B architecture discussion. They refine the matched-operation contract above and take precedence over conflicting assumptions in implementation/design notes.
+
+#### Transaction completion and failure
+
+A matched operation uses one SQLite transaction for all persistent effects that remain in scope.
+
+- A successful `COMMIT` result means the transaction is committed.
+- If `COMMIT` returns an error, the repository attempts `ROLLBACK` if the transaction is still active. The operation is treated as not committed.
+- A failed transaction must not publish its candidate state to AppContext. The previously confirmed AppContext state remains authoritative.
+- Do not model an ordinary SQLite `COMMIT` error as an unknown outcome that requires matched-operation reconciliation. Do not introduce a special matched reconciliation path for a lost acknowledgement scenario.
+- This rule concerns the result reported by the SQLite API. A failure occurring after a successful `COMMIT` is a separate post-commit application failure and must not be treated as a failed transaction.
+
+The generic queue/reconciliation mechanisms remain available for other operations whose contracts require them; this matched-operation decision does not remove or redesign those mechanisms.
+
+#### Logical identity and operation ID
+
+For an ASR-originated matched intent, the sufficient identity tuple is:
+
+`engineId + sessionId + sessionRole + phraseUid`
+
+The tuple is captured from the actual ASR event and the phrase against which the successful comparison was performed. No separate native `eventId` is required.
+
+The application-level use case that coordinates the matched operation is responsible for forming the `operationId` from this immutable intent. Persistence receives the already-formed identifier and does not generate one. The identifier must preserve the identity of the logical intent throughout that operation.
+
+The normal comparison flow already prevents the repeated ASR event from causing the same phrase completion to be persisted again: after a successful match advances the cursor, a repeated event containing the previous word is compared with the new current phrase and is rejected as a non-match/noise. Durable receipt validation remains a defensive integrity guard, not the primary mechanism for filtering ordinary repeated ASR delivery.
+
+#### Receipt validation and duplicate outcome
+
+The receipt lookup and identity validation are performed within the matched transaction boundary.
+
+- Existing `operationId` with the same immutable identity returns `already-committed`.
+- `already-committed` performs no repeated persistent effects, does not publish state to AppContext, does not increment the shared revision, and does not trigger success TTS.
+- Existing `operationId` with a different identity is an integrity/conflict error; it must not be accepted as the receipt for the incoming intent.
+- A historical receipt is evidence of the prior operation only. It must not restore its old cursor or snapshot over newer state.
+
+The normal ASR comparison/cursor progression is expected to filter repeated recognition before it reaches matched persistence. The receipt check protects the persistence boundary against inconsistent identity reuse.
+
+#### Transition to TaskEditor while matched is executing
+
+Once a matched intent has been accepted and its operation is executing, navigating to TaskEditor does not cancel that operation.
+
+- If the transaction commits successfully, publish the confirmed shared state to AppContext even if TaskEditor became active while persistence was running.
+- If the transaction fails and is rolled back, retain the previous confirmed AppContext state.
+- After the user leaves the trainer, suppress trainer-only continuation effects, including success/next-phrase TTS. Suppressing those effects does not cancel or undo an already accepted persistence operation.
+
+A stale TaskEditor draft must not silently overwrite a newer confirmed shared state. The existing draft revision/stale-draft protection remains responsible for requiring reload/review when the shared revision changes before Apply.
+
+#### Shared-state publication and UI observation
+
+AppContext remains the single source of truth for shared task/training state.
+
+The application use case coordinates the confirmed matched transition and publishes the resulting shared state atomically after successful persistence. TrainingController must not imperatively update local React component state.
+
+`SpeechTrainerPhrase` observes the published state through its AppContext subscription and the ordinary React update mechanism. No additional direct synchronization channel from TrainingController to the component is introduced.
+
+#### ErrorItems scope
+
+ErrorItems is planned for removal. It is excluded from further architectural elaboration in this matched-operation discussion; no additional subsystem, compatibility mechanism, or dedicated design work should be introduced for it. Its eventual removal can be handled as a separate cleanup/refactoring task.
+
+
 ---
 
 **End of ADR**
