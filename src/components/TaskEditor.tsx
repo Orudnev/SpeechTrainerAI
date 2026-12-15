@@ -296,11 +296,25 @@ export function TaskEditor() {
   const [applyLocked, setApplyLocked] = useState(() => Boolean(
     appContext && applyPublicationFailedStores.has(appContext.taskState),
   ));
+  const [draftStale, setDraftStale] = useState(false);
   const [isReverse, setIsReverse] = useState(false);
+  const draftBaseRevisionRef = useRef<number | null>(null);
+  const applyingRef = useRef(false);
   const taskListRef = useRef<LearnTask[]>([]);
   const selectedTaskNameRef = useRef('Default Task');
   const plannedDayItemCountInputRef = useRef(0);
   const maxFreshItemCountInputRef = useRef(0);
+
+  useEffect(() => {
+    if (!appContext) return;
+    return appContext.taskState.subscribeTask(snapshot => {
+      const baseRevision = draftBaseRevisionRef.current;
+      if (baseRevision !== null && snapshot.revision !== baseRevision && !applyingRef.current) {
+        setDraftStale(true);
+        setApplyError('Task state changed while this draft was open. Reload before applying it.');
+      }
+    });
+  }, [appContext?.taskState]);
 
   function formatScheduledTime(date: Date): string {
     if (!(date instanceof Date) || isNaN(date.getTime())) {
@@ -402,6 +416,8 @@ export function TaskEditor() {
       applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
       setHasData(true);
       setIsPreviewDirty(false);
+      draftBaseRevisionRef.current = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
+      setDraftStale(false);
     }
 
     load().catch(err => {
@@ -498,6 +514,12 @@ export function TaskEditor() {
     setApplyError('');
     try {
       if (!appContext) throw new Error('Task application services are unavailable');
+      const currentRevision = appContext.taskState.getTaskSnapshot()?.revision ?? null;
+      if (draftStale || (draftBaseRevisionRef.current !== null && currentRevision !== draftBaseRevisionRef.current)) {
+        setDraftStale(true);
+        setApplyError('Task state changed while this draft was open. Reload before applying it.');
+        return;
+      }
       const projection = appContext.taskManager.prepareProjection({
         draft: {
           taskName: selectedTaskNameRef.current,
@@ -509,7 +531,9 @@ export function TaskEditor() {
         isReverse,
         now: Date.now(),
       });
+      applyingRef.current = true;
       const result = await appContext.applyTask.execute(projection);
+      applyingRef.current = false;
 
       if (result.status === 'cancelled') return;
       if (result.status === 'failed') {
@@ -546,7 +570,10 @@ export function TaskEditor() {
       selectedTaskNameRef.current = result.snapshot.selectedTaskName;
       syncCurrentTaskInputs(confirmedTasks, result.snapshot.selectedTaskName);
       setIsPreviewDirty(false);
+      draftBaseRevisionRef.current = result.snapshot.revision;
+      setDraftStale(false);
     } catch (err) {
+      applyingRef.current = false;
       setApplyError(err instanceof Error ? err.message : 'Task changes could not be applied.');
     }
   }
@@ -564,7 +591,7 @@ export function TaskEditor() {
         loadedSettings.selectedTaskName,
       );
       const calculatedState = calculateTaskEditorTableData(
-        allItems,
+        loadedItems,
         loadedSettings.taskList,
         loadedSettings.selectedTaskName,
         loadedSettings.plannedDayItemCountInput,
@@ -579,6 +606,8 @@ export function TaskEditor() {
       applyLocalTaskState(resetTaskList, calculatedState.tableData);
       syncCurrentTaskInputs(resetTaskList, loadedSettings.selectedTaskName);
       setIsPreviewDirty(false);
+      draftBaseRevisionRef.current = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
+      setDraftStale(false);
     } catch (err) {
       console.warn('Failed to refresh task editor settings', err);
     }
@@ -690,7 +719,7 @@ export function TaskEditor() {
                 <View style={styles.previewActions}>
                   <Button
                     mode="contained"
-                    disabled={!isPreviewDirty || applyLocked}
+                    disabled={!isPreviewDirty || applyLocked || draftStale}
                     onPress={() => {
                       applyTaskPreview().catch(err => {
                         console.warn(

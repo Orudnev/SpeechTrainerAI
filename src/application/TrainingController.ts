@@ -7,6 +7,15 @@ export type NextPhraseResult =
   | {status: 'cancelled' | 'empty' | 'no-task'}
   | {status: 'failed'; reason: unknown};
 
+export type MatchedCursorTransition = Readonly<{
+  taskName: string;
+  direction: 'forward' | 'reverse';
+  expectedCursor: number;
+  expectedRevision: number;
+  nextCursor: number;
+  nextPhraseUid: string | null;
+}>;
+
 type TrainingRuntime = Pick<TrainingCommandRuntime, 'run'>;
 
 /** Coordinates cursor navigation while keeping confirmed state in AppContextStore. */
@@ -17,6 +26,22 @@ export class TrainingController {
     private readonly runtime: TrainingRuntime,
     private readonly isReverse: () => boolean,
   ) {}
+
+  /** Calculates the cursor projection for an already matched displayed phrase. */
+  prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse'): MatchedCursorTransition | null {
+    const current = this.appContext.getTaskSnapshot();
+    if (!current) return null;
+    const tasks = current.taskList.filter(task => task.name === current.selectedTaskName);
+    if (tasks.length !== 1) return null;
+    const task = tasks[0];
+    if (task.itemUids.length === 0) return null;
+    const key = direction === 'reverse' ? 'indr' : 'indf';
+    const cursor = task[key];
+    if (!Number.isInteger(cursor) || cursor < 0 || cursor >= task.itemUids.length || task.itemUids[cursor] !== phraseUid) return null;
+    const nextCursor = (cursor + 1) % task.itemUids.length;
+    return Object.freeze({taskName: task.name, direction, expectedCursor: cursor,
+      expectedRevision: current.revision, nextCursor, nextPhraseUid: task.itemUids[nextCursor] ?? null});
+  }
 
   nextPhrase(isCancelled: () => boolean = () => false): Promise<NextPhraseResult> {
     return this.runtime.run<NextPhraseResult>('training-next-phrase', async (context: CommandContext): Promise<NextPhraseResult> => {

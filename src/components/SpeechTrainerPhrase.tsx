@@ -21,6 +21,7 @@ import { createTrainerActions, TrainerActions } from '../speech/actions/TrainerA
 import { AsrResultEvent } from '../speech/asr/types';
 import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
+import { createMatchedIntent } from '../application/MatchedOperationUseCase';
 import { SoundEffectsService } from '../speech/sound/SoundEffectsService';
 
 import {
@@ -31,8 +32,6 @@ import {
   Tvariant,
   toReverse,
   saveVariantsToPhrase,
-  saveResult,
-  SpItemResult,
   generatePseudoUniqueId,
 } from '../db/speechDb';
 
@@ -44,22 +43,17 @@ import { AppContext } from '../../App';
 import {
   getAppSettingValue,
   loadAppSettingsFromDb,
-  saveTaskCursorProjectionToDb,
 } from '../db/settings';
 import {
   getItemUid,
-  GetLearnTaskUid,
-  advanceTaskCursorIfActive,
   getTaskItemIndex,
   LearnTask,
 } from '../helpers/getNextItemUid';
-import { buildResultUpdate } from '../helpers/buildResultUpdate';
 import { getAsrEngineId } from '../speech/asr/AsrService';
 import Svg from 'react-native-svg';
 import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
-import { addItemToErrorTask } from './TaskEditor';
 /**
  * Variant statistics (UI only)
  */
@@ -67,6 +61,8 @@ export type VariantStat = {
   text: string;
   count: number;
 };
+
+type ComparisonInput = Pick<AsrResultEvent, 'type' | 'text'> & Partial<Pick<AsrResultEvent, 'engineId' | 'sessionId' | 'sessionRole'>>;
 
 export default function SpeechTrainerPhrase() {
   const ctx = useContext(AppContext);
@@ -119,9 +115,7 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   // ASR integration (SINGLE SOURCE)
   // ============================================================
-  const [lastAsrResult, setLastAsrResult] = useState<Pick<AsrResultEvent, "type" | "text"> | null>(
-    null,
-  );
+  const [lastAsrResult, setLastAsrResult] = useState<ComparisonInput | null>(null);
   const lastAsrResultRoleRef = useRef<AsrResultEvent['sessionRole'] | null>(null);
   const [variantBuffer, setVariantBuffer] = useState<Map<string, VariantStat>>(
     new Map(),
@@ -351,8 +345,10 @@ export default function SpeechTrainerPhrase() {
 
   useEffect(() => {
     const matchedWordCountBefore = compareEngineRef.current.getSnapshot().matchedWords.length;
+    const phraseUidAtCompare = rawItem?.uid ?? null;
+    const comparedEvent = lastAsrResult;
     const matched = compareEngineRef.current.process(
-      lastAsrResult?.text ?? null,
+      comparedEvent?.text ?? null,
       perAnswerVariants,
       reverseMode
     );
@@ -382,7 +378,7 @@ export default function SpeechTrainerPhrase() {
     }
 
     if (matched) {
-      void handleMatched().catch(() => undefined);
+      if (phraseUidAtCompare) void handleMatched(false, comparedEvent, phraseUidAtCompare).catch(() => undefined);
     }
   }, [lastAsrResult, perAnswerVariants, openWordCounter]);
 
@@ -445,15 +441,20 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   // Phrase matched callback
   // ============================================================
-  async function handleMatched(resetStreakOnError: boolean = false) {
+  async function handleMatched(
+    resetStreakOnError: boolean = false,
+    matchedEvent: ComparisonInput | null = null,
+    capturedPhraseUid: string | null = rawItem?.uid ?? null,
+  ) {
+    const matchedItem = rawItem;
     console.log('[PhraseMatch] handleMatched called', {
-      uid: rawItem?.uid,
+      uid: matchedItem?.uid,
       phase,
       alreadyHandling: handlingMatchRef.current,
       resetStreakOnError,
       listeningStartedAt,
     });
-    if (!rawItem || phase !== 'listening' || handlingMatchRef.current) {
+    if (!matchedItem || !capturedPhraseUid || phase !== 'listening' || handlingMatchRef.current) {
       console.warn('[PhraseMatch] handleMatched skipped', {
         hasRawItem: Boolean(rawItem),
         phase,
@@ -466,49 +467,46 @@ export default function SpeechTrainerPhrase() {
     try {
       setPhase('speaking');
       await AsrService.stopSession();
-      console.log('[PhraseMatch] Saving result', { uid: rawItem.uid });
+      console.log('[PhraseMatch] Submitting matched intent', { uid: matchedItem.uid });
 
-      const { patch, resultToPersist } = buildResultUpdate(
-        rawItem,
+      const intent = createMatchedIntent({
+        phraseUid: capturedPhraseUid,
+        item: matchedItem,
         currentAnswer,
         listeningStartedAt,
-        reverseMode,
-        resetStreakOnError
+        direction: reverseMode ? 'reverse' : 'forward',
+        resetStreakOnError,
+        asrEvent: matchedEvent,
+      });
+      const result = await ctx?.matchedOperation.execute(intent);
+      if (!result || result.status !== 'committed') {
+        setPhase('idle');
+        if (result?.status === 'not-committed') console.warn('Matched operation was not committed', result.reason);
+        return;
+      }
+      console.log('[PhraseMatch] Matched operation committed', { uid: matchedItem.uid });
+
+      const updatedItems = itemsRef.current.map(it =>
+        it.uid === matchedItem.uid ? { ...it, ...result.itemPatch } : it,
       );
-
-      await saveResult(rawItem, resultToPersist);
-      console.log('[PhraseMatch] Result saved', { uid: rawItem.uid });
-
-      const updatedItems = items.map(it =>
-        it.uid === rawItem.uid ? { ...it, ...patch } : it,
-      );
-
-      const currentTask = getItemUid();
-      const advancedTask = await advanceTaskCursorIfActive(
-        currentTask,
-        reverseMode,
-        () => !trainerActiveRef.current,
-        saveTaskCursorProjectionToDb,
-        error => console.warn('Failed to persist matched task cursor', error),
-      );
-      if (!advancedTask) return;
-
-      const currTask = advancedTask;
       console.log('[PhraseMatch] Advanced task cursor', {
-        nextUid: GetLearnTaskUid(currTask, reverseMode),
+        nextUid: result.snapshot.phraseUid,
       });
 
       setItems(updatedItems);
-      if (resetStreakOnError) {
-        await addItemToErrorTask(rawItem);
-      }
-
       setListeningStartedAt(null);
-      updateCounterText(currTask);
-      const nextIndex = getTaskItemIndex(updatedItems, currTask, reverseMode);
+      const currTask = result.snapshot.taskList.find(task => task.name === result.snapshot.selectedTaskName);
+      if (!currTask) {
+        setPhase('idle');
+        return;
+      }
+      updateCounterText(currTask as LearnTask);
+      const nextIndex = result.snapshot.phraseUid
+        ? updatedItems.findIndex(item => item.uid === result.snapshot.phraseUid)
+        : -1;
       if (nextIndex < 0) {
         console.warn('[PhraseMatch] Next phrase not found in loaded items', {
-          nextUid: GetLearnTaskUid(currTask, reverseMode),
+          nextUid: result.snapshot.phraseUid,
         });
         setPhase('idle');
         await AsrService.stopAudioCapture();
@@ -516,10 +514,12 @@ export default function SpeechTrainerPhrase() {
       }
 
       console.log('[PhraseMatch] Moving to next phrase', { nextIndex });
+      if (!trainerActiveRef.current) return;
       setPhraseIndex(nextIndex);
       if (!resetStreakOnError) {
         console.log('✅ Phrase complete!');
         console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
+        if (!trainerActiveRef.current) return;
         await TtsCoordinator.speakAndWait('Correct!');
         console.log('[PhraseMatch] Confirmation TTS finished');
       }

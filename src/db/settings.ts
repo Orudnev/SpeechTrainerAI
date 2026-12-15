@@ -1,4 +1,4 @@
-import {initSpeechDb, openSpeechDb} from './speechDb';
+import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, SpItem, SpItemResult} from './speechDb';
 import {SQLiteDatabase, SQLiteTransaction} from 'react-native-sqlite-storage';
 import type {TDiagramPeriodName} from '../helpers/statistics';
 import type {LearnTask} from '../helpers/getNextItemUid';
@@ -454,6 +454,17 @@ function buildSettingsObjectFromMemory(
   }
 
   return nextPayload;
+}
+
+/** Persists phrase statistics, history, and cursor settings atomically for a matched operation. */
+export async function persistMatchedTaskOperation(
+  input: {item: SpItem; result: SpItemResult; taskList: LearnTask[]; selectedTaskName: string},
+  context: CommandContext,
+): Promise<PersistenceOutcome> {
+  assertTrainingCommandOwnership('Matched operation persistence', context);
+  await initSpeechDb();
+  const payload = buildSettingsObjectFromMemory(input.taskList, input.selectedTaskName);
+  return persistMatchedOperationTransaction(input.item, input.result, payload);
 }
 
 export async function loadAppSettingsFromDb() {

@@ -12,6 +12,7 @@ import {AppContextStore} from './src/application/AppContext';
 import {TaskManager} from './src/application/TaskManager';
 import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
 import {TrainingController} from './src/application/TrainingController';
+import {MatchedOperationUseCase} from './src/application/MatchedOperationUseCase';
 import {AppContext, TPages} from './src/application/AppReactContext';
 
 export {AppContext};
@@ -42,6 +43,8 @@ export default function App() {
   const trainingController = useMemo(() => new TrainingController(taskManager, taskState,
     {run: runTaskTrainingCommand}, () => getAppSettingValue<boolean>('reverseMode')),
     [taskManager, taskState]);
+  const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
+    [taskManager, trainingController, taskState]);
   useEffect(() => {
     AsrService.initAllEngines();
     void runTaskTrainingCommand('load-task-manager-snapshot', context => taskManager.load(context))
@@ -82,7 +85,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation }}>
         <View
           style={{
             flex: 1,

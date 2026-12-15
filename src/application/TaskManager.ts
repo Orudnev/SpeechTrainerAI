@@ -5,6 +5,7 @@ import {LearnTask} from '../helpers/getNextItemUid';
 import {buildTaskItems, ErrorItemsTask, ErrorItemsTaskTopic} from '../tasks/taskBuilder';
 import {TaskSnapshotRepository} from './TaskSnapshotRepository';
 import {registerTaskRecoveryPublisher} from '../db/settings';
+import type {MatchedCursorTransition} from './TrainingController';
 
 export type PreparedTaskProjection = Readonly<{
   baseRevision: number; taskName: string; selectedTopics: readonly string[];
@@ -142,6 +143,27 @@ export class TaskManager {
     if (outcome.status === 'unknown') return outcome;
     if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
     const snapshot = this.publish(list, current.selectedTaskName, context, input.phraseUid);
+    return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
+  }
+
+  async commitMatchedOperation(input: {transition: MatchedCursorTransition; phraseUid: string; item: SpItem; result: import('../db/speechDb').SpItemResult}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
+    const current = this.getSnapshot();
+    if (!current || current.revision !== input.transition.expectedRevision) throw new Error('Matched task revision is stale');
+    const matches = current.taskList.filter(task => task.name === input.transition.taskName);
+    if (matches.length !== 1) throw new Error('Matched task name is missing or ambiguous');
+    const task = matches[0];
+    const cursorKey = input.transition.direction === 'reverse' ? 'indr' : 'indf';
+    if (task[cursorKey] !== input.transition.expectedCursor || task.itemUids[task[cursorKey]] !== input.phraseUid) {
+      throw new Error('Matched phrase cursor is stale');
+    }
+    const taskList = current.taskList.map(value => value.name === task.name
+      ? {...cloneTask(value), [cursorKey]: input.transition.nextCursor}
+      : cloneTask(value));
+    const outcome = await this.repository.persistMatched({item: input.item, result: input.result,
+      taskList, selectedTaskName: current.selectedTaskName}, context);
+    if (outcome.status !== 'committed') return outcome.status === 'unknown'
+      ? outcome : {status: 'not-committed', reason: outcome.reason};
+    const snapshot = this.publish(taskList, current.selectedTaskName, context, input.transition.nextPhraseUid);
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 

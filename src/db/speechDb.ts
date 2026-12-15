@@ -1,4 +1,4 @@
-import SQLite, { SQLiteDatabase } from "react-native-sqlite-storage";
+import SQLite, { SQLiteDatabase, SQLiteTransaction } from "react-native-sqlite-storage";
 import { reseedDb } from "../debug/debugCommands";
 import { getTaskMss } from "../tasks/taskScoring";
 
@@ -218,6 +218,39 @@ export async function saveResult(
     ]
   );
   console.log(`saveResult() : ${newResultRow.a} \r\nmssf:${MSS(newResultRow, false)}, ${MSS(newResultRow, true)}`);
+}
+
+/** Writes every persistent effect of one matched operation in a single SQLite transaction. */
+export async function persistMatchedOperationTransaction(
+  srcItem: SpItem,
+  result: SpItemResult,
+  settingsPayload: Record<string, unknown>,
+): Promise<{status: 'committed'} | {status: 'not-committed'; reason: unknown}> {
+  const uid = srcItem.uid;
+  const db = await openSpeechDb();
+  const newResultRow = {...srcItem, ...result};
+  return new Promise(resolve => {
+    db.transaction((transaction: SQLiteTransaction) => {
+      transaction.executeSql(
+        `UPDATE phrases
+          SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
+          WHERE uid=?`,
+        [result.cntf ?? 0, result.cntr ?? 0, result.df ?? 0, result.dr ?? 0,
+          result.dwf ?? 0, result.dwr ?? 0, result.tsf ?? 0, result.tsr ?? 0,
+          result.correctf ?? 0, result.correctr ?? 0, result.streakf ?? 0,
+          result.streakr ?? 0, result.intf ?? 0, result.intr ?? 0, uid],
+      );
+      transaction.executeSql(
+        `INSERT INTO result(uid, tsf, tsr, mssf, mssr) VALUES (?, ?, ?, ?, ?);`,
+        [uid, newResultRow.tsf ?? 0, newResultRow.tsr ?? 0,
+          MSS(newResultRow, false), MSS(newResultRow, true)],
+      );
+      transaction.executeSql('DELETE FROM appSettings;');
+      transaction.executeSql('INSERT INTO appSettings(settings) VALUES(?);', [JSON.stringify(settingsPayload)]);
+    },
+    error => resolve({status: 'not-committed', reason: error}),
+    () => resolve({status: 'committed'}));
+  });
 }
 
 /**

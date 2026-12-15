@@ -81,7 +81,7 @@ async function renderReady(result?: Parameters<typeof makeTree>[0], existingStor
   const {store, manager, useCase} = makeTree(result, existingStore);
   let tree!: renderer.ReactTestRenderer;
   await act(async () => {
-    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController: {} as any}}>
+    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController: {} as any, matchedOperation: {} as any}}>
       <TaskEditor />
     </AppContext.Provider>);
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -134,6 +134,20 @@ describe('TaskEditor Apply migration', () => {
     }
     expect(store.getTaskSnapshot()?.revision).toBe(1);
     if (expectedMessage) expect(JSON.stringify(tree.toJSON())).toContain(expectedMessage);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('blocks an old draft from applying after a matched state publication', async () => {
+    const {tree, store, useCase} = await renderReady();
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    await act(async () => {
+      store.publishTaskSnapshot({taskList: [{...mockInitialTask, indf: 3}], selectedTaskName: 'Default Task',
+        phraseUid: 'phrase-1', revision: 2, commandGeneration: 2});
+    });
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    expect(JSON.stringify(tree.toJSON())).toContain('Reload before applying it');
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((useCase as any).execute).not.toHaveBeenCalled();
     await act(async () => { tree.unmount(); });
   });
 
