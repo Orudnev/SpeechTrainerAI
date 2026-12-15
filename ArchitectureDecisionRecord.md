@@ -42,15 +42,14 @@ The target architecture must:
 7. Prevent stale asynchronous results from changing the current training state where the owning operation contract requires it; late ASR events follow the ordinary comparison behavior in §5.6 and are not universally filtered.
 8. Provide FIFO execution for conflicting training commands.
 9. Support recovery when the result of a persistence operation is uncertain.
-10. Make matched operations idempotent and transactionally consistent.
+10. Make matched persistence atomic and publish its confirmed state consistently.
 11. Allow incremental implementation without requiring an immediate rewrite of unrelated functionality.
 
 ### 2.2 Non-Goals
 
 This ADR does not define:
 
-- The final database schema for matched-operation receipts.
-- The final contract or serialization format of `MatchedCommitReceipt`.
+- Durable receipt-based idempotency for matched operations. Repeated ASR recognition continues to be handled by the existing comparison flow; no separate receipt mechanism is introduced.
 - A complete redesign of result counting or statistics.
 - A mandatory redesign of the existing speech orchestration implementation.
 - The final removal of legacy `ErrorItems` functionality.
@@ -404,74 +403,47 @@ If persistence fails, the new direction must not be activated and the previous d
 
 ---
 
-## 8. Matched Operation: Atomicity and Idempotency
+## 8. Matched Operation: Atomic Persistence and Publication
 
-A matched operation may affect multiple pieces of persistent and in-memory state.
+A matched operation may affect multiple pieces of persistent and in-memory state. These effects must be treated as one logical operation, but this does not require a durable receipt or a separate idempotency protocol.
 
-These effects must be treated as one logical operation.
+### 8.1 Matched Intent Context
 
-### 8.1 Stable Operation Identity
+For an ASR-originated matched intent, preserve the identity carried by the actual ASR event:
 
-Every logical matched operation must have one stable `operationId`.
+`engineId + sessionId + sessionRole`
 
-The identifier is created when the matched intent is formed.
+Capture the `phraseUid` for the phrase being compared immediately before calling `SpeechCompareEngine.process()`. If comparison returns `matched`, pass that captured UID with the same ASR event identity into the application layer.
 
-Rules:
-
-- A retry or repeated delivery of the same logical operation must reuse the same `operationId`.
-- A new independent matched operation must receive a new `operationId`.
-- An identifier must not be regenerated merely because an operation is retried.
+No separate native `eventId` is required. This identity is contextual information for the accepted matched intent; it is not a durable deduplication key and must not be used to introduce additional ASR-event filtering.
 
 ### 8.2 Atomic Persistent Effects
 
-All persistent effects belonging to one matched operation must be committed atomically within one database transaction.
+All persistent effects belonging to one matched operation that remain in scope must be committed atomically within one SQLite transaction.
 
 These effects include:
 
-- The phrase change.
-- The result record.
-- The cursor transition.
-- Required `ErrorItems` changes that belong to the current behavior.
-- The operation receipt.
+- The phrase statistics update.
+- The result/history record.
+- The task cursor transition.
 
-The exact database representation of these effects is not specified by this ADR.
+The transaction must not include `ErrorItems`, which are excluded from this Stage 4B work.
 
-The essential requirement is that the effects of one matched operation must not be partially committed.
+The essential requirement is that these persistent effects must not be partially committed. If any statement fails, the transaction must be rolled back. A candidate state must not be published to AppContext unless the transaction has successfully committed.
 
-### 8.3 Duplicate Delivery
+### 8.3 Repeated ASR Recognition
 
-If the same matched operation is delivered again with an already committed `operationId`:
+The existing `SpeechCompareEngine` comparison and cursor-progression behavior remains responsible for ordinary repeated ASR recognition.
 
-- The previously committed result must be returned.
-- Persistent effects must not be repeated.
-- The cursor must not advance again.
-- A new task revision must not be created merely because of the duplicate delivery.
+Do not add a receipt table, durable event ledger, operation-ID lookup, or another deduplication layer for matched events. Do not change the existing comparison behavior to address the previously discussed repeated-token edge case; that behavior was reviewed and accepted.
 
-### 8.4 Historical Receipt and Current State
+### 8.4 Physical Storage Decision
 
-Returning a receipt for a previously committed operation must not restore the historical state represented by that receipt.
+No `matched_operation` table or other durable receipt storage will be introduced for Stage 4B.
 
-For example:
+Do not add an `operationId` solely for matched-operation idempotency. Do not extend the `result` table for this purpose.
 
-1. Operation A is committed.
-2. Operation B is committed afterward.
-3. A duplicate delivery of operation A arrives.
-
-The application must return the receipt for A without reverting the current state from B back to A.
-
-A receipt describes the outcome of its operation; it is not an instruction to restore that operation's historical state.
-
-### 8.5 Physical Storage Decision
-
-The accepted storage decision is to use a separate database table named `matched_operation`.
-
-The `result` table must not be extended solely to provide matched-operation idempotency.
-
-The exact schema of `matched_operation`, its fields, relationships, receipt representation, and the final `MatchedCommitReceipt` contract are deliberately deferred until the future refactoring of result counting.
-
-This ADR establishes the separate-table decision but does not prescribe its final schema.
-
----
+This decision can be revisited only if implementation or production evidence demonstrates a concrete failure mode that the existing comparison flow and transactional persistence do not address.
 
 ## 9. ErrorItems Compatibility
 
@@ -581,9 +553,7 @@ Cursor persistence semantics and the complete matched-operation redesign are rel
 
 The cursor persistence contract defined in Section 6 must be enforced independently, including in the matched path.
 
-The complete matched-operation atomicity and idempotency implementation may be performed later, when the result-counting refactoring provides the appropriate context for defining its final schema and receipt contract.
-
-The decision to defer the final matched-operation schema must not be used as a reason to preserve incorrect cursor persistence behavior.
+Matched persistence atomicity is part of Stage 4B and must be implemented without a receipt table or durable idempotency protocol. The cursor persistence contract defined in Section 6 must be enforced in the matched path.
 
 ### 11.3 Preserve Speech Layer Separation
 
@@ -607,7 +577,7 @@ Implementation stages must include tests for the relevant contracts, particularl
 - Apply success and failure semantics.
 - Cursor persistence success, failure, and cancellation.
 - Direction changes and independent cursors.
-- Matched-operation atomicity and duplicate delivery.
+- Matched-operation atomicity and confirmed-state publication; no receipt-based duplicate-delivery tests are required.
 - FIFO execution and barrier behavior.
 - Reconciliation and recovery.
 - Speech-operation lifecycle and existing ASR event routing; do not add an Apply-specific late-event filter.
@@ -625,7 +595,7 @@ If implementation reveals a need to change an accepted decision, the change must
 
 ### 8.6 Discussion Resolution — Matched Operation Semantics
 
-The following decisions were explicitly reviewed and approved during the Stage 4B architecture discussion. They refine the matched-operation contract above and take precedence over conflicting assumptions in implementation/design notes.
+The following decisions were explicitly reviewed and approved during the Stage 4B architecture discussion.
 
 #### Transaction completion and failure
 
@@ -634,33 +604,33 @@ A matched operation uses one SQLite transaction for all persistent effects that 
 - A successful `COMMIT` result means the transaction is committed.
 - If `COMMIT` returns an error, the repository attempts `ROLLBACK` if the transaction is still active. The operation is treated as not committed.
 - A failed transaction must not publish its candidate state to AppContext. The previously confirmed AppContext state remains authoritative.
-- Do not model an ordinary SQLite `COMMIT` error as an unknown outcome that requires matched-operation reconciliation. Do not introduce a special matched reconciliation path for a lost acknowledgement scenario.
-- This rule concerns the result reported by the SQLite API. A failure occurring after a successful `COMMIT` is a separate post-commit application failure and must not be treated as a failed transaction.
+- Do not introduce matched-specific unknown-outcome reconciliation for an ordinary SQLite `COMMIT` error.
+- A failure occurring after a successful `COMMIT` is a separate post-commit application failure and must not be treated as a failed transaction.
 
 The generic queue/reconciliation mechanisms remain available for other operations whose contracts require them; this matched-operation decision does not remove or redesign those mechanisms.
 
-#### Logical identity and operation ID
+#### ASR identity and phrase capture
 
-For an ASR-originated matched intent, the sufficient identity tuple is:
+For an ASR-originated matched intent, preserve the identity tuple:
 
 `engineId + sessionId + sessionRole + phraseUid`
 
-The tuple is captured from the actual ASR event and the phrase against which the successful comparison was performed. No separate native `eventId` is required.
+The ASR identity fields come from the actual event that caused the comparison. `phraseUid` is captured immediately before `SpeechCompareEngine.process()`; if that call returns `matched`, the captured UID is passed into the application layer. Do not reread the current phrase UID from AppContext after comparison.
 
-The application-level use case that coordinates the matched operation is responsible for forming the `operationId` from this immutable intent. Persistence receives the already-formed identifier and does not generate one. The identifier must preserve the identity of the logical intent throughout that operation.
+No separate native `eventId` is required. This tuple describes the source context of the matched intent; it is not a durable idempotency key.
 
-The normal comparison flow already prevents the repeated ASR event from causing the same phrase completion to be persisted again: after a successful match advances the cursor, a repeated event containing the previous word is compared with the new current phrase and is rejected as a non-match/noise. Durable receipt validation remains a defensive integrity guard, not the primary mechanism for filtering ordinary repeated ASR delivery.
+The existing comparison flow remains responsible for ordinary repeated ASR recognition. The previously discussed repeated-token edge case in `SpeechCompareEngine` is accepted and must not be changed as part of Stage 4B. Do not introduce additional event deduplication.
 
-#### Receipt validation and duplicate outcome
+#### No durable receipt or operation ID
 
-The receipt lookup and identity validation are performed within the matched transaction boundary.
+A separate `matched_operation` table is not required and will not be implemented in Stage 4B.
 
-- Existing `operationId` with the same immutable identity returns `already-committed`.
-- `already-committed` performs no repeated persistent effects, does not publish state to AppContext, does not increment the shared revision, and does not trigger success TTS.
-- Existing `operationId` with a different identity is an integrity/conflict error; it must not be accepted as the receipt for the incoming intent.
-- A historical receipt is evidence of the prior operation only. It must not restore its old cursor or snapshot over newer state.
+- Do not generate or persist an `operationId` solely to deduplicate matched operations.
+- Do not add receipt lookup, receipt validation, `already-committed` handling, or identity uniqueness constraints.
+- Do not extend the `result` table for idempotency.
+- The existing comparison behavior and the single SQLite transaction are the mechanisms in scope.
 
-The normal ASR comparison/cursor progression is expected to filter repeated recognition before it reaches matched persistence. The receipt check protects the persistence boundary against inconsistent identity reuse.
+This decision avoids introducing a second deduplication mechanism without a demonstrated failure mode that requires it. It may be revisited only if concrete implementation or production evidence establishes such a need.
 
 #### Transition to TaskEditor while matched is executing
 
@@ -683,7 +653,6 @@ The application use case coordinates the confirmed matched transition and publis
 #### ErrorItems scope
 
 ErrorItems is planned for removal. It is excluded from further architectural elaboration in this matched-operation discussion; no additional subsystem, compatibility mechanism, or dedicated design work should be introduced for it. Its eventual removal can be handled as a separate cleanup/refactoring task.
-
 
 ---
 
