@@ -5,9 +5,11 @@ import { registerDebugApi } from './src/debug/registerDebugApi';
 import { AsrService } from './src/speech/asr/AsrService';
 import { BottomNavigation, MD3DarkTheme, PaperProvider } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { saveAppSettingsToDb } from './src/db/settings';
+import { runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
+import {AppContextStore} from './src/application/AppContext';
+import {TaskManager} from './src/application/TaskManager';
 
 console.log('Hermes?', (global as any).HermesInternal != null);
 
@@ -15,6 +17,8 @@ export type TPages = 'main' | 'score' | 'task' | 'settings';
 type AppContextType = {
   currPage: TPages;
   setCurrPage: (page: TPages) => void | Promise<void>;
+  taskState: AppContextStore;
+  taskManager: TaskManager;
 };
 type AppRoute = {
   key: TPages;
@@ -35,12 +39,16 @@ export default function App() {
   const isDark = useColorScheme() === 'dark';
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
+  const taskState = useMemo(() => new AppContextStore(), []);
+  const taskManager = useMemo(() => new TaskManager(taskState), [taskState]);
   useEffect(() => {
     AsrService.initAllEngines();
+    void runTaskTrainingCommand('load-task-manager-snapshot', context => taskManager.load(context))
+      .catch(error => console.warn('Failed to load task snapshot', error));
     if (__DEV__) {
       registerDebugApi();
     }
-  }, []);
+  }, [taskManager]);
   const [currPage, setCurrPage] = useState<TPages>('main');
   const compactTrainerNav = isLandscape && currPage === 'main';
   const navigationIndex = useMemo(
@@ -69,7 +77,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager }}>
         <View
           style={{
             flex: 1,

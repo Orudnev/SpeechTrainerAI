@@ -103,6 +103,14 @@ let latestConfirmedCommandGeneration = 0;
 let latestRecoveryGeneration = 0;
 let lastPublishedRecoveryGeneration = 0;
 let trainingRuntime: TrainingCommandRuntime;
+let taskRecoveryPublisher: ((taskList: LearnTask[], selectedTaskName: string, commandGeneration: number) => void) | undefined;
+
+/** Registers the shared task view for snapshots confirmed by the existing recovery owner. */
+export function registerTaskRecoveryPublisher(
+  publisher: (taskList: LearnTask[], selectedTaskName: string, commandGeneration: number) => void,
+): void {
+  taskRecoveryPublisher = publisher;
+}
 
 function clonePlainSettingValue<T>(value: T): T {
   if (Array.isArray(value)) return value.map(item => clonePlainSettingValue(item)) as T;
@@ -293,6 +301,7 @@ function publishRecoveredSnapshot(
   confirmedTaskSettingsRevision += 1;
   latestConfirmedCommandGeneration = Math.max(latestConfirmedCommandGeneration, token.commandGeneration);
   lastPublishedRecoveryGeneration = token.recoveryGeneration;
+  taskRecoveryPublisher?.(cloneTaskList(snapshot.taskList), snapshot.selectedTaskName, token.commandGeneration);
   return true;
 }
 
@@ -645,6 +654,29 @@ async function readPersistedSettingsSnapshot(): Promise<Record<TSettingName, any
     }
   }
   return settingsObjectFromPayload(parsed);
+}
+
+/** Read the normalized persisted snapshot from an already admitted command. */
+export async function readTaskSettingsSnapshot(context: CommandContext) {
+  assertTrainingCommandOwnership('Task snapshot read', context);
+  const snapshot = await readPersistedSettingsSnapshot();
+  return {
+    taskList: cloneTaskList(snapshot.taskList),
+    selectedTaskName: snapshot.selectedTaskName as string,
+    revision: confirmedTaskSettingsRevision,
+    commandGeneration: context.generation,
+  };
+}
+
+/** Task persistence seam; callers must pass their current queue context. */
+export async function persistTaskSettingsSnapshot(
+  taskList: LearnTask[], selectedTaskName: string, context: CommandContext,
+): Promise<PersistenceOutcome> {
+  return saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context);
+}
+
+export function publishConfirmedTaskSettings(taskList: LearnTask[], selectedTaskName: string, context: CommandContext): void {
+  publishTaskSettings(taskList, selectedTaskName, context);
 }
 
 trainingRuntime = createTrainingCommandRuntime(

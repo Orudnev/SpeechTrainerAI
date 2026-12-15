@@ -1,0 +1,39 @@
+import type {LearnTask} from '../helpers/getNextItemUid';
+
+export type SharedTaskSnapshot = Readonly<{
+  revision: number;
+  commandGeneration: number;
+  taskList: readonly LearnTask[];
+  selectedTaskName: string;
+}>;
+
+function isolate(tasks: readonly LearnTask[]): LearnTask[] {
+  return tasks.map(task => ({...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]}));
+}
+
+/** Atomic shared read view for the currently confirmed task projection. */
+export class AppContextStore {
+  private snapshot: SharedTaskSnapshot | null = null;
+  private readonly listeners = new Set<(snapshot: SharedTaskSnapshot) => void>();
+
+  getTaskSnapshot(): SharedTaskSnapshot | null { return this.snapshot; }
+
+  subscribeTask(listener: (snapshot: SharedTaskSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList'> & {taskList: readonly LearnTask[]}): SharedTaskSnapshot {
+    const next = Object.freeze({
+      revision: input.revision,
+      commandGeneration: input.commandGeneration,
+      taskList: Object.freeze(isolate(input.taskList).map(task => Object.freeze({...task,
+        selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
+      }) as LearnTask)),
+      selectedTaskName: input.selectedTaskName,
+    });
+    this.snapshot = next;
+    for (const listener of [...this.listeners]) listener(next);
+    return next;
+  }
+}
