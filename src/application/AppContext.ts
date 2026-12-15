@@ -10,6 +10,7 @@ export type SharedTaskSnapshot = Readonly<{
   commandGeneration: number;
   taskList: readonly ReadonlyLearnTask[];
   selectedTaskName: string;
+  phraseUid: string | null;
 }>;
 
 function isolate(tasks: readonly LearnTask[]): LearnTask[] {
@@ -28,7 +29,9 @@ export class AppContextStore {
     return () => this.listeners.delete(listener);
   }
 
-  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList'> & {taskList: readonly LearnTask[]}): SharedTaskSnapshot {
+  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid'> & {
+    taskList: readonly LearnTask[]; phraseUid?: string | null;
+  }): SharedTaskSnapshot {
     const next = Object.freeze({
       revision: input.revision,
       commandGeneration: input.commandGeneration,
@@ -36,6 +39,7 @@ export class AppContextStore {
         selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
       }))),
       selectedTaskName: input.selectedTaskName,
+      phraseUid: input.phraseUid !== undefined ? input.phraseUid : this.snapshot?.phraseUid ?? null,
     });
     this.snapshot = next;
     for (const listener of [...this.listeners]) {
@@ -46,5 +50,13 @@ export class AppContextStore {
       }
     }
     return next;
+  }
+
+  /** Applies one already-persisted candidate as a complete task/runtime state transition. */
+  publishAppliedSnapshot(candidate: SharedTaskSnapshot): SharedTaskSnapshot {
+    const taskList = candidate.taskList.map(task => ({...task,
+      selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids],
+    }));
+    return this.publishTaskSnapshot({...candidate, taskList, phraseUid: null});
   }
 }

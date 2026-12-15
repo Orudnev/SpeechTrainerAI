@@ -10,6 +10,7 @@ import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
 import {TaskManager} from './src/application/TaskManager';
+import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
 
 console.log('Hermes?', (global as any).HermesInternal != null);
 
@@ -19,6 +20,7 @@ type AppContextType = {
   setCurrPage: (page: TPages) => void | Promise<void>;
   taskState: AppContextStore;
   taskManager: TaskManager;
+  applyTask: ApplyTaskUseCase;
 };
 type AppRoute = {
   key: TPages;
@@ -41,6 +43,7 @@ export default function App() {
   const isLandscape = screenSize.width > screenSize.height;
   const taskState = useMemo(() => new AppContextStore(), []);
   const taskManager = useMemo(() => new TaskManager(taskState), [taskState]);
+  const applyTask = useMemo(() => new ApplyTaskUseCase(taskManager, taskState), [taskManager, taskState]);
   useEffect(() => {
     AsrService.initAllEngines();
     void runTaskTrainingCommand('load-task-manager-snapshot', context => taskManager.load(context))
@@ -77,7 +80,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask }}>
         <View
           style={{
             flex: 1,

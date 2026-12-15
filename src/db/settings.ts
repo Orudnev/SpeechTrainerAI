@@ -520,6 +520,11 @@ function assertTrainingCommandOwnership(operation: string, context: CommandConte
   }
 }
 
+/** Guards application-level publication against a context that left its FIFO slot. */
+export function assertActiveTaskTrainingCommandContext(context: CommandContext): void {
+  assertTrainingCommandOwnership('Confirmed task publication', context);
+}
+
 async function writeSettingsSnapshot(
   db: SQLiteDatabase,
   payload: Record<TSettingName, any>,

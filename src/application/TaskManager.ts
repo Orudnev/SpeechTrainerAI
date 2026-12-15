@@ -36,6 +36,7 @@ function makeSnapshot(taskList: readonly (LearnTask | ReadonlyLearnTask)[], sele
     taskList: Object.freeze(taskList.map(task => Object.freeze({...cloneTask(task),
       selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
     }))),
+    phraseUid: null,
   });
 }
 
