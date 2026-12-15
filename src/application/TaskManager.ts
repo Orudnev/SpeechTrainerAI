@@ -51,11 +51,12 @@ export class TaskManager {
   getSnapshot() { return this.appContext.getTaskSnapshot(); }
   subscribe(listener: (snapshot: SharedTaskSnapshot) => void) { return this.appContext.subscribeTask(listener); }
 
-  private publish(taskList: LearnTask[], selectedTaskName: string, context: CommandContext): SharedTaskSnapshot {
+  private publish(taskList: LearnTask[], selectedTaskName: string, context: CommandContext, phraseUid?: string | null): SharedTaskSnapshot {
     this.repository.publish(taskList, selectedTaskName, context);
     const prior = this.getSnapshot();
     return this.appContext.publishTaskSnapshot({taskList, selectedTaskName,
-      revision: (prior?.revision ?? 0) + 1, commandGeneration: context.generation});
+      revision: (prior?.revision ?? 0) + 1, commandGeneration: context.generation,
+      ...(phraseUid !== undefined ? {phraseUid} : {})});
   }
 
   async load(context: CommandContext): Promise<SharedTaskSnapshot> {
@@ -128,7 +129,7 @@ export class TaskManager {
     return this.save(rest, options.replacementSelectedTaskName, context).then(r => r.status === 'committed' ? {...r, value: undefined} : r);
   }
 
-  async advanceCursor(input: {taskName: string; direction: 'forward' | 'reverse'; expectedCursor: number; expectedRevision: number; isCancelled?: () => boolean}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
+  async advanceCursor(input: {taskName: string; direction: 'forward' | 'reverse'; expectedCursor: number; expectedRevision: number; phraseUid?: string | null; isCancelled?: () => boolean}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.expectedRevision) throw new Error('Task revision is stale');
     const matches = current.taskList.filter(task => task.name === input.taskName);
@@ -140,7 +141,7 @@ export class TaskManager {
     const outcome = await this.repository.persistCursor(list, input.isCancelled ?? (() => false), context);
     if (outcome.status === 'unknown') return outcome;
     if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
-    const snapshot = this.publish(list, current.selectedTaskName, context);
+    const snapshot = this.publish(list, current.selectedTaskName, context, input.phraseUid);
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 

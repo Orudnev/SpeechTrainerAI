@@ -81,7 +81,7 @@ async function renderReady(result?: Parameters<typeof makeTree>[0], existingStor
   const {store, manager, useCase} = makeTree(result, existingStore);
   let tree!: renderer.ReactTestRenderer;
   await act(async () => {
-    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase}}>
+    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController: {} as any}}>
       <TaskEditor />
     </AppContext.Provider>);
     await new Promise<void>(resolve => setImmediate(resolve));

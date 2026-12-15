@@ -163,9 +163,7 @@ export default function SpeechTrainerPhrase() {
   const currentQuestion = currentItem?.q ?? '';
   const currentQuestionRef = useRef(currentQuestion);
   currentQuestionRef.current = currentQuestion;
-  const nextPhraseHandlerRef = useRef(handleNextPhrasePress);
-  nextPhraseHandlerRef.current = handleNextPhrasePress;
-
+  const nextPhraseHandlerRef = useRef<(isCancelled?: () => boolean) => Promise<void>>(async () => undefined);
   const trainerActionsRef = useRef<TrainerActions | null>(null);
   if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
     getCurrentQuestion: () => currentQuestionRef.current,
@@ -182,6 +180,28 @@ export default function SpeechTrainerPhrase() {
     );
   }
   const trainerActions = trainerActionsRef.current;
+
+  useEffect(() => {
+    if (!ctx) return;
+    let previousPhraseUid = ctx.taskState.getTaskSnapshot()?.phraseUid ?? null;
+    return ctx.taskState.subscribeTask(snapshot => {
+      if (snapshot.phraseUid === previousPhraseUid) return;
+      previousPhraseUid = snapshot.phraseUid;
+      if (snapshot.phraseUid == null) return;
+      const task = snapshot.taskList.find(value => value.name === snapshot.selectedTaskName);
+      if (!task) return;
+      updateCounterText(task as LearnTask);
+      const nextIndex = itemsRef.current.findIndex(item => item.uid === snapshot.phraseUid);
+      if (nextIndex < 0) {
+        setListeningStartedAt(null);
+        setPhase('idle');
+        void AsrService.stopAudioCapture();
+        return;
+      }
+      setListeningStartedAt(null);
+      setPhraseIndex(nextIndex);
+    });
+  }, [ctx?.taskState, reverseMode]);
 
   const currentAnswer = currentItem?.a ?? '';
   const perAnswerVariants: Tvariant[] = useMemo(
@@ -581,30 +601,13 @@ export default function SpeechTrainerPhrase() {
 
     nextPhraseTransitionRef.current = true;
     try {
-      const currTask = getItemUid();
-      const advancedTask = await advanceTaskCursorIfActive(
-        currTask,
-        reverseMode,
-        isCancelled,
-        saveTaskCursorProjectionToDb,
-        err => console.warn('Failed to persist task progress', err),
-      );
-      if (!advancedTask) return;
-      updateCounterText(currTask);
-      const nextIndex = getTaskItemIndex(items, currTask, reverseMode);
-      if (nextIndex < 0) {
-        setListeningStartedAt(null);
-        setPhase('idle');
-        await AsrService.stopAudioCapture();
-        return;
-      }
-
-      setListeningStartedAt(null);
-      setPhraseIndex(nextIndex);
+      const result = await ctx?.trainingController.nextPhrase(isCancelled);
+      if (result?.status === 'failed') console.warn('Failed to persist task progress', result.reason);
     } finally {
       nextPhraseTransitionRef.current = false;
     }
   }
+  nextPhraseHandlerRef.current = handleNextPhrasePress;
   const openWordDisabled = phase !== 'listening';
   const styles = isLandscape ? lStyles : pStyles;
   const openWordStyle = openWordDisabled ? { opacity: 0.5 } : {};

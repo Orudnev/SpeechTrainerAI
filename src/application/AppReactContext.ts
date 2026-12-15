@@ -2,6 +2,7 @@ import {createContext} from 'react';
 import type {AppContextStore} from './AppContext';
 import type {TaskManager} from './TaskManager';
 import type {ApplyTaskUseCase} from './ApplyTaskUseCase';
+import type {TrainingController} from './TrainingController';
 
 export type TPages = 'main' | 'score' | 'task' | 'settings';
 export type AppContextType = {
@@ -10,6 +11,7 @@ export type AppContextType = {
   taskState: AppContextStore;
   taskManager: TaskManager;
   applyTask: ApplyTaskUseCase;
+  trainingController: TrainingController;
 };
 
 export const AppContext = createContext<AppContextType | null>(null);

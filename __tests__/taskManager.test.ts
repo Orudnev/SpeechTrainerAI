@@ -35,8 +35,12 @@ describe('TaskManager', () => {
     await runTaskTrainingCommand('save-as-test', command => manager.saveAs({name: 'New', projection, selection: 'preserve-current'}, command));
     expect(context.getTaskSnapshot()?.selectedTaskName).toBe('Initial');
     expect(context.getTaskSnapshot()?.taskList[1].indf).toBe(0);
-    await runTaskTrainingCommand('advance-test', command => manager.advanceCursor({taskName: 'Initial', direction: 'reverse', expectedCursor: 1, expectedRevision: 2}, command));
+    const cursorChanges: Array<[number, string | null]> = [];
+    context.subscribeTask(snapshot => cursorChanges.push([snapshot.taskList[0].indr, snapshot.phraseUid]));
+    await runTaskTrainingCommand('advance-test', command => manager.advanceCursor({taskName: 'Initial', direction: 'reverse', expectedCursor: 1, expectedRevision: 2, phraseUid: 'one'}, command));
     expect(context.getTaskSnapshot()?.taskList[0].indr).toBe(0);
+    expect(context.getTaskSnapshot()?.phraseUid).toBe('one');
+    expect(cursorChanges).toEqual([[0, 'one']]);
     expect(repository.persist).toHaveBeenCalledTimes(1);
     expect(repository.persistCursor).toHaveBeenCalledTimes(1);
     expect(repository.persistCursor.mock.calls[0][1]()).toBe(false);

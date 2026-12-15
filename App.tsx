@@ -5,12 +5,13 @@ import { registerDebugApi } from './src/debug/registerDebugApi';
 import { AsrService } from './src/speech/asr/AsrService';
 import { BottomNavigation, MD3DarkTheme, PaperProvider } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { clearPendingTrainingCommands, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
+import { clearPendingTrainingCommands, getAppSettingValue, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
 import {TaskManager} from './src/application/TaskManager';
 import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
+import {TrainingController} from './src/application/TrainingController';
 import {AppContext, TPages} from './src/application/AppReactContext';
 
 export {AppContext};
@@ -38,6 +39,9 @@ export default function App() {
   const taskState = useMemo(() => new AppContextStore(), []);
   const taskManager = useMemo(() => new TaskManager(taskState), [taskState]);
   const applyTask = useMemo(() => new ApplyTaskUseCase(taskManager, taskState), [taskManager, taskState]);
+  const trainingController = useMemo(() => new TrainingController(taskManager, taskState,
+    {run: runTaskTrainingCommand}, () => getAppSettingValue<boolean>('reverseMode')),
+    [taskManager, taskState]);
   useEffect(() => {
     AsrService.initAllEngines();
     void runTaskTrainingCommand('load-task-manager-snapshot', context => taskManager.load(context))
@@ -78,7 +82,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController }}>
         <View
           style={{
             flex: 1,
