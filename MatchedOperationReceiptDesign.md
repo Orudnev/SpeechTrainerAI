@@ -1,3 +1,14 @@
+> [!WARNING]
+> **SUPERSEDED — DO NOT IMPLEMENT**
+>
+> This document is retained only as historical design discussion. Its proposed `matched_operation` table, durable receipt/idempotency protocol, deterministic ASR operation ID, one-completion-per-session/phrase invariant, and receipt-based recovery are rejected for Stage 4B.
+>
+> The current approved decision is recorded in [ArchitectureDecisionRecord.md, §8](ArchitectureDecisionRecord.md#8-matched-operation-atomic-persistence-and-publication) and §8.6. Stage 4B must use the existing `SpeechCompareEngine` repeated-ASR behavior and one SQLite transaction for phrase statistics, result history, and cursor persistence. Do not add `matched_operation`, `operationId`, receipt lookup, or durable deduplication.
+>
+> The technical analysis below is historical and must not be treated as implementation requirements. If it conflicts with the ADR, the ADR is authoritative.
+
+---
+
 # Matched Operation Identity, Receipt Contract and Database Schema
 
 **Status:** Implementation proposal; no runtime or schema changes are included in this document's authoring stage.  
