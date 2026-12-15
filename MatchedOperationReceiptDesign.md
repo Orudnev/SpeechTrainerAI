@@ -115,7 +115,7 @@ Durable fields are `operationId`, source, phrase UID, intent kind, result payloa
 The repository operation uses one `SQLiteDatabase.transaction()` and its `SQLiteTransaction` argument for **every** statement:
 
 1. Read the current `appSettings.settings` row inside the transaction.
-2. Look up `matched_operation.operation_id`. If present, return its receipt without other writes.
+2. Look up `matched_operation.operation_id`. If present, compare the stored receipt identity with the incoming immutable intent (`source`, `phraseUid`, `intentKind`, and for ASR `engineId`, `sessionId`, `sessionRole`). If any field differs, return an integrity/conflict error; do not treat the receipt as belonging to this intent. If they match, return the receipt without other writes. Lookup and identity validation occur within this same transaction boundary.
 3. Validate selected task, task name, expected direction cursor, expected cursor value, expected phrase UID, and the persisted settings base against the immutable intent's expected base. Return conflict without writes if stale.
 4. Calculate the next cursor from the task projection, preserving the other direction cursor.
 5. For Can't Remember, apply the exact legacy ErrorItems append/capacity rules to the in-memory copy of the task list. Do not mutate AppSettings or AppContext.
@@ -127,7 +127,7 @@ The repository operation uses one `SQLiteDatabase.transaction()` and its `SQLite
 
 The repository receives expected identity/base values and a prepared result patch; it does not read or mutate React state. Use `SELECT settings FROM appSettings ORDER BY rowid DESC LIMIT 1` as the current persisted base (the same row-selection convention as existing settings recovery), parse it, and construct a private candidate JSON. No publication occurs inside the transaction. The queue serializes task-changing application operations, while expected task/cursor checks catch a stale candidate rather than writing it over a changed task.
 
-After a confirmed commit, the use case asks TaskManager to publish the confirmed task projection and phrase UID atomically to AppContext and updates the existing in-memory settings projection through the established publication seam. The exact publication seam needs a small TaskManager/repository contract addition; SQL remains outside TrainingController. Do not call separate cursor persistence or `addItemToErrorTask()` from the use case after the transaction.
+After a confirmed commit, the repository returns the confirmed persisted task projection and updated phrase row. TaskManager validates and provides that confirmed task projection through its public contract, while retaining ownership of task/cursor rules and task-specific persistence. TrainingController resolves the runtime phrase UID using the confirmed task state, active direction, and currently loaded phrase rows. The application use case coordinates one atomic AppContextStore publication containing the confirmed task projection and resolved phrase UID, and updates the existing in-memory settings projection through the established publication seam. TaskManager does not decide which phrase is active. SQL remains outside TrainingController. Do not call separate cursor persistence or `addItemToErrorTask()` from the use case after the transaction.
 
 ## 6. Failure, cancellation, and reconciliation
 
@@ -137,7 +137,8 @@ After a confirmed commit, the use case asks TaskManager to publish the confirmed
 | SQL failure with confirmed rollback | Return `not-committed` | Old AppContext/settings remain current; no success TTS |
 | Confirmed commit | Return receipt + updated phrase + candidate task projection | TaskManager publishes one confirmed snapshot; ordinary matched may then request `Correct!` |
 | Unknown COMMIT outcome | Return/throw an error marked `requiresReconciliation`; no compensating SQL | Existing queue establishes its barrier; do not publish the candidate or speak success |
-| Existing `operationId` | Return `already-committed` with stored receipt; perform no other writes | Do not increment revision or republish historical cursor/state |
+| Existing `operationId`, matching identity | Return `already-committed` with stored receipt; perform no other writes | Do not increment revision, republish historical cursor/state, or trigger success TTS |
+| Existing `operationId`, mismatching identity | Return integrity/conflict error; do not return the receipt as this intent's outcome | No publication or success TTS |
 | Cancellation before transaction/commit begins | Abort before writes or fail the transaction before commit | Return cancelled/not-committed; preserve previous snapshot |
 | Cancellation races with COMMIT | Do not cancel the native transaction by issuing separate compensation. Await its reported outcome; if uncertain, use the same unknown path | Commit success is handled as committed; uncertain result establishes the normal queue barrier |
 
@@ -145,9 +146,18 @@ After a confirmed commit, the use case asks TaskManager to publish the confirmed
 
 The current `TrainingCommandRuntime` barrier calls a recovery reader in `settings.ts` that reads only the persisted settings snapshot. Its TaskManager recovery publisher updates task list/selection but does not currently derive and publish the corresponding `phraseUid`, and it does not refresh the UI's local phrase statistics. A matched transaction makes the DB effects atomic, but the present recovery publication contract is insufficient to prove the full cursor/phrase view after an unknown outcome.
 
-Recovery reads the persisted task and direction-specific cursor, then applies Stage 4A phrase resolution against the phrase rows currently loaded by the trainer. `phraseUid` is a runtime projection of confirmed task state plus those loaded rows; it is not a durable cursor field. If the cursor is valid and its next UID exists among loaded rows, publish that UID. If that UID is absent from loaded rows, publish `phraseUid: null`, stop the trainer, and leave the currently displayed phrase row unchanged; do not infer a replacement UID. If the task has no items, publish `phraseUid: null` and stop. If the direction-specific cursor is outside `[0, itemUids.length)` (including any nonzero cursor for an empty task), preserve the recovered persisted cursor as observed, publish `phraseUid: null`, and stop for explicit state correction; do not wrap, clamp, or reset it. These outcomes follow Stage 4A's phrase resolution and stop behavior, not a new recovery navigation rule.
+Recovery is completed as one operation under the existing reconciliation barrier. Its required order is:
 
-The UI must refresh the changed phrase row from the same database after the barrier resolves. The receipt is then queried by the same `operationId` on a retried intent. A receipt is evidence that the operation committed; it is not a command to restore its cursor. If a later command already advanced state, the retry returns `already-committed` and leaves that newer AppContext snapshot untouched.
+1. Read the persisted task/settings snapshot.
+2. Through the existing application contracts, have TaskManager validate/provide the recovered task projection, then have TrainingController resolve runtime `phraseUid` from that projection, active direction, and currently loaded phrase rows using Stage 4A semantics. TaskManager does not perform phrase navigation.
+3. Identify the affected phrase UID from the retained immutable matched intent/operation context when available. If that context is unavailable, read the relevant phrase data through the existing phrase repository contract; do not assume the receipt contains a complete historical phrase projection.
+4. Reload the affected phrase row from the same SQLite database so recovered local phrase presentation reflects current database values.
+5. Have the application use case coordinate one consistent AppContextStore publication of recovered task state and resolved `phraseUid`, and refresh the local phrase presentation from the reloaded row.
+6. Only after this complete recovery result is established may the existing TrainingReconciliationCoordinator release its barrier.
+
+`phraseUid` is a runtime projection of confirmed task state plus loaded phrase rows; it is not a durable cursor field. If the direction-specific cursor is valid and its next UID exists among loaded rows, resolve that UID. If that UID is absent from loaded rows, resolve `phraseUid: null`, stop the trainer, and leave the currently displayed phrase row unchanged; do not infer a replacement UID. If the task has no items, resolve `phraseUid: null` and stop. If the direction-specific cursor is outside `[0, itemUids.length)` (including any nonzero cursor for an empty task), preserve the recovered persisted cursor as observed, resolve `phraseUid: null`, and stop for explicit state correction; do not wrap, clamp, or reset it. These outcomes follow Stage 4A semantics.
+
+The receipt is evidence that the operation committed; it is not a command to restore its cursor or phrase projection. If a later command already advanced state, the retry returns `already-committed` and leaves that newer AppContext snapshot untouched. Reloading the affected phrase row before barrier release ensures the normal first-commit UI update is not required for correctness when a retry returns `already-committed`.
 
 The queue/coordinator still owns all FIFO and barrier mechanics. Do not build a second retry/reconciliation service. One unresolved design point is how to trigger the same intent retry after reconciliation without assigning a new ID; the immutable intent must retain `operationId`. The generic queue currently does not automatically retry failed commands, so this remains a caller-level explicit retry or receipt query, not automatic business-effect replay.
 
@@ -155,11 +165,12 @@ The queue/coordinator still owns all FIFO and barrier mechanics. Do not build a 
 
 | Component | Proposed responsibility |
 |---|---|
-| `CompleteTrainingPhraseUseCase` | Accept immutable intent with operation ID, phrase/task/cursor base, result patch, and normal/Can't Remember kind. Admit exactly once to the existing queue. Coordinate TaskManager projection, repository transaction, confirmed publication, and return outcome. It contains no SQL. |
+| `CompleteTrainingPhraseUseCase` | Accept immutable intent with operation ID, phrase/task/cursor base, result patch, and normal/Can't Remember kind. Admit exactly once to the existing queue. Coordinate TaskManager's confirmed task projection, repository transaction, TrainingController phrase resolution, atomic AppContext publication, and return outcome. It contains no SQL. |
 | `TrainingController` | Coordinate training intent/lifecycle and delegate completed phrase intent to the use case. Keep no task/cursor/phrase copy and no SQL. `nextPhrase()` remains a separate operation. |
-| `TaskManager` | Validate selected task/revision/cursor; build confirmed task projection; own cursor and ErrorItems task rules; publish the committed projection through AppContext after repository success. Do not publish before commit. |
+| `TaskManager` | Validate selected task/revision/cursor; own task/cursor and ErrorItems rules; validate and provide the confirmed persisted task projection through its public contract. It does not decide the active phrase or publish `phraseUid`. |
+| `TrainingController` | Own training navigation and resolve runtime `phraseUid` from confirmed task state, active direction, and currently loaded phrase rows. |
 | Matched persistence repository | Own the single SQLite transaction and durable receipt lookup/write. It may depend on task projection/serialization helpers, but does not publish AppContext or speech state. |
-| `AppContextStore` | Store one confirmed task snapshot. Publish task list, cursor, phrase UID, revision and command generation in one notification after commit. It does not decide navigation. |
+| `AppContextStore` | Store one confirmed task snapshot. The application use case publishes task list, cursor, resolved phrase UID, revision and command generation in one notification after commit. It does not decide navigation. |
 | `SpeechTrainerPhrase` | Validate the UI callback, stop the current ASR session, form an immutable intent from the matched phrase and result calculation, call the application boundary, update local presentation from confirmed output, and request ordinary `Correct!` only after successful normal match. Can't Remember does not request it. |
 
 The operation must be admitted before any matched persistence starts. This uses the existing queue: TaskEditor entry clears waiting training commands, while an already executing command runs to its existing completion boundary. If matched COMMIT is confirmed, publish the actual committed shared state even when TaskEditor became active meanwhile. If rollback is confirmed, retain the previous shared state. An unknown outcome uses the existing reconciliation barrier; do not publish a candidate or compensate. After leaving the trainer page, suppress trainer-only TTS and speech continuation, including continuation after any in-flight TTS resolves.
@@ -179,6 +190,7 @@ sequenceDiagram
   participant UC as CompleteTrainingPhraseUseCase
   participant Q as Existing TrainingCommandQueue
   participant TM as TaskManager
+  participant TC as TrainingController
   participant Repo as MatchedRepository
   participant DB as SQLite
   participant Ctx as AppContextStore
@@ -193,8 +205,10 @@ sequenceDiagram
   Repo->>DB: one transaction: phrase UPDATE + result INSERT + appSettings cursor + receipt INSERT
   DB-->>Repo: commit confirmed
   Repo-->>UC: receipt + updated phrase + task projection
-  UC->>TM: publish confirmed projection
-  TM->>Ctx: one snapshot with cursor + phraseUid + revision/generation
+  TM-->>UC: confirmed persisted task projection
+  UC->>TC: resolve phraseUid from projection + direction + loaded rows
+  TC-->>UC: resolved phraseUid
+  UC->>Ctx: atomic snapshot with task projection + phraseUid + revision/generation
   UC-->>UI: committed
   UI->>TTS: request "Correct!"
 ```
@@ -207,6 +221,7 @@ sequenceDiagram
   participant UC as CompleteTrainingPhraseUseCase
   participant Q as Existing TrainingCommandQueue
   participant TM as TaskManager
+  participant TC as TrainingController
   participant Repo as MatchedRepository
   participant DB as SQLite
   participant Ctx as AppContextStore
@@ -219,8 +234,10 @@ sequenceDiagram
   Repo->>DB: one transaction: phrase UPDATE + result INSERT + appSettings cursor/ErrorItems + receipt INSERT
   DB-->>Repo: commit confirmed
   Repo-->>UC: committed receipt + projection
-  UC->>TM: publish confirmed projection
-  TM->>Ctx: one snapshot with cursor + phraseUid + revision/generation
+  TM-->>UC: confirmed persisted task projection
+  UC->>TC: resolve phraseUid from projection + direction + loaded rows
+  TC-->>UC: resolved phraseUid
+  UC->>Ctx: atomic snapshot with task projection + phraseUid + revision/generation
   UC-->>UI: committed
   Note over UI: No "Correct!" confirmation TTS
 ```
@@ -237,10 +254,11 @@ sequenceDiagram
   participant Ctx as AppContextStore
   UI->>UC: execute(same immutable intent + operationId)
   UC->>Q: run(training matched command)
-  Q->>Repo: lookup receipt within transaction
+  Q->>Repo: lookup receipt + validate identity within transaction
   Repo->>DB: SELECT matched_operation by operationId
-  DB-->>Repo: prior receipt
-  Repo-->>UC: already-committed receipt
+  DB-->>Repo: prior receipt identity + payload
+  Repo->>Repo: compare source, phraseUid, intentKind, and ASR identity tuple
+  Repo-->>UC: already-committed if identical; integrity/conflict otherwise
   UC-->>UI: already-committed
   Note over Repo,DB: No phrase/result/settings/receipt write
   Note over Ctx: No publication or revision increment
@@ -276,7 +294,11 @@ sequenceDiagram
   participant Q as Existing TrainingCommandQueue
   participant Repo as MatchedRepository
   participant DB as SQLite
+  participant TM as TaskManager
+  participant TC as TrainingController
+  participant UC as Application use case
   participant RC as Existing ReconciliationCoordinator
+  participant View as Trainer phrase presentation
   participant Ctx as AppContextStore
   UI->>UC: execute(intent, operationId retained)
   UC->>Q: run(training matched command)
@@ -285,9 +307,20 @@ sequenceDiagram
   DB--xRepo: COMMIT result lost / unknown
   Repo-->>Q: requiresReconciliation; no candidate publication
   Q->>RC: establish existing barrier
-  RC->>DB: read persisted confirmed task snapshot
-  DB-->>RC: persisted settings snapshot
-  RC->>Ctx: publish recovered current state (with resolved phraseUid)
+  RC->>DB: read persisted task/settings snapshot
+  DB-->>RC: recovered settings
+  RC->>UC: recover through existing application contracts
+  UC->>TM: validate/provide recovered task projection
+  TM-->>UC: confirmed task projection
+  UC->>TC: resolve phraseUid using Stage 4A loaded-row semantics
+  TC-->>UC: resolved phraseUid
+  RC->>Repo: reload affected phrase row (intent context or existing phrase repository)
+  Repo->>DB: SELECT current phrase row
+  DB-->>Repo: current phrase row
+  Repo-->>UC: recovered phrase row
+  UC->>View: refresh local phrase presentation
+  UC->>Ctx: publish task projection + phraseUid together
+  UC-->>RC: publication and local refresh complete
   RC-->>Q: reconciliation resolved; release barrier
   Note over UI,UC: Explicit retry, if requested, reuses original operationId
   UC->>Q: retry same immutable intent after barrier release
@@ -297,7 +330,7 @@ sequenceDiagram
   Repo-->>UC: already-committed or safe first execution
 ```
 
-The diagram's phrase UID recovery and phrase-row refresh are required additions to the current recovery publication/read seam, not current behavior. An unknown result must never be treated as a successful UI transition before recovery establishes the persisted state.
+The diagram's ownership calls and phrase-row refresh are required additions to the existing application/recovery contracts, not current behavior. An unknown result must never be treated as a successful UI transition before recovery establishes the persisted task, resolved phrase UID, and current phrase row. The existing TrainingReconciliationCoordinator remains the sole barrier owner and releases only after the recovery publication/refresh contract reports completion.
 
 ### 8.6 Historical duplicate after a later cursor transition
 
@@ -328,8 +361,8 @@ sequenceDiagram
 
 ## 10. Review resolution — Stage 4B-Design
 
-- **Resolved:** traced native UUID session allocation and the full event route; identified that comparison currently discards the event at the `handleMatched()` call; retained Strategy A without a separate eventId; specified phraseUid recovery for present/missing rows, empty tasks, and invalid direction cursors; defined TaskEditor behavior for confirmed commit, rollback, and unknown outcome; identified the stale-draft overwrite risk and its smallest compatible guard.
-- **Required implementation changes:** propagate/capture the original ASR event identity in the immutable intent before stopping; add the matched transaction and receipt table; publish committed shared state regardless of TaskEditor activation while suppressing trainer-only continuations; extend existing recovery publication and phrase-row refresh using Stage 4A semantics; bind editor drafts to their opening revision and require reload/review if shared state changed.
-- **Still requiring explicit approval:** the separate `matched_operation` schema, Strategy A's one-completion-per-training-session-and-phrase invariant, the minimal recovery seam extension, `already-committed` no-publication/no-success-TTS behavior, and confirmed-commit publication during TaskEditor with trainer-only speech suppressed.
+- **Resolved:** corrected ownership: TaskManager validates/provides task state, TrainingController resolves the active phrase, and the application use case publishes one atomic snapshot; added receipt identity validation for duplicate IDs; specified complete phrase-row and shared-state recovery before the existing barrier releases.
+- **Required implementation changes:** propagate/capture the original ASR event identity in the immutable intent before stopping; add the matched transaction and receipt table with duplicate identity validation; extend existing application/recovery contracts so the coordinator releases only after task projection, Stage 4A phrase resolution, affected-row reload, atomic publication, and local presentation refresh complete; bind editor drafts to their opening revision and require reload/review if shared state changed.
+- **Still requiring explicit approval:** the separate `matched_operation` schema, Strategy A's one-completion-per-training-session-and-phrase invariant, the existing-contract recovery extension, `already-committed` no-publication/no-success-TTS behavior, and confirmed-commit publication during TaskEditor with trainer-only speech suppressed.
 
 No code, schema, tests, runtime behavior, commit, or push were changed in preparing this proposal.
