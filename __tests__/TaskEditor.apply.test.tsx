@@ -1,0 +1,146 @@
+import React from 'react';
+import {Text, View} from 'react-native';
+import renderer, {act} from 'react-test-renderer';
+import {AppContext} from '../src/application/AppReactContext';
+import {AppContextStore} from '../src/application/AppContext';
+import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
+import {TaskEditor} from '../src/components/TaskEditor';
+import {LearnTask} from '../src/helpers/getNextItemUid';
+
+const mockInitialTask: LearnTask = {name: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 4,
+  maxFreshItemCount: 2, itemUids: ['phrase-1'], indf: 2, indr: 3};
+const mockPhrases = [{uid: 'phrase-1', topic: 'topic-a', q: 'question', a: 'answer'}];
+
+jest.mock('react-native-paper', () => {
+  const ReactModule = require('react');
+  const Native = require('react-native');
+  const Button = ({children, onPress, disabled}: any) => ReactModule.createElement(Native.Text,
+    {testID: `button-${String(children)}`, onPress, disabled}, children);
+  const Chip = ({children, onPress}: any) => ReactModule.createElement(Native.Text,
+    {testID: `chip-${String(children)}`, onPress}, children);
+  const TextInput = ({label, value, onChangeText}: any) => ReactModule.createElement(Native.Text,
+    {testID: `input-${label}`, value, onChangeText}, label);
+  return {Appbar: {Action: () => null}, Button, Chip, DataTable: Native.View, TextInput};
+});
+jest.mock('react-native-element-dropdown', () => ({Dropdown: () => null}));
+jest.mock('../src/components/Toolbar', () => ({__esModule: true, default: ({children}: any) => children}));
+jest.mock('../src/db/settings', () => ({
+  commitTaskSettingsProjection: jest.fn(async () => undefined),
+  getAppSettingValue: jest.fn((key: string) => {
+    if (key === 'taskList') return [{...mockInitialTask, selectedTopics: [...mockInitialTask.selectedTopics], itemUids: [...mockInitialTask.itemUids]}];
+    if (key === 'selectedTaskName') return 'Default Task';
+    if (key === 'reverseMode') return false;
+    return undefined;
+  }),
+  loadAppSettingsFromDb: jest.fn(async () => undefined),
+  publishTaskList: jest.fn(),
+  runTaskTrainingCommand: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 1, command: 'test'})),
+  saveTaskSettingsProjectionToDb: jest.fn(async () => ({status: 'committed'})),
+  SettingsSnapshotOutcomeUnknownError: class extends Error {},
+}));
+jest.mock('../src/db/speechDb', () => ({
+  MSS: jest.fn(() => 0),
+  initSpeechDb: jest.fn(async () => undefined),
+  loadAllPhrases: jest.fn(async () => mockPhrases),
+  openSpeechDb: jest.fn(async () => ({executeSql: jest.fn(async () => [{rows: {length: 1, item: () => ({topic: 'topic-a'})}}])})),
+}));
+
+function makeTree(applyResult?: 'applied' | 'cancelled' | 'stale' | 'not-committed' | 'unknown' | 'error' | 'persisted-publication-failed') {
+  const store = new AppContextStore();
+  store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', revision: 1, commandGeneration: 1});
+  const projection = {baseRevision: 1, taskName: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 5,
+    maxFreshItemCount: 2, itemUids: ['phrase-1']};
+  const manager = {
+    getSnapshot: () => store.getTaskSnapshot(),
+    prepareProjection: jest.fn(() => ({...projection, baseRevision: store.getTaskSnapshot()?.revision ?? 1})),
+    commitProjection: jest.fn(async () => {
+      if (applyResult === 'unknown') return {status: 'unknown', error: new Error('unknown')};
+      if (applyResult === 'not-committed') return {status: 'not-committed', reason: 'rollback'};
+      const tasks = [{...mockInitialTask, plannedDayItemCount: 5, itemUids: ['phrase-1'], indf: 0, indr: 0}];
+      const candidateStore = new AppContextStore();
+      const candidate = candidateStore.publishTaskSnapshot({taskList: tasks, selectedTaskName: 'Default Task', phraseUid: null,
+        revision: (store.getTaskSnapshot()?.revision ?? 1) + 1, commandGeneration: (store.getTaskSnapshot()?.commandGeneration ?? 1) + 1});
+      return {status: 'committed', value: candidate.taskList[0], snapshot: candidate};
+    }),
+  } as any;
+  const runtime = {run: async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 2, command: 'apply'}),
+    assertActiveContext: () => undefined};
+  const useCase = new ApplyTaskUseCase(manager, store, runtime);
+  jest.spyOn(useCase, 'execute');
+  if (applyResult === 'cancelled') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'cancelled'});
+  if (applyResult === 'stale') manager.getSnapshot = () => ({...store.getTaskSnapshot(), revision: 2});
+  if (applyResult === 'error') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'error', error: new Error('storage unavailable')});
+  if (applyResult === 'persisted-publication-failed') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'persisted-publication-failed', snapshot: store.getTaskSnapshot()!, error: new Error('publish failed')});
+  return {store, manager, useCase};
+}
+
+async function renderReady(result?: Parameters<typeof makeTree>[0]) {
+  const {store, manager, useCase} = makeTree(result);
+  let tree!: renderer.ReactTestRenderer;
+  await act(async () => {
+    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase}}>
+      <TaskEditor />
+    </AppContext.Provider>);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  });
+  return {tree, store, manager, useCase};
+}
+
+async function dirtyAndApply(tree: renderer.ReactTestRenderer) {
+  await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+  const apply = tree.root.findByProps({testID: 'button-Apply'});
+  expect(apply.props.disabled).toBe(false);
+  await act(async () => { await apply.props.onPress(); });
+}
+
+describe('TaskEditor Apply migration', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it('uses ApplyTaskUseCase, publishes the returned snapshot once, refreshes preview and clears dirty state', async () => {
+    const {tree, store, manager, useCase} = await renderReady('applied');
+    const notifications: number[] = [];
+    store.subscribeTask(snapshot => notifications.push(snapshot.revision));
+    await dirtyAndApply(tree);
+    expect(manager.prepareProjection).toHaveBeenCalledWith(expect.objectContaining({draft: expect.objectContaining({taskName: 'Default Task'})}));
+    expect((useCase as any).execute).toHaveBeenCalledTimes(1);
+    expect(require('../src/db/settings').commitTaskSettingsProjection).not.toHaveBeenCalled();
+    expect(notifications).toEqual([2]);
+    expect(store.getTaskSnapshot()?.taskList[0].indf).toBe(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    expect(tree.root.findAllByProps({children: 'phrase-1'}).length).toBeGreaterThan(0);
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect(manager.prepareProjection.mock.results.map(result => result.value.baseRevision)).toEqual([1, 2]);
+    expect(store.getTaskSnapshot()?.revision).toBe(3);
+    expect(notifications).toEqual([2, 3]);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it.each([
+    ['cancelled', ''], ['not-committed', 'Task changes were not saved'], ['unknown', 'save result is unknown'],
+    ['stale', 'Task state changed'], ['error', 'storage unavailable'],
+    ['persisted-publication-failed', 'were saved, but the app could not publish'],
+  ] as const)('preserves dirty preview for %s', async (status, expectedMessage) => {
+    const {tree, store} = await renderReady(status);
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    expect(store.getTaskSnapshot()?.revision).toBe(1);
+    if (expectedMessage) expect(JSON.stringify(tree.toJSON())).toContain(expectedMessage);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps Save As and Reload on their existing settings path', async () => {
+    const {tree, useCase} = await renderReady();
+    await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
+    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Second Task'); });
+    await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
+    expect(require('../src/db/settings').commitTaskSettingsProjection).toHaveBeenCalledTimes(1);
+    expect((useCase as any).execute).not.toHaveBeenCalled();
+
+    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
+    expect(require('../src/db/settings').loadAppSettingsFromDb).toHaveBeenCalledTimes(2);
+    expect((useCase as any).execute).not.toHaveBeenCalled();
+    await act(async () => { tree.unmount(); });
+  });
+});

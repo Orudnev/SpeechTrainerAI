@@ -1,5 +1,5 @@
 import { View, useColorScheme, useWindowDimensions } from 'react-native';
-import { useEffect, useMemo, useState, createContext } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import SpeechTrainerPhrase from './src/components/SpeechTrainerPhrase';
 import { registerDebugApi } from './src/debug/registerDebugApi';
 import { AsrService } from './src/speech/asr/AsrService';
@@ -11,17 +11,13 @@ import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
 import {TaskManager} from './src/application/TaskManager';
 import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
+import {AppContext, TPages} from './src/application/AppReactContext';
+
+export {AppContext};
+export type {TPages} from './src/application/AppReactContext';
 
 console.log('Hermes?', (global as any).HermesInternal != null);
 
-export type TPages = 'main' | 'score' | 'task' | 'settings';
-type AppContextType = {
-  currPage: TPages;
-  setCurrPage: (page: TPages) => void | Promise<void>;
-  taskState: AppContextStore;
-  taskManager: TaskManager;
-  applyTask: ApplyTaskUseCase;
-};
 type AppRoute = {
   key: TPages;
   title: string;
@@ -34,8 +30,6 @@ const APP_ROUTES: AppRoute[] = [
   { key: 'task', title: 'Task', focusedIcon: 'playlist-edit' },
   { key: 'settings', title: 'Settings', focusedIcon: 'cog-outline' },
 ];
-
-export const AppContext = createContext<AppContextType | null>(null);
 
 export default function App() {
   const isDark = useColorScheme() === 'dark';

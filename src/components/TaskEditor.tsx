@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { Appbar, Button, Chip, DataTable, TextInput } from 'react-native-paper';
 import Toolbar from './Toolbar';
+import {AppContext} from '../application/AppReactContext';
 import {
   commitTaskSettingsProjection,
   getAppSettingValue,
@@ -271,6 +272,7 @@ export async function addItemToErrorTask(item: SpItem) {
 }
 
 export function TaskEditor() {
+  const appContext = React.useContext(AppContext);
   const screenSize = useWindowDimensions();
   const [hasData, setHasData] = useState(false);
   const [topics, setTopics] = useState<string[]>([]);
@@ -285,6 +287,7 @@ export function TaskEditor() {
   const [showSaveAs, setShowSaveAs] = useState(false);
   const [newTaskName, setNewTaskName] = useState('');
   const [saveAsError, setSaveAsError] = useState('');
+  const [applyError, setApplyError] = useState('');
   const [isReverse, setIsReverse] = useState(false);
   const taskListRef = useRef<LearnTask[]>([]);
   const selectedTaskNameRef = useRef('Default Task');
@@ -480,14 +483,57 @@ export function TaskEditor() {
   }
 
   async function applyTaskPreview() {
+    setApplyError('');
     try {
-      await saveTaskEditorSettingsToAppSettings(
-        taskListRef.current,
-        selectedTaskNameRef.current,
-      );
+      if (!appContext) throw new Error('Task application services are unavailable');
+      const projection = appContext.taskManager.prepareProjection({
+        draft: {
+          taskName: selectedTaskNameRef.current,
+          selectedTopics: [...selectedTopics],
+          plannedDayItemCount: plannedDayItemCountInputRef.current,
+          maxFreshItemCount: maxFreshItemCountInputRef.current,
+        },
+        items: allItems,
+        isReverse,
+        now: Date.now(),
+      });
+      const result = await appContext.applyTask.execute(projection);
+
+      if (result.status === 'cancelled') return;
+      if (result.status === 'failed') {
+        const messages = {
+          stale: 'Task state changed after this preview. Reload before applying it.',
+          'not-committed': 'Task changes were not saved. You can retry after reviewing the preview.',
+          unknown: 'The save result is unknown. Reload the task state before trying again.',
+          error: result.error instanceof Error ? result.error.message : 'Task changes could not be applied.',
+        };
+        setApplyError(messages[result.kind]);
+        return;
+      }
+      if (result.status === 'persisted-publication-failed') {
+        setApplyError('Task changes were saved, but the app could not publish the new state. Do not retry automatically.');
+        return;
+      }
+
+      const confirmedTasks: LearnTask[] = result.snapshot.taskList.map(task => ({
+        ...task,
+        selectedTopics: [...task.selectedTopics],
+        itemUids: [...task.itemUids],
+      }));
+      const activeTask = confirmedTasks.find(task => task.name === result.snapshot.selectedTaskName);
+      const itemsByUid = new Map(allItems.map(item => [item.uid, item]));
+      const confirmedTable = (activeTask?.itemUids ?? []).flatMap(uid => {
+        const item = itemsByUid.get(uid);
+        return item ? [convertToTaskDisplayItem(item, isReverse, Date.now())] : [];
+      });
+
+      applyLocalTaskState(confirmedTasks, confirmedTable);
+      setSelectedTaskName(result.snapshot.selectedTaskName);
+      selectedTaskNameRef.current = result.snapshot.selectedTaskName;
+      syncCurrentTaskInputs(confirmedTasks, result.snapshot.selectedTaskName);
       setIsPreviewDirty(false);
     } catch (err) {
-      console.warn('Failed to save task editor settings', err);
+      setApplyError(err instanceof Error ? err.message : 'Task changes could not be applied.');
     }
   }
 
@@ -662,6 +708,7 @@ export function TaskEditor() {
                     Reload
                   </Button>
                 </View>
+                {!!applyError && <Text accessibilityRole="alert" style={styles.errorText}>{applyError}</Text>}
                 {showSaveAs && (
                   <View style={styles.saveAsBox}>
                     <TextInput
