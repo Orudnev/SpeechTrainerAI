@@ -115,6 +115,16 @@ describe('TrainingController phrase selection', () => {
     expect(snapshot.phraseUid).toBe('old');
   });
 
+  it('resolves a supplied Apply candidate with the current direction', () => {
+    const state = stateFor(makeTask(1, 2, ['u1', 'u2', 'u3']));
+    const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
+    const forward = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => false);
+    const reverse = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => true);
+    const candidate = state.getTaskSnapshot()!;
+    expect(forward.resolvePhraseSelectionForCurrentDirection(candidate)).toMatchObject({direction: 'forward', phraseUid: 'u2'});
+    expect(reverse.resolvePhraseSelectionForCurrentDirection(candidate)).toMatchObject({direction: 'reverse', phraseUid: 'u3'});
+  });
+
   it('distinguishes empty, absent task and invalid cursors', () => {
     const base = stateFor(makeTask(0, 0, []));
     expect(resolvePhraseSelection(base.getTaskSnapshot(), 'forward')).toMatchObject({status: 'empty', phraseUid: null});

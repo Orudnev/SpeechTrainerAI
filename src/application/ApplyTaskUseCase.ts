@@ -1,6 +1,7 @@
 import type {CommandContext, TrainingCommandRuntime} from './TrainingCommandQueue';
 import {AppContextStore, SharedTaskSnapshot} from './AppContext';
 import {ApplyPersistenceUnknownError, PreparedTaskProjection, TaskManager} from './TaskManager';
+import type {TrainingController} from './TrainingController';
 import {assertActiveTaskTrainingCommandContext, runTaskTrainingCommand} from '../db/settings';
 
 export type ApplyTaskResult =
@@ -22,6 +23,7 @@ export class ApplyTaskUseCase {
   constructor(
     private readonly taskManager: TaskManager,
     private readonly appContext: AppContextStore,
+    private readonly trainingController: TrainingController,
     private readonly runtime: ApplyRuntime = sharedRuntime,
     private readonly afterPublication?: ApplyPostPublicationAction,
     private readonly onPostPublicationError: (error: unknown) => void = error => console.warn('Post-Apply action failed', error),
@@ -51,7 +53,9 @@ export class ApplyTaskUseCase {
         const candidate = commit.snapshot;
         try {
           this.runtime.assertActiveContext(context);
-          const published = this.appContext.publishAppliedSnapshot(candidate);
+          const phraseSelection = this.trainingController.resolvePhraseSelectionForCurrentDirection(candidate);
+          const coordinatedCandidate = {...candidate, phraseUid: phraseSelection.phraseUid};
+          const published = this.appContext.publishAppliedSnapshot(coordinatedCandidate);
           return {status: 'applied', snapshot: published};
         } catch (error) {
           // Persistence is confirmed. Keep this distinct; compensation would violate Apply policy.

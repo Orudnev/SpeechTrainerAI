@@ -39,10 +39,11 @@ export default function App() {
   const isLandscape = screenSize.width > screenSize.height;
   const taskState = useMemo(() => new AppContextStore(), []);
   const taskManager = useMemo(() => new TaskManager(taskState), [taskState]);
-  const applyTask = useMemo(() => new ApplyTaskUseCase(taskManager, taskState), [taskManager, taskState]);
   const trainingController = useMemo(() => new TrainingController(taskManager, taskState,
     {run: runTaskTrainingCommand}, () => getAppSettingValue<boolean>('reverseMode')),
     [taskManager, taskState]);
+  const applyTask = useMemo(() => new ApplyTaskUseCase(taskManager, taskState, trainingController),
+    [taskManager, taskState, trainingController]);
   const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
     [taskManager, trainingController, taskState]);
   useEffect(() => {

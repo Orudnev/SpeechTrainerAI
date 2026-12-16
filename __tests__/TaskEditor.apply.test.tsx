@@ -4,6 +4,7 @@ import renderer, {act} from 'react-test-renderer';
 import {AppContext} from '../src/application/AppReactContext';
 import {AppContextStore} from '../src/application/AppContext';
 import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
+import {TrainingController} from '../src/application/TrainingController';
 import {TaskEditor} from '../src/components/TaskEditor';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
@@ -68,20 +69,21 @@ function makeTree(
   } as any;
   const runtime = {run: async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 2, command: 'apply'}),
     assertActiveContext: () => undefined};
-  const useCase = new ApplyTaskUseCase(manager, store, runtime);
+  const trainingController = new TrainingController(manager, store, runtime, () => false);
+  const useCase = new ApplyTaskUseCase(manager, store, trainingController, runtime);
   jest.spyOn(useCase, 'execute');
   if (applyResult === 'cancelled') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'cancelled'});
   if (applyResult === 'stale') manager.getSnapshot = () => ({...store.getTaskSnapshot(), revision: 2});
   if (applyResult === 'error') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'error', error: new Error('storage unavailable')});
   if (applyResult === 'persisted-publication-failed') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'persisted-publication-failed', snapshot: store.getTaskSnapshot()!, error: new Error('publish failed')});
-  return {store, manager, useCase};
+  return {store, manager, trainingController, useCase};
 }
 
 async function renderReady(result?: Parameters<typeof makeTree>[0], existingStore?: AppContextStore) {
-  const {store, manager, useCase} = makeTree(result, existingStore);
+  const {store, manager, trainingController, useCase} = makeTree(result, existingStore);
   let tree!: renderer.ReactTestRenderer;
   await act(async () => {
-    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController: {} as any, matchedOperation: {} as any}}>
+    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController, matchedOperation: {} as any}}>
       <TaskEditor />
     </AppContext.Provider>);
     await new Promise<void>(resolve => setImmediate(resolve));

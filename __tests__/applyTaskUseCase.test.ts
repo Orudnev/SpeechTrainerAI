@@ -1,18 +1,20 @@
 import {AppContextStore, SharedTaskSnapshot} from '../src/application/AppContext';
 import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
 import {ApplyPersistenceUnknownError, PreparedTaskProjection, TaskManager} from '../src/application/TaskManager';
+import {TrainingController} from '../src/application/TrainingController';
+import {findTrainerPhraseRowIndex} from '../src/components/trainerTaskSubscription';
 import {assertActiveTaskTrainingCommandContext, getTaskTrainingReconciliationDiagnostics, runTaskTrainingCommand} from '../src/db/settings';
 
-const task = (name: string, uid: string, indf = 0, indr = 0) => ({name, selectedTopics: ['a'], plannedDayItemCount: 3,
-  maxFreshItemCount: 2, itemUids: [uid], indf, indr});
+const task = (name: string, uid: string | string[], indf = 0, indr = 0) => ({name, selectedTopics: ['a'], plannedDayItemCount: 3,
+  maxFreshItemCount: 2, itemUids: Array.isArray(uid) ? uid : [uid], indf, indr});
 const projection: PreparedTaskProjection = Object.freeze({baseRevision: 1, taskName: 'B', selectedTopics: Object.freeze(['a']),
   plannedDayItemCount: 3, maxFreshItemCount: 2, itemUids: Object.freeze(['new'])});
 
-function setup(commit: (context: unknown) => Promise<unknown>, options: {assertActive?: (context: unknown) => void; after?: (snapshot: SharedTaskSnapshot) => void | Promise<void>; onError?: (error: unknown) => void; runtime?: any} = {}) {
+function setup(commit: (context: unknown) => Promise<unknown>, options: {assertActive?: (context: unknown) => void; after?: (snapshot: SharedTaskSnapshot) => void | Promise<void>; onError?: (error: unknown) => void; runtime?: any; reverse?: boolean; candidateTask?: ReturnType<typeof task>} = {}) {
   const app = new AppContextStore();
   app.publishTaskSnapshot({taskList: [task('A', 'old', 2, 4)], selectedTaskName: 'A', phraseUid: 'old-phrase', revision: 1, commandGeneration: 1});
   const candidateStore = new AppContextStore();
-  const candidate = candidateStore.publishTaskSnapshot({taskList: [task('B', 'new')], selectedTaskName: 'B', phraseUid: null, revision: 2, commandGeneration: 2});
+  const candidate = candidateStore.publishTaskSnapshot({taskList: [options.candidateTask ?? task('B', ['new-0', 'new-1'])], selectedTaskName: 'B', phraseUid: null, revision: 2, commandGeneration: 2});
   const commitProjection = jest.fn(async (context: unknown) => {
     const result = await commit(context) as any;
     return result?.status === 'committed' && !result.snapshot
@@ -25,8 +27,9 @@ function setup(commit: (context: unknown) => Promise<unknown>, options: {assertA
     run: jest.fn(async (_name: string, execute: (ctx: any) => Promise<unknown>) => execute(context)),
     assertActiveContext: jest.fn(options.assertActive ?? (() => undefined)),
   };
-  const useCase = new ApplyTaskUseCase(manager, app, runtime as any, options.after, options.onError);
-  return {app, candidate, context, runtime, useCase};
+  const trainingController = new TrainingController(manager, app, runtime as any, () => options.reverse ?? false);
+  const useCase = new ApplyTaskUseCase(manager, app, trainingController, runtime as any, options.after, options.onError);
+  return {app, candidate, context, runtime, trainingController, useCase};
 }
 
 describe('ApplyTaskUseCase', () => {
@@ -42,19 +45,24 @@ describe('ApplyTaskUseCase', () => {
     const result = await applying;
     expect(result.status).toBe('applied');
     expect(received).toHaveLength(1);
-    expect(received[0].taskList[0].itemUids).toEqual(['new']);
+    expect(received[0].taskList[0].itemUids).toEqual(['new-0', 'new-1']);
     expect(received[0].selectedTaskName).toBe('B');
-    expect(received[0].phraseUid).toBeNull();
+    expect(received[0].phraseUid).toBe('new-0');
     expect(received[0].taskList[0].indf).toBe(0);
     expect(received[0].taskList[0].indr).toBe(0);
     expect(received[0].revision).toBe(candidate.revision);
+    expect(received[0].commandGeneration).toBe(candidate.commandGeneration);
+    expect(received.every(snapshot => snapshot.phraseUid !== null)).toBe(true);
+    expect(findTrainerPhraseRowIndex([{uid: 'new-0'}], received[0].phraseUid)).toBe(0);
   });
 
   it('retains A for definite persistence failure and unknown Apply outcome', async () => {
     const definite = setup(async () => ({status: 'not-committed', reason: 'rollback'}));
     const originalA = definite.app.getTaskSnapshot();
+    const resolveSelection = jest.spyOn(definite.trainingController, 'resolvePhraseSelectionForCurrentDirection');
     expect((await definite.useCase.execute(projection)).status).toBe('failed');
     expect(definite.app.getTaskSnapshot()).toBe(originalA);
+    expect(resolveSelection).not.toHaveBeenCalled();
 
     const unknown = setup(async () => { throw new ApplyPersistenceUnknownError(new Error('lost commit response')); });
     const unknownA = unknown.app.getTaskSnapshot();
@@ -62,6 +70,23 @@ describe('ApplyTaskUseCase', () => {
     expect(result).toMatchObject({status: 'failed', kind: 'unknown'});
     expect(unknown.app.getTaskSnapshot()).toBe(unknownA);
     expect(unknown.runtime.run).toHaveBeenCalledTimes(1);
+  });
+
+  it('publishes null for an empty or invalid Apply candidate and honors the selected direction', async () => {
+    const empty = setup(async () => ({status: 'committed'}), {candidateTask: task('B', [])});
+    const emptyEvents: SharedTaskSnapshot[] = [];
+    empty.app.subscribeTask(snapshot => emptyEvents.push(snapshot));
+    expect((await empty.useCase.execute(projection)).status).toBe('applied');
+    expect(emptyEvents).toHaveLength(1);
+    expect(emptyEvents[0].phraseUid).toBeNull();
+
+    const invalid = setup(async () => ({status: 'committed'}), {candidateTask: task('B', ['new-0', 'new-1'], 5, -1)});
+    expect((await invalid.useCase.execute(projection)).status).toBe('applied');
+    expect(invalid.app.getTaskSnapshot()?.phraseUid).toBeNull();
+
+    const reverse = setup(async () => ({status: 'committed'}), {reverse: true});
+    expect((await reverse.useCase.execute(projection)).status).toBe('applied');
+    expect(reverse.app.getTaskSnapshot()?.phraseUid).toBe('new-0');
   });
 
   it('consumes unknown persistence inside the real queue without establishing recovery', async () => {

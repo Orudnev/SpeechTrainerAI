@@ -54,15 +54,20 @@ export class TrainingController {
     private readonly isReverse: () => boolean,
   ) {}
 
+  /** Resolves a supplied confirmed candidate using the serialized current direction. */
+  resolvePhraseSelectionForCurrentDirection(snapshot: SharedTaskSnapshot): PhraseSelection {
+    return resolvePhraseSelection(snapshot, this.isReverse() ? 'reverse' : 'forward');
+  }
+
   /** Resolves the current cursor and publishes its UID without task persistence. */
   selectCurrentPhrase(): Promise<PhraseSelectionResult> {
     return this.runtime.run<PhraseSelectionResult>('training-select-current-phrase', () => {
       const current = this.appContext.getTaskSnapshot();
-      const direction = this.isReverse() ? 'reverse' : 'forward';
-      const selection = resolvePhraseSelection(current, direction);
+      if (!current) return resolvePhraseSelection(null, this.isReverse() ? 'reverse' : 'forward');
+      const selection = this.resolvePhraseSelectionForCurrentDirection(current);
       if (selection.status === 'no-task' || selection.status === 'invalid-cursor') return selection;
       const published = current && this.appContext.publishPhraseSelection(current.revision, selection.phraseUid);
-      return published ? selection : Object.freeze({status: 'conflict', direction, phraseUid: null});
+      return published ? selection : Object.freeze({status: 'conflict', direction: selection.direction, phraseUid: null});
     }, undefined, 'application');
   }
 

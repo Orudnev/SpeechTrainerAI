@@ -68,6 +68,6 @@ export class AppContextStore {
     const taskList = candidate.taskList.map(task => ({...task,
       selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids],
     }));
-    return this.publishTaskSnapshot({...candidate, taskList, phraseUid: null});
+    return this.publishTaskSnapshot({...candidate, taskList, phraseUid: candidate.phraseUid});
   }
 }
