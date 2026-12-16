@@ -45,8 +45,6 @@ import {
   loadAppSettingsFromDb,
 } from '../db/settings';
 import {
-  getItemUid,
-  getTaskItemIndex,
   LearnTask,
 } from '../helpers/getNextItemUid';
 import { getAsrEngineId } from '../speech/asr/AsrService';
@@ -54,7 +52,7 @@ import Svg from 'react-native-svg';
 import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
-import { subscribeToTrainerPhraseChanges } from './trainerTaskSubscription';
+import { findTrainerPhraseRowIndex, subscribeToTrainerPhraseChanges } from './trainerTaskSubscription';
 import { runMatchedTrainerContinuation } from './matchedTrainerContinuation';
 /**
  * Variant statistics (UI only)
@@ -86,8 +84,9 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   const [items, setItems] = useState<SpItem[]>([]);
   const itemsRef = useRef<SpItem[]>(items);
+  const phraseRowsLoadedRef = useRef(false);
   itemsRef.current = items;
-  const [phraseIndex, setPhraseIndex] = useState(0);
+  const [phraseIndex, setPhraseIndex] = useState(-1);
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('speaking');
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
@@ -101,17 +100,23 @@ export default function SpeechTrainerPhrase() {
     setCounterText(`${reverseMode?task.indr+1:task.indf+1}/${task.itemUids.length}`);
   };
   
-  function syncCurrentTaskItem(nextItems: SpItem[]) {
-    const currTask = getItemUid();
-    updateCounterText(currTask);
+  async function activateCurrentTaskItem(nextItems: SpItem[]) {
+    if (!ctx) return;
+    const result = await ctx.trainingController.selectCurrentPhrase();
+    const snapshot = ctx.taskState.getTaskSnapshot();
+    const task = snapshot?.taskList.find(value => value.name === snapshot.selectedTaskName);
+    if (task) updateCounterText(task as LearnTask);
 
-    if (nextItems.length === 0) {
-      setPhraseIndex(0);
+    const phraseUid = result.status === 'selected' ? snapshot?.phraseUid : null;
+    const nextIndex = findTrainerPhraseRowIndex(nextItems, phraseUid ?? null);
+    if (nextIndex < 0) {
+      if (phraseUid != null) console.warn(`Trainer phrase UID is missing from loaded phrase rows: ${phraseUid}`);
+      setPhraseIndex(-1);
+      setListeningStartedAt(null);
+      setPhase('idle');
       return;
     }
-
-    const nextIndex = getTaskItemIndex(nextItems, currTask, reverseMode);
-    setPhraseIndex(nextIndex >= 0 ? nextIndex : 0);
+    setPhraseIndex(nextIndex);
   }
   
   // ============================================================
@@ -151,7 +156,7 @@ export default function SpeechTrainerPhrase() {
   // Current phrase
   // ============================================================
   const hasData = items.length > 0;
-  const rawItem = hasData ? items[phraseIndex] : null;
+  const rawItem = hasData && phraseIndex >= 0 && phraseIndex < items.length ? items[phraseIndex] : null;
   const currentItem = useMemo(() => {
     if (!rawItem) return null;
     return reverseMode ? toReverse(rawItem) : rawItem;
@@ -183,7 +188,7 @@ export default function SpeechTrainerPhrase() {
       const task = snapshot.taskList.find(value => value.name === snapshot.selectedTaskName);
       if (!task) return;
       updateCounterText(task as LearnTask);
-      const nextIndex = itemsRef.current.findIndex(item => item.uid === snapshot.phraseUid);
+      const nextIndex = findTrainerPhraseRowIndex(itemsRef.current, snapshot.phraseUid);
       if (nextIndex < 0) {
         setListeningStartedAt(null);
         setPhase('idle');
@@ -194,6 +199,15 @@ export default function SpeechTrainerPhrase() {
       setPhraseIndex(nextIndex);
     });
   }, [ctx?.taskState, reverseMode]);
+
+  useEffect(() => {
+    if (!ctx) return;
+    return ctx.taskState.subscribeTask(() => {
+      if (trainerActiveRef.current && phraseRowsLoadedRef.current) {
+        void activateCurrentTaskItem(itemsRef.current);
+      }
+    });
+  }, [ctx?.taskState]);
 
   const currentAnswer = currentItem?.a ?? '';
   const perAnswerVariants: Tvariant[] = useMemo(
@@ -218,14 +232,10 @@ export default function SpeechTrainerPhrase() {
       });
 
       const data = await loadAllPhrases();
-      if (data.length === 0) {
-        setItems(data);
-        setPhraseIndex(0);
-        return;
-      }
-
       setItems(data);
-      syncCurrentTaskItem(data);
+      itemsRef.current = data;
+      phraseRowsLoadedRef.current = true;
+      await activateCurrentTaskItem(data);
 
     }
 
@@ -244,7 +254,7 @@ export default function SpeechTrainerPhrase() {
   }, []);
 
   useEffect(() => {
-    if (ctx?.currPage !== 'main' || itemsRef.current.length === 0) {
+    if (ctx?.currPage !== 'main' || !phraseRowsLoadedRef.current) {
       void commandSessionManagerRef.current?.deactivate();
       if (ctx?.currPage !== 'main') {
         trainerActiveRef.current = false;
@@ -256,7 +266,7 @@ export default function SpeechTrainerPhrase() {
 
     trainerActiveRef.current = true;
     if (!trainingEngineId.startsWith('vosk-')) void commandSessionManagerRef.current?.deactivate();
-    syncCurrentTaskItem(itemsRef.current);
+    void activateCurrentTaskItem(itemsRef.current);
   }, [ctx?.currPage, reverseMode, trainingEngineId]);
 
   // ============================================================

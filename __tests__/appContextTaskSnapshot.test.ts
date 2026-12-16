@@ -28,6 +28,25 @@ describe('AppContextStore task snapshot', () => {
     expect(observations).toEqual([[4, 'A'], [0, 'B']]);
   });
 
+  it('publishes a phrase-only change without advancing task revision or command generation', () => {
+    const store = new AppContextStore();
+    const seen: unknown[] = [];
+    store.subscribeTask(snapshot => seen.push(snapshot));
+    const initial = store.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', phraseUid: null, revision: 8, commandGeneration: 13});
+    const selected = store.publishPhraseSelection(8, 'uid-1');
+    expect(selected).toMatchObject({phraseUid: 'uid-1', revision: 8, commandGeneration: 13});
+    expect(selected?.taskList).toEqual(initial.taskList);
+    expect(seen).toHaveLength(2);
+  });
+
+  it('rejects phrase publication against an absent or stale revision', () => {
+    const store = new AppContextStore();
+    expect(store.publishPhraseSelection(1, 'uid-1')).toBeNull();
+    store.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', phraseUid: null, revision: 2, commandGeneration: 3});
+    expect(store.publishPhraseSelection(1, 'uid-1')).toBeNull();
+    expect(store.getTaskSnapshot()).toMatchObject({phraseUid: null, revision: 2, commandGeneration: 3});
+  });
+
   it('isolates subscriber exceptions and still completes publication for remaining listeners', () => {
     const store = new AppContextStore();
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);

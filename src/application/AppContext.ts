@@ -29,6 +29,17 @@ export class AppContextStore {
     return () => this.listeners.delete(listener);
   }
 
+  /** Publishes only the active phrase when the confirmed task revision is unchanged. */
+  publishPhraseSelection(expectedRevision: number, phraseUid: string | null): SharedTaskSnapshot | null {
+    const current = this.snapshot;
+    if (!current || current.revision !== expectedRevision) return null;
+    if (current.phraseUid === phraseUid) return current;
+    const taskList = current.taskList.map(task => ({...task,
+      selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids],
+    }));
+    return this.publishTaskSnapshot({...current, taskList, phraseUid});
+  }
+
   publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid'> & {
     taskList: readonly LearnTask[]; phraseUid?: string | null;
   }): SharedTaskSnapshot {

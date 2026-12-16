@@ -18,6 +18,33 @@ export type MatchedCursorTransition = Readonly<{
 
 type TrainingRuntime = Pick<TrainingCommandRuntime, 'run'>;
 
+export type PhraseSelection =
+  | Readonly<{status: 'selected'; taskName: string; direction: 'forward' | 'reverse'; phraseUid: string}>
+  | Readonly<{status: 'empty'; taskName: string; direction: 'forward' | 'reverse'; phraseUid: null}>
+  | Readonly<{status: 'no-task'; direction: 'forward' | 'reverse'; phraseUid: null}>
+  | Readonly<{status: 'invalid-cursor'; taskName: string; direction: 'forward' | 'reverse'; phraseUid: null}>;
+
+export type PhraseSelectionResult = PhraseSelection | Readonly<{
+  status: 'conflict'; direction: 'forward' | 'reverse'; phraseUid: null;
+}>;
+
+/** Resolves the active UID from one supplied confirmed snapshot without modifying it. */
+export function resolvePhraseSelection(
+  snapshot: SharedTaskSnapshot | null,
+  direction: 'forward' | 'reverse',
+): PhraseSelection {
+  if (!snapshot) return Object.freeze({status: 'no-task', direction, phraseUid: null});
+  const matches = snapshot.taskList.filter(task => task.name === snapshot.selectedTaskName);
+  if (matches.length !== 1) return Object.freeze({status: 'no-task', direction, phraseUid: null});
+  const task = matches[0];
+  if (task.itemUids.length === 0) return Object.freeze({status: 'empty', taskName: task.name, direction, phraseUid: null});
+  const cursor = direction === 'reverse' ? task.indr : task.indf;
+  if (!Number.isInteger(cursor) || cursor < 0 || cursor >= task.itemUids.length) {
+    return Object.freeze({status: 'invalid-cursor', taskName: task.name, direction, phraseUid: null});
+  }
+  return Object.freeze({status: 'selected', taskName: task.name, direction, phraseUid: task.itemUids[cursor]});
+}
+
 /** Coordinates cursor navigation while keeping confirmed state in AppContextStore. */
 export class TrainingController {
   constructor(
@@ -26,6 +53,18 @@ export class TrainingController {
     private readonly runtime: TrainingRuntime,
     private readonly isReverse: () => boolean,
   ) {}
+
+  /** Resolves the current cursor and publishes its UID without task persistence. */
+  selectCurrentPhrase(): Promise<PhraseSelectionResult> {
+    return this.runtime.run<PhraseSelectionResult>('training-select-current-phrase', () => {
+      const current = this.appContext.getTaskSnapshot();
+      const direction = this.isReverse() ? 'reverse' : 'forward';
+      const selection = resolvePhraseSelection(current, direction);
+      if (selection.status === 'no-task' || selection.status === 'invalid-cursor') return selection;
+      const published = current && this.appContext.publishPhraseSelection(current.revision, selection.phraseUid);
+      return published ? selection : Object.freeze({status: 'conflict', direction, phraseUid: null});
+    }, undefined, 'application');
+  }
 
   /** Calculates the cursor projection for an already matched displayed phrase. */
   prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse'): MatchedCursorTransition | null {

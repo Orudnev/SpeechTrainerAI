@@ -1,5 +1,5 @@
 import {AppContextStore} from '../src/application/AppContext';
-import {TrainingController} from '../src/application/TrainingController';
+import {resolvePhraseSelection, TrainingController} from '../src/application/TrainingController';
 import type {TaskManager} from '../src/application/TaskManager';
 import {createTrainerActions} from '../src/speech/actions/TrainerActions';
 import {describe, expect, it, jest} from '@jest/globals';
@@ -101,3 +101,64 @@ describe('TrainingController nextPhrase', () => {
     expect(getTaskItemIndex([{uid: 'u1'}, {uid: 'u3'}] as any, selected as any, false)).toBe(-1);
   });
 });
+
+describe('TrainingController phrase selection', () => {
+  it('resolves the directional cursor without modifying or reordering its snapshot', () => {
+    const forward = makeTask(2, 0, ['u1', 'u2', 'u3']);
+    const state = new AppContextStore();
+    const snapshot = state.publishTaskSnapshot({taskList: [forward], selectedTaskName: 'A', phraseUid: 'old', revision: 12, commandGeneration: 7});
+    const beforeUids = [...snapshot.taskList[0].itemUids];
+    expect(resolvePhraseSelection(snapshot, 'forward')).toEqual({status: 'selected', taskName: 'A', direction: 'forward', phraseUid: 'u3'});
+    expect(resolvePhraseSelection(snapshot, 'reverse')).toEqual({status: 'selected', taskName: 'A', direction: 'reverse', phraseUid: 'u1'});
+    expect(snapshot.taskList[0].itemUids).toEqual(beforeUids);
+    expect(snapshot.phraseUid).toBe('old');
+  });
+
+  it('distinguishes empty, absent task and invalid cursors', () => {
+    const base = stateFor(makeTask(0, 0, []));
+    expect(resolvePhraseSelection(base.getTaskSnapshot(), 'forward')).toMatchObject({status: 'empty', phraseUid: null});
+    expect(resolvePhraseSelection(null, 'forward')).toEqual({status: 'no-task', direction: 'forward', phraseUid: null});
+    expect(resolvePhraseSelection(stateFor(makeTask(-1)).getTaskSnapshot(), 'forward')).toMatchObject({status: 'invalid-cursor'});
+    expect(resolvePhraseSelection(stateFor(makeTask(1.5)).getTaskSnapshot(), 'forward')).toMatchObject({status: 'invalid-cursor'});
+    expect(resolvePhraseSelection(stateFor(makeTask(3)).getTaskSnapshot(), 'forward')).toMatchObject({status: 'invalid-cursor'});
+    const noSelectedTask = new AppContextStore();
+    noSelectedTask.publishTaskSnapshot({taskList: [makeTask()], selectedTaskName: 'missing', revision: 1, commandGeneration: 1});
+    expect(resolvePhraseSelection(noSelectedTask.getTaskSnapshot(), 'forward')).toMatchObject({status: 'no-task'});
+  });
+
+  it('publishes only a changed phrase UID with stable task revision and command generation', async () => {
+    const {state, controller, manager} = setup();
+    const seen: Array<{revision: number; generation: number; uid: string | null}> = [];
+    state.subscribeTask(snapshot => seen.push({revision: snapshot.revision, generation: snapshot.commandGeneration, uid: snapshot.phraseUid}));
+    expect(await controller.selectCurrentPhrase()).toMatchObject({status: 'selected', phraseUid: 'u1'});
+    expect(seen).toEqual([]);
+    state.publishTaskSnapshot({taskList: [makeTask(2, 0)], selectedTaskName: 'A', phraseUid: 'u1', revision: 4, commandGeneration: 2});
+    seen.length = 0;
+    expect(await controller.selectCurrentPhrase()).toMatchObject({status: 'selected', phraseUid: 'u3'});
+    expect(seen).toEqual([{revision: 4, generation: 2, uid: 'u3'}]);
+    expect(manager.advanceCursor).not.toHaveBeenCalled();
+  });
+
+  it('publishes null for an empty task and returns a conflict if its revision changes before publication', async () => {
+    const empty = setup({task: makeTask(0, 0, [])});
+    empty.state.publishTaskSnapshot({taskList: [makeTask(0, 0, [])], selectedTaskName: 'A', phraseUid: 'stale', revision: 4, commandGeneration: 2});
+    expect(await empty.controller.selectCurrentPhrase()).toMatchObject({status: 'empty', phraseUid: null});
+    expect(empty.state.getTaskSnapshot()).toMatchObject({phraseUid: null, revision: 4, commandGeneration: 2});
+
+    const state = stateFor(makeTask());
+    const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
+    const controller = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => {
+      state.publishTaskSnapshot({taskList: [makeTask(1)], selectedTaskName: 'A', phraseUid: 'u2', revision: 5, commandGeneration: 3});
+      return false;
+    });
+    expect(await controller.selectCurrentPhrase()).toEqual({status: 'conflict', direction: 'forward', phraseUid: null});
+    expect(state.getTaskSnapshot()).toMatchObject({revision: 5, commandGeneration: 3, phraseUid: 'u2'});
+    expect(manager.advanceCursor).not.toHaveBeenCalled();
+  });
+});
+
+function stateFor(task: ReturnType<typeof makeTask>) {
+  const state = new AppContextStore();
+  state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', phraseUid: 'u1', revision: 4, commandGeneration: 2});
+  return state;
+}
