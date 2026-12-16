@@ -55,6 +55,7 @@ import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
 import { subscribeToTrainerPhraseChanges } from './trainerTaskSubscription';
+import { isTrainerActiveForMatchedContinuation } from './matchedTrainerContinuation';
 /**
  * Variant statistics (UI only)
  */
@@ -482,6 +483,7 @@ export default function SpeechTrainerPhrase() {
         return;
       }
       console.log('[PhraseMatch] Matched operation committed', { uid: matchedItem.uid });
+      if (!isTrainerActiveForMatchedContinuation(() => trainerActiveRef.current)) return;
 
       const updatedItems = itemsRef.current.map(it =>
         it.uid === matchedItem.uid ? { ...it, ...result.itemPatch } : it,
