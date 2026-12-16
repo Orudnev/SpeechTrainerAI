@@ -96,6 +96,16 @@ async function dirtyAndApply(tree: renderer.ReactTestRenderer) {
   await act(async () => { await apply.props.onPress(); });
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+async function waitForSignal(signal: Promise<void>) {
+  await act(async () => { await signal; });
+}
+
 describe('TaskEditor Apply migration', () => {
   beforeEach(() => jest.clearAllMocks());
 
@@ -148,6 +158,63 @@ describe('TaskEditor Apply migration', () => {
     expect(JSON.stringify(tree.toJSON())).toContain('Reload before applying it');
     await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
     expect((useCase as any).execute).not.toHaveBeenCalled();
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps a draft stale when the confirmed revision changes during initial loading, then recovers on Reload', async () => {
+    const loading = deferred<typeof mockPhrases>();
+    let signalStarted!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const loadPhrases = require('../src/db/speechDb').loadAllPhrases as jest.Mock;
+    loadPhrases.mockImplementationOnce(() => { signalStarted(); return loading.promise; });
+    const {tree, store, useCase} = await renderReady();
+    await waitForSignal(started);
+    await act(async () => {
+      store.publishTaskSnapshot({taskList: [{...mockInitialTask, indf: 3}], selectedTaskName: 'Default Task',
+        phraseUid: 'phrase-1', revision: 2, commandGeneration: 2});
+      loading.resolve(mockPhrases);
+      await Promise.resolve();
+    });
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    expect(JSON.stringify(tree.toJSON())).toContain('Reload before applying it');
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((useCase as any).execute).not.toHaveBeenCalled();
+
+    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps a Reload draft stale when the revision changes in flight, then allows Apply after a clean Reload', async () => {
+    const {tree, store, useCase} = await renderReady();
+    const loadPhrases = require('../src/db/speechDb').loadAllPhrases as jest.Mock;
+    const loading = deferred<typeof mockPhrases>();
+    let signalStarted!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    loadPhrases.mockImplementationOnce(() => { signalStarted(); return loading.promise; });
+    let reload!: () => Promise<void>;
+    await act(async () => {
+      reload = tree.root.findByProps({testID: 'button-Reload'}).props.onPress;
+      void reload();
+      await started;
+    });
+    await act(async () => {
+      store.publishTaskSnapshot({taskList: [{...mockInitialTask, indf: 4}], selectedTaskName: 'Default Task',
+        phraseUid: 'phrase-1', revision: 2, commandGeneration: 2});
+      loading.resolve(mockPhrases);
+      await Promise.resolve();
+    });
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((useCase as any).execute).not.toHaveBeenCalled();
+
+    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((useCase as any).execute).toHaveBeenCalledTimes(1);
     await act(async () => { tree.unmount(); });
   });
 

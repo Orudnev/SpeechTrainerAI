@@ -54,6 +54,7 @@ import Svg from 'react-native-svg';
 import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
+import { subscribeToTrainerPhraseChanges } from './trainerTaskSubscription';
 /**
  * Variant statistics (UI only)
  */
@@ -177,11 +178,7 @@ export default function SpeechTrainerPhrase() {
 
   useEffect(() => {
     if (!ctx) return;
-    let previousPhraseUid = ctx.taskState.getTaskSnapshot()?.phraseUid ?? null;
-    return ctx.taskState.subscribeTask(snapshot => {
-      if (snapshot.phraseUid === previousPhraseUid) return;
-      previousPhraseUid = snapshot.phraseUid;
-      if (snapshot.phraseUid == null) return;
+    return subscribeToTrainerPhraseChanges(ctx.taskState, () => trainerActiveRef.current, snapshot => {
       const task = snapshot.taskList.find(value => value.name === snapshot.selectedTaskName);
       if (!task) return;
       updateCounterText(task as LearnTask);

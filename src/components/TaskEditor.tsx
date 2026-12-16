@@ -378,6 +378,7 @@ export function TaskEditor() {
 
   useEffect(() => {
     async function load() {
+      const baseRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
       await initSpeechDb();
       const loadedSettings = await loadTaskEditorSettingsFromAppSettings();
       const loadedReverseMode = getAppSettingValue<boolean>('reverseMode');
@@ -416,8 +417,15 @@ export function TaskEditor() {
       applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
       setHasData(true);
       setIsPreviewDirty(false);
-      draftBaseRevisionRef.current = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
-      setDraftStale(false);
+      const currentRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
+      if (currentRevision !== baseRevision) {
+        draftBaseRevisionRef.current = null;
+        setDraftStale(true);
+        setApplyError('Task state changed while this draft was loading. Reload before applying it.');
+      } else {
+        draftBaseRevisionRef.current = baseRevision;
+        setDraftStale(false);
+      }
     }
 
     load().catch(err => {
@@ -580,6 +588,7 @@ export function TaskEditor() {
 
   async function reloadTaskPreview() {
     try {
+      const baseRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
       setIsPreviewDirty(false);
       const loadedItems = await loadAllPhrases();
       setAllItems(loadedItems);
@@ -606,8 +615,16 @@ export function TaskEditor() {
       applyLocalTaskState(resetTaskList, calculatedState.tableData);
       syncCurrentTaskInputs(resetTaskList, loadedSettings.selectedTaskName);
       setIsPreviewDirty(false);
-      draftBaseRevisionRef.current = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
-      setDraftStale(false);
+      const currentRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
+      if (currentRevision !== baseRevision) {
+        draftBaseRevisionRef.current = null;
+        setDraftStale(true);
+        setApplyError('Task state changed while this draft was loading. Reload before applying it.');
+      } else {
+        draftBaseRevisionRef.current = baseRevision;
+        setDraftStale(false);
+        setApplyError('');
+      }
     } catch (err) {
       console.warn('Failed to refresh task editor settings', err);
     }
