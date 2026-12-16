@@ -1,5 +1,7 @@
 import {AppContextStore} from '../src/application/AppContext';
-import {findTrainerPhraseRowIndex, subscribeToTrainerPhraseChanges} from '../src/components/trainerTaskSubscription';
+import {jest} from '@jest/globals';
+import {canStartTrainerSpeech, findTrainerPhraseRowIndex, hasSelectedTrainerPhrase,
+  subscribeToTrainerPhraseChanges, subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
 const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 2,
   maxFreshItemCount: 1, itemUids: ['phrase-a', 'phrase-b', 'phrase-c'], indf: 0, indr: 0};
@@ -10,6 +12,27 @@ describe('Trainer task snapshot subscription', () => {
     expect(findTrainerPhraseRowIndex(items, 'phrase-b')).toBe(1);
     expect(findTrainerPhraseRowIndex(items, 'missing')).toBe(-1);
     expect(findTrainerPhraseRowIndex(items, null)).toBe(-1);
+    expect(hasSelectedTrainerPhrase(items, -1)).toBe(false);
+    expect(hasSelectedTrainerPhrase(items, 2)).toBe(false);
+    expect(hasSelectedTrainerPhrase(items, 1)).toBe(true);
+    expect(canStartTrainerSpeech(true, false, true)).toBe(false);
+    expect(canStartTrainerSpeech(true, true, true)).toBe(true);
+    expect(canStartTrainerSpeech(false, true, true)).toBe(false);
+    expect(canStartTrainerSpeech(true, true, false)).toBe(false);
+  });
+
+  it('reactivates only for a new task revision, so phrase-only publication cannot loop', () => {
+    const state = new AppContextStore();
+    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-a', revision: 1, commandGeneration: 1});
+    const activate = jest.fn();
+    const unsubscribe = subscribeToTrainerTaskRevisionChanges(state, activate);
+    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-a', revision: 2, commandGeneration: 2});
+    expect(activate).toHaveBeenCalledTimes(1);
+    state.publishPhraseSelection(2, 'phrase-b');
+    expect(activate).toHaveBeenCalledTimes(1);
+    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-c', revision: 3, commandGeneration: 3});
+    expect(activate).toHaveBeenCalledTimes(2);
+    unsubscribe();
   });
 
   it('handles active phrase changes and ignores UI continuation while TaskEditor is active', () => {

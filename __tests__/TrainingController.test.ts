@@ -4,6 +4,7 @@ import type {TaskManager} from '../src/application/TaskManager';
 import {createTrainerActions} from '../src/speech/actions/TrainerActions';
 import {describe, expect, it, jest} from '@jest/globals';
 import {getTaskItemIndex} from '../src/helpers/getNextItemUid';
+import {subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
 const makeTask = (indf = 0, indr = 1, itemUids = ['u1', 'u2', 'u3']) => ({
   name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 3, maxFreshItemCount: 2,
@@ -154,6 +155,31 @@ describe('TrainingController phrase selection', () => {
     expect(await controller.selectCurrentPhrase()).toEqual({status: 'conflict', direction: 'forward', phraseUid: null});
     expect(state.getTaskSnapshot()).toMatchObject({revision: 5, commandGeneration: 3, phraseUid: 'u2'});
     expect(manager.advanceCursor).not.toHaveBeenCalled();
+  });
+
+  it('recovers a revision conflict from the newly published snapshot without retrying recursively', async () => {
+    const state = stateFor(makeTask(0, 1));
+    let changeRevision = true;
+    let retry: Promise<unknown> | undefined;
+    const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
+    const controller = new TrainingController(manager, state,
+      {run: async (_name, execute) => execute({} as any)},
+      () => {
+        if (changeRevision) {
+          changeRevision = false;
+          state.publishTaskSnapshot({taskList: [makeTask(1, 1)], selectedTaskName: 'A', phraseUid: null, revision: 5, commandGeneration: 3});
+        }
+        return false;
+      });
+    const unsubscribe = subscribeToTrainerTaskRevisionChanges(state, () => {
+      retry = controller.selectCurrentPhrase();
+    });
+
+    expect(await controller.selectCurrentPhrase()).toMatchObject({status: 'conflict'});
+    expect(await retry).toMatchObject({status: 'selected', phraseUid: 'u2'});
+    expect(state.getTaskSnapshot()).toMatchObject({revision: 5, phraseUid: 'u2'});
+    expect(manager.advanceCursor).not.toHaveBeenCalled();
+    unsubscribe();
   });
 });
 

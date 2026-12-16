@@ -5,6 +5,29 @@ export function findTrainerPhraseRowIndex(items: readonly {uid: string}[], phras
   return phraseUid == null ? -1 : items.findIndex(item => item.uid === phraseUid);
 }
 
+/** True only when the local index identifies an actual loaded phrase row. */
+export function hasSelectedTrainerPhrase<T extends {uid: string}>(items: readonly T[], phraseIndex: number): boolean {
+  return Number.isInteger(phraseIndex) && phraseIndex >= 0 && phraseIndex < items.length && Boolean(items[phraseIndex]?.uid);
+}
+
+/** Shared gate used immediately before the Trainer loop can schedule TTS/ASR work. */
+export function canStartTrainerSpeech(ttsReady: boolean, hasSelectedPhrase: boolean, trainerActive: boolean): boolean {
+  return ttsReady && hasSelectedPhrase && trainerActive;
+}
+
+/** Retriggers activation only for a new confirmed task revision, not phrase-only publication. */
+export function subscribeToTrainerTaskRevisionChanges(
+  taskState: AppContextStore,
+  onRevisionChanged: () => void,
+): () => void {
+  let previousRevision = taskState.getTaskSnapshot()?.revision ?? null;
+  return taskState.subscribeTask(snapshot => {
+    if (snapshot.revision === previousRevision) return;
+    previousRevision = snapshot.revision;
+    onRevisionChanged();
+  });
+}
+
 /** Routes changed phrase cursors to the Trainer only while its page is active. */
 export function subscribeToTrainerPhraseChanges(
   taskState: AppContextStore,

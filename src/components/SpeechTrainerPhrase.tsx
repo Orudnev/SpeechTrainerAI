@@ -52,7 +52,8 @@ import Svg from 'react-native-svg';
 import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
-import { findTrainerPhraseRowIndex, subscribeToTrainerPhraseChanges } from './trainerTaskSubscription';
+import { canStartTrainerSpeech, findTrainerPhraseRowIndex, hasSelectedTrainerPhrase, subscribeToTrainerPhraseChanges,
+  subscribeToTrainerTaskRevisionChanges } from './trainerTaskSubscription';
 import { runMatchedTrainerContinuation } from './matchedTrainerContinuation';
 /**
  * Variant statistics (UI only)
@@ -87,7 +88,7 @@ export default function SpeechTrainerPhrase() {
   const phraseRowsLoadedRef = useRef(false);
   itemsRef.current = items;
   const [phraseIndex, setPhraseIndex] = useState(-1);
-  const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('speaking');
+  const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('idle');
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const [ttsInitialized, setTtsInitialized] = useState(false);
@@ -99,6 +100,16 @@ export default function SpeechTrainerPhrase() {
   const updateCounterText = (task:LearnTask)=>{
     setCounterText(`${reverseMode?task.indr+1:task.indf+1}/${task.itemUids.length}`);
   };
+
+  function idleWithoutSelectedPhrase() {
+    setPhraseIndex(-1);
+    setListeningStartedAt(null);
+    setPhase('idle');
+    void commandSessionManagerRef.current?.deactivate();
+    void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS without selected phrase', err));
+    void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR without selected phrase', err));
+    void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture without selected phrase', err));
+  }
   
   async function activateCurrentTaskItem(nextItems: SpItem[]) {
     if (!ctx) return;
@@ -111,9 +122,7 @@ export default function SpeechTrainerPhrase() {
     const nextIndex = findTrainerPhraseRowIndex(nextItems, phraseUid ?? null);
     if (nextIndex < 0) {
       if (phraseUid != null) console.warn(`Trainer phrase UID is missing from loaded phrase rows: ${phraseUid}`);
-      setPhraseIndex(-1);
-      setListeningStartedAt(null);
-      setPhase('idle');
+      idleWithoutSelectedPhrase();
       return;
     }
     setPhraseIndex(nextIndex);
@@ -156,7 +165,8 @@ export default function SpeechTrainerPhrase() {
   // Current phrase
   // ============================================================
   const hasData = items.length > 0;
-  const rawItem = hasData && phraseIndex >= 0 && phraseIndex < items.length ? items[phraseIndex] : null;
+  const hasSelectedPhrase = hasSelectedTrainerPhrase(items, phraseIndex);
+  const rawItem = hasSelectedPhrase ? items[phraseIndex] : null;
   const currentItem = useMemo(() => {
     if (!rawItem) return null;
     return reverseMode ? toReverse(rawItem) : rawItem;
@@ -190,9 +200,7 @@ export default function SpeechTrainerPhrase() {
       updateCounterText(task as LearnTask);
       const nextIndex = findTrainerPhraseRowIndex(itemsRef.current, snapshot.phraseUid);
       if (nextIndex < 0) {
-        setListeningStartedAt(null);
-        setPhase('idle');
-        void AsrService.stopAudioCapture();
+        idleWithoutSelectedPhrase();
         return;
       }
       setListeningStartedAt(null);
@@ -202,7 +210,7 @@ export default function SpeechTrainerPhrase() {
 
   useEffect(() => {
     if (!ctx) return;
-    return ctx.taskState.subscribeTask(() => {
+    return subscribeToTrainerTaskRevisionChanges(ctx.taskState, () => {
       if (trainerActiveRef.current && phraseRowsLoadedRef.current) {
         void activateCurrentTaskItem(itemsRef.current);
       }
@@ -394,9 +402,10 @@ export default function SpeechTrainerPhrase() {
   // Trainer loop
   // ============================================================
   useEffect(() => {
-    if (!ttsInitialized) return;
-    if (!hasData) return;
-    if (ctx?.currPage !== 'main') return;
+    if (!canStartTrainerSpeech(ttsInitialized, hasSelectedPhrase, ctx?.currPage === 'main')) {
+      if (!hasSelectedPhrase && ctx?.currPage === 'main') setPhase('idle');
+      return;
+    }
 
     let cancelled = false;
     const timerId = setTimeout(runStep, 300);
@@ -429,7 +438,7 @@ export default function SpeechTrainerPhrase() {
         void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
       }
     };
-  }, [phraseIndex, ttsInitialized, hasData, currentQuestion, ctx?.currPage]);
+  }, [phraseIndex, ttsInitialized, hasSelectedPhrase, currentQuestion, ctx?.currPage]);
 
 
 
@@ -589,7 +598,7 @@ export default function SpeechTrainerPhrase() {
     savedVariantsForCurrentWord.length > 0 || variantStatsFromASR.length > 0;
 
   async function handleStartListeningPress() {
-    if (phase !== 'idle') {
+    if (phase !== 'idle' || !rawItem || !trainerActiveRef.current) {
       return;
     }
 
@@ -721,6 +730,7 @@ export default function SpeechTrainerPhrase() {
           setOpenWordCounter(prev => prev + 1); // Увеличиваем счетчик при открытии слова
         }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
+          if (!rawItem || !currentWord || !trainerActiveRef.current) return;
           await speakAndListen(currentWord, getAsrEngineId(), () => !trainerActiveRef.current);
         }} width={isLandscape ? 120 : 150} />
       </View>
