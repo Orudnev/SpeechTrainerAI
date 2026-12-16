@@ -1,36 +1,46 @@
-import {isTrainerActiveForMatchedContinuation} from '../src/components/matchedTrainerContinuation';
+import {runMatchedTrainerContinuation} from '../src/components/matchedTrainerContinuation';
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return {promise, resolve};
-}
+type Result = {status: 'committed'};
 
 describe('matched Trainer continuation boundary', () => {
-  it('allows the accepted operation and publication to finish, then suppresses Trainer effects after navigation', async () => {
-    const operation = deferred<{status: 'committed'}>();
+  it('waits for accepted operation and publication, then suppresses Trainer effects after navigation', async () => {
+    let resolveOperation!: (result: Result) => void;
     const publication = jest.fn();
+    const execute = jest.fn(() => new Promise<Result>(resolve => {
+      resolveOperation = result => {
+        publication();
+        resolve(result);
+      };
+    }));
     const trainerEffects = [jest.fn(), jest.fn(), jest.fn(), jest.fn(), jest.fn()];
     let active = true;
-    const acceptedOperation = (async () => {
-      const result = await operation.promise;
-      publication();
-      return result;
-    })();
 
-    active = false; // Navigation occurs while the accepted application operation is pending.
-    operation.resolve({status: 'committed'});
-    const result = await acceptedOperation;
-    expect(result).toEqual({status: 'committed'});
+    const handling = runMatchedTrainerContinuation(
+      execute,
+      result => result.status === 'committed',
+      () => active,
+      async () => { trainerEffects.forEach(effect => effect()); },
+    );
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    active = false; // Navigation happens while matched persistence is pending.
+    resolveOperation({status: 'committed'});
+    await expect(handling).resolves.toEqual({status: 'committed'});
+
     expect(publication).toHaveBeenCalledTimes(1);
-    if (isTrainerActiveForMatchedContinuation(() => active)) trainerEffects.forEach(effect => effect());
     expect(trainerEffects.every(effect => effect.mock.calls.length === 0)).toBe(true);
   });
 
-  it('preserves local state, cursor, counter, and confirmation TTS continuation while active', () => {
-    const effects = ['items', 'listening', 'counter', 'phrase-index', 'confirmation-tts'].map(() => jest.fn());
-    const continued = isTrainerActiveForMatchedContinuation(() => true);
-    if (continued) effects.forEach(effect => effect());
-    expect(effects.map(effect => effect).every(effect => effect.mock.calls.length === 1)).toBe(true);
+  it('runs the existing Trainer continuation when Trainer remains active', async () => {
+    const trainerEffects = [jest.fn(), jest.fn(), jest.fn(), jest.fn(), jest.fn()];
+    const result = await runMatchedTrainerContinuation(
+      async () => ({status: 'committed' as const}),
+      value => value.status === 'committed',
+      () => true,
+      async () => { trainerEffects.forEach(effect => effect()); },
+    );
+
+    expect(result).toEqual({status: 'committed'});
+    expect(trainerEffects.every(effect => effect.mock.calls.length === 1)).toBe(true);
   });
 });

@@ -55,7 +55,7 @@ import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
 import { subscribeToTrainerPhraseChanges } from './trainerTaskSubscription';
-import { isTrainerActiveForMatchedContinuation } from './matchedTrainerContinuation';
+import { runMatchedTrainerContinuation } from './matchedTrainerContinuation';
 /**
  * Variant statistics (UI only)
  */
@@ -476,15 +476,12 @@ export default function SpeechTrainerPhrase() {
         resetStreakOnError,
         asrEvent: matchedEvent,
       });
-      const result = await ctx?.matchedOperation.execute(intent);
-      if (!result || result.status !== 'committed') {
-        setPhase('idle');
-        if (result?.status === 'not-committed') console.warn('Matched operation was not committed', result.reason);
-        return;
-      }
-      console.log('[PhraseMatch] Matched operation committed', { uid: matchedItem.uid });
-      if (!isTrainerActiveForMatchedContinuation(() => trainerActiveRef.current)) return;
-
+      const result = await runMatchedTrainerContinuation(
+        () => ctx?.matchedOperation.execute(intent),
+        operationResult => operationResult.status === 'committed',
+        () => trainerActiveRef.current,
+        async result => {
+          if (result.status !== 'committed') return;
       const updatedItems = itemsRef.current.map(it =>
         it.uid === matchedItem.uid ? { ...it, ...result.itemPatch } : it,
       );
@@ -522,6 +519,14 @@ export default function SpeechTrainerPhrase() {
         await TtsCoordinator.speakAndWait('Correct!');
         console.log('[PhraseMatch] Confirmation TTS finished');
       }
+        },
+      );
+      if (!result || result.status !== 'committed') {
+        setPhase('idle');
+        if (result?.status === 'not-committed') console.warn('Matched operation was not committed', result.reason);
+        return;
+      }
+      console.log('[PhraseMatch] Matched operation committed', { uid: matchedItem.uid });
 
     } catch (err) {
       console.error('[PhraseMatch] Failed while completing phrase', err);
