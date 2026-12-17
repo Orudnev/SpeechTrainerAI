@@ -104,11 +104,11 @@ let latestConfirmedCommandGeneration = 0;
 let latestRecoveryGeneration = 0;
 let lastPublishedRecoveryGeneration = 0;
 let trainingRuntime: TrainingCommandRuntime;
-let taskRecoveryPublisher: ((taskList: LearnTask[], selectedTaskName: string, commandGeneration: number) => void) | undefined;
+let taskRecoveryPublisher: ((taskList: LearnTask[], selectedTaskName: string, commandGeneration: number, reverseMode: boolean) => void) | undefined;
 
 /** Registers the shared task view for snapshots confirmed by the existing recovery owner. */
 export function registerTaskRecoveryPublisher(
-  publisher: (taskList: LearnTask[], selectedTaskName: string, commandGeneration: number) => void,
+  publisher: (taskList: LearnTask[], selectedTaskName: string, commandGeneration: number, reverseMode: boolean) => void,
 ): void {
   taskRecoveryPublisher = publisher;
 }
@@ -302,7 +302,7 @@ function publishRecoveredSnapshot(
   confirmedTaskSettingsRevision += 1;
   latestConfirmedCommandGeneration = Math.max(latestConfirmedCommandGeneration, token.commandGeneration);
   lastPublishedRecoveryGeneration = token.recoveryGeneration;
-  taskRecoveryPublisher?.(cloneTaskList(snapshot.taskList), snapshot.selectedTaskName, token.commandGeneration);
+  taskRecoveryPublisher?.(cloneTaskList(snapshot.taskList), snapshot.selectedTaskName, token.commandGeneration, snapshot.reverseMode);
   return true;
 }
 
@@ -484,20 +484,27 @@ export async function saveAppSettingsToDb() {
   });
 }
 
-/** Serialized direction setting write; lifecycle synchronization remains a later stage. */
-export async function setTrainingReverseMode(value: boolean): Promise<void> {
-  await runTaskTrainingCommand('set-training-reverse-mode', async context => {
-    const snapshot = buildSettingsObjectFromMemory();
-    snapshot.reverseMode = value;
-    await initSpeechDb();
-    const outcome = await writeSettingsSnapshot(
-      await openSpeechDb(), snapshot, () => false,
-      () => trainingRuntime.isActiveContext(context),
-    );
-    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
-    if (outcome.status !== 'committed') throw new Error('reverseMode was not persisted');
-    publishCommandSettingsSnapshot(snapshot, context);
-  }, undefined, 'training');
+/** Persists reverseMode inside the caller's existing queue slot, then confirms settings memory. */
+export async function persistTrainingReverseMode(
+  value: boolean,
+  context: CommandContext,
+  confirmedTaskState?: {taskList: readonly LearnTask[]; selectedTaskName: string},
+): Promise<void> {
+  assertTrainingCommandOwnership('Training direction persistence', context);
+  const snapshot = confirmedTaskState
+    ? buildSettingsObjectFromMemory(confirmedTaskState.taskList.map(task => ({
+      ...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids],
+    })), confirmedTaskState.selectedTaskName)
+    : buildSettingsObjectFromMemory();
+  snapshot.reverseMode = value;
+  await initSpeechDb();
+  const outcome = await writeSettingsSnapshot(
+    await openSpeechDb(), snapshot, () => false,
+    () => trainingRuntime.isActiveContext(context),
+  );
+  if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+  if (outcome.status !== 'committed') throw new Error('reverseMode was not persisted');
+  publishCommandSettingsSnapshot(snapshot, context);
 }
 
 const CANCELLED_SETTINGS_TRANSACTION_QUERY = 'SELECT * FROM __cancelled_task_cursor_write__';
@@ -680,6 +687,7 @@ export async function readTaskSettingsSnapshot(context: CommandContext) {
   return {
     taskList: cloneTaskList(snapshot.taskList),
     selectedTaskName: snapshot.selectedTaskName as string,
+    reverseMode: snapshot.reverseMode as boolean,
     revision: confirmedTaskSettingsRevision,
     commandGeneration: context.generation,
   };

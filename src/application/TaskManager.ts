@@ -5,6 +5,7 @@ import {LearnTask} from '../helpers/getNextItemUid';
 import {buildTaskItems, ErrorItemsTask, ErrorItemsTaskTopic} from '../tasks/taskBuilder';
 import {TaskSnapshotRepository} from './TaskSnapshotRepository';
 import {registerTaskRecoveryPublisher} from '../db/settings';
+import {resolvePhraseSelection} from './TrainingController';
 import type {MatchedCursorTransition} from './TrainingController';
 
 export type PreparedTaskProjection = Readonly<{
@@ -32,8 +33,8 @@ function freezeProjection(value: PreparedTaskProjection): PreparedTaskProjection
   return Object.freeze({...value, selectedTopics: Object.freeze([...value.selectedTopics]), itemUids: Object.freeze([...value.itemUids])});
 }
 function makeSnapshot(taskList: readonly (LearnTask | ReadonlyLearnTask)[], selectedTaskName: string,
-  revision: number, commandGeneration: number): SharedTaskSnapshot {
-  return Object.freeze({revision, commandGeneration, selectedTaskName,
+  revision: number, commandGeneration: number, reverseMode: boolean): SharedTaskSnapshot {
+  return Object.freeze({revision, commandGeneration, selectedTaskName, reverseMode,
     taskList: Object.freeze(taskList.map(task => Object.freeze({...cloneTask(task),
       selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
     }))),
@@ -44,9 +45,11 @@ function makeSnapshot(taskList: readonly (LearnTask | ReadonlyLearnTask)[], sele
 /** Owns task operations; confirmed values live only in AppContextStore. */
 export class TaskManager {
   constructor(private readonly appContext: AppContextStore, private readonly repository = new TaskSnapshotRepository()) {
-    registerTaskRecoveryPublisher((taskList, selectedTaskName, commandGeneration) => {
-      this.appContext.publishTaskSnapshot({taskList, selectedTaskName,
-        revision: (this.appContext.getTaskSnapshot()?.revision ?? 0) + 1, commandGeneration});
+    registerTaskRecoveryPublisher((taskList, selectedTaskName, commandGeneration, reverseMode) => {
+      const revision = (this.appContext.getTaskSnapshot()?.revision ?? 0) + 1;
+      const candidate = {taskList, selectedTaskName, revision, commandGeneration, reverseMode, phraseUid: null};
+      const selection = resolvePhraseSelection(candidate, reverseMode ? 'reverse' : 'forward');
+      this.appContext.publishTaskSnapshot({...candidate, phraseUid: selection.phraseUid});
     });
   }
   getSnapshot() { return this.appContext.getTaskSnapshot(); }
@@ -64,7 +67,7 @@ export class TaskManager {
     const loaded = await this.repository.read(context);
     this.repository.publish(loaded.taskList, loaded.selectedTaskName, context);
     return this.appContext.publishTaskSnapshot({taskList: loaded.taskList, selectedTaskName: loaded.selectedTaskName,
-      revision: (this.getSnapshot()?.revision ?? 0) + 1, commandGeneration: context.generation});
+      revision: (this.getSnapshot()?.revision ?? 0) + 1, commandGeneration: context.generation, reverseMode: loaded.reverseMode});
   }
 
   prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number; maxFreshItemCount: number}; items: readonly SpItem[]; isReverse: boolean; now: number}): PreparedTaskProjection {
@@ -100,7 +103,7 @@ export class TaskManager {
     const outcome = await this.repository.persist(next, projection.taskName, context);
     if (outcome.status === 'unknown') throw new ApplyPersistenceUnknownError(outcome.error);
     if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
-    const snapshot = makeSnapshot(next, projection.taskName, current.revision + 1, context.generation);
+    const snapshot = makeSnapshot(next, projection.taskName, current.revision + 1, context.generation, current.reverseMode);
     return {status: 'committed', value: snapshot.taskList.find(task => task.name === projection.taskName)!, snapshot};
   }
 

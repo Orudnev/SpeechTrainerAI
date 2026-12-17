@@ -14,7 +14,7 @@ const makeTask = (indf = 0, indr = 1, itemUids = ['u1', 'u2', 'u3']) => ({
 
 function setup(options: {reverse?: boolean; task?: ReturnType<typeof makeTask>} = {}) {
   const state = new AppContextStore();
-  state.publishTaskSnapshot({taskList: [options.task ?? makeTask()], selectedTaskName: 'A', phraseUid: 'u1', revision: 4, commandGeneration: 2});
+  state.publishTaskSnapshot({taskList: [options.task ?? makeTask()], selectedTaskName: 'A', phraseUid: 'u1', reverseMode: options.reverse ?? false, revision: 4, commandGeneration: 2});
   const runtime = {run: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({commandId: 8, generation: 9, command: _name}))} as any;
   const manager = {
     advanceCursor: jest.fn(async (input: any, _context: any) => {
@@ -27,7 +27,7 @@ function setup(options: {reverse?: boolean; task?: ReturnType<typeof makeTask>} 
       return {status: 'committed', value: task, snapshot};
     }),
   } as unknown as TaskManager;
-  const controller = new TrainingController(manager, state, runtime, () => options.reverse ?? false);
+  const controller = new TrainingController(manager, state, runtime);
   return {state, manager, runtime, controller};
 }
 
@@ -87,7 +87,7 @@ describe('TrainingController nextPhrase', () => {
   it('returns no-task when shared task state is not loaded', async () => {
     const state = new AppContextStore();
     const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
-    const controller = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => false);
+    const controller = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)});
     expect(await controller.nextPhrase()).toEqual({status: 'no-task'});
     expect(manager.advanceCursor).not.toHaveBeenCalled();
   });
@@ -186,11 +186,14 @@ describe('TrainingController phrase selection', () => {
   it('resolves a supplied Apply candidate with the current direction', () => {
     const state = stateFor(makeTask(1, 2, ['u1', 'u2', 'u3']));
     const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
-    const forward = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => false);
-    const reverse = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => true);
+    const forward = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)});
+    const reverse = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)});
     const candidate = state.getTaskSnapshot()!;
     expect(forward.resolvePhraseSelectionForCurrentDirection(candidate)).toMatchObject({direction: 'forward', phraseUid: 'u2'});
-    expect(reverse.resolvePhraseSelectionForCurrentDirection(candidate)).toMatchObject({direction: 'reverse', phraseUid: 'u3'});
+    const reverseCandidate = state.publishTaskSnapshot({...candidate,
+      taskList: candidate.taskList.map(task => ({...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]})),
+      reverseMode: true});
+    expect(reverse.resolvePhraseSelectionForCurrentDirection(reverseCandidate)).toMatchObject({direction: 'reverse', phraseUid: 'u3'});
   });
 
   it('distinguishes empty, absent task and invalid cursors', () => {
@@ -224,34 +227,46 @@ describe('TrainingController phrase selection', () => {
     expect(await empty.controller.selectCurrentPhrase()).toMatchObject({status: 'empty', phraseUid: null});
     expect(empty.state.getTaskSnapshot()).toMatchObject({phraseUid: null, revision: 4, commandGeneration: 2});
 
-    const state = stateFor(makeTask());
-    const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
-    const controller = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)}, () => {
-      state.publishTaskSnapshot({taskList: [makeTask(1)], selectedTaskName: 'A', phraseUid: 'u2', revision: 5, commandGeneration: 3});
-      return false;
+    const state = new AppContextStore();
+    state.publishTaskSnapshot({taskList: [makeTask()], selectedTaskName: 'A', phraseUid: 'u1', revision: 4, commandGeneration: 2});
+    const getSnapshot = state.getTaskSnapshot.bind(state);
+    let conflictOnRead = true;
+    jest.spyOn(state, 'getTaskSnapshot').mockImplementation(() => {
+      const current = getSnapshot();
+      if (conflictOnRead) {
+        conflictOnRead = false;
+        state.publishTaskSnapshot({taskList: [makeTask(1)], selectedTaskName: 'A', phraseUid: 'u2', revision: 5, commandGeneration: 3});
+      }
+      return current;
     });
+    const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
+    const controller = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)});
     expect(await controller.selectCurrentPhrase()).toEqual({status: 'conflict', direction: 'forward', phraseUid: null});
     expect(state.getTaskSnapshot()).toMatchObject({revision: 5, commandGeneration: 3, phraseUid: 'u2'});
     expect(manager.advanceCursor).not.toHaveBeenCalled();
   });
 
   it('recovers a revision conflict from the newly published snapshot without retrying recursively', async () => {
-    const state = stateFor(makeTask(0, 1));
+    const state = new AppContextStore();
+    state.publishTaskSnapshot({taskList: [makeTask(0, 1)], selectedTaskName: 'A', phraseUid: 'u1', revision: 4, commandGeneration: 2});
     let changeRevision = true;
+    let conflictArmed = false;
     let retry: Promise<unknown> | undefined;
     const manager = {advanceCursor: jest.fn()} as unknown as TaskManager;
-    const controller = new TrainingController(manager, state,
-      {run: async (_name, execute) => execute({} as any)},
-      () => {
-        if (changeRevision) {
-          changeRevision = false;
-          state.publishTaskSnapshot({taskList: [makeTask(1, 1)], selectedTaskName: 'A', phraseUid: null, revision: 5, commandGeneration: 3});
-        }
-        return false;
-      });
+    const getSnapshot = state.getTaskSnapshot.bind(state);
+    jest.spyOn(state, 'getTaskSnapshot').mockImplementation(() => {
+      const current = getSnapshot();
+      if (changeRevision && conflictArmed) {
+        changeRevision = false;
+        state.publishTaskSnapshot({taskList: [makeTask(1, 1)], selectedTaskName: 'A', phraseUid: null, revision: 5, commandGeneration: 3});
+      }
+      return current;
+    });
+    const controller = new TrainingController(manager, state, {run: async (_name, execute) => execute({} as any)});
     const unsubscribe = subscribeToTrainerTaskRevisionChanges(state, () => {
       retry = controller.selectCurrentPhrase();
     });
+    conflictArmed = true;
 
     expect(await controller.selectCurrentPhrase()).toMatchObject({status: 'conflict'});
     expect(await retry).toMatchObject({status: 'selected', phraseUid: 'u2'});

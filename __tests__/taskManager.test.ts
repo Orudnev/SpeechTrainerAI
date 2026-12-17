@@ -1,6 +1,7 @@
 import {AppContextStore} from '../src/application/AppContext';
 import {TaskManager} from '../src/application/TaskManager';
 import {getTaskTrainingReconciliationDiagnostics, runTaskTrainingCommand} from '../src/db/settings';
+import * as SettingsApi from '../src/db/settings';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
 const seed: LearnTask = {name: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 4, maxFreshItemCount: 2, itemUids: ['one', 'two'], indf: 0, indr: 1};
@@ -18,6 +19,24 @@ function setup() {
 }
 
 describe('TaskManager', () => {
+  it('publishes the recovered direction with the phrase selected by that direction in one snapshot', () => {
+    const register = jest.spyOn(SettingsApi, 'registerTaskRecoveryPublisher');
+    const context = new AppContextStore();
+    context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, phraseUid: 'one', reverseMode: false,
+      revision: 4, commandGeneration: 8});
+    new TaskManager(context, {} as any);
+    const publisher = register.mock.calls[register.mock.calls.length - 1]?.[0];
+    register.mockRestore();
+    expect(publisher).toBeDefined();
+
+    const observed: Array<[boolean, string | null]> = [];
+    context.subscribeTask(snapshot => observed.push([snapshot.reverseMode, snapshot.phraseUid]));
+    publisher!([seed], seed.name, 9, true);
+
+    expect(observed).toEqual([[true, 'two']]);
+    expect(context.getTaskSnapshot()).toMatchObject({reverseMode: true, phraseUid: 'two', revision: 5, commandGeneration: 9});
+  });
+
   it('prepares an isolated projection without publishing and rejects stale projections', async () => {
     const {context, manager} = setup();
     const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 3, maxFreshItemCount: 1},

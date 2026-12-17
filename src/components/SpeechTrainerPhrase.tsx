@@ -41,7 +41,6 @@ import Toolbar from './Toolbar';
 import { Appbar, FAB, Portal, Modal } from 'react-native-paper';
 import { AppContext } from '../../App';
 import {
-  getAppSettingValue,
   loadAppSettingsFromDb,
 } from '../db/settings';
 import {
@@ -94,13 +93,13 @@ export default function SpeechTrainerPhrase() {
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const [ttsInitialized, setTtsInitialized] = useState(false);
-  const reverseMode = getAppSettingValue<boolean>('reverseMode');
+  const [reverseMode, setReverseMode] = useState(() => ctx?.taskState.getTaskSnapshot()?.reverseMode ?? false);
   const trainingEngineId = getAsrEngineId();
   const [showCurrentItem, setShowCurrentItem] = useState(false);
   const [openWordCounter, setOpenWordCounter] = useState(0); // Счетчик для принудительного обновления при открытии слова
   const [counterText,setCounterText] = useState("0/0");
-  const updateCounterText = (task:LearnTask)=>{
-    setCounterText(`${reverseMode?task.indr+1:task.indf+1}/${task.itemUids.length}`);
+  const updateCounterText = (task:LearnTask, directionIsReverse = reverseMode)=>{
+    setCounterText(`${directionIsReverse?task.indr+1:task.indf+1}/${task.itemUids.length}`);
   };
 
   function idleWithoutSelectedPhrase() {
@@ -117,8 +116,9 @@ export default function SpeechTrainerPhrase() {
     if (!ctx) return;
     const result = await ctx.trainingController.selectCurrentPhrase();
     const snapshot = ctx.taskState.getTaskSnapshot();
+    setReverseMode(snapshot?.reverseMode ?? false);
     const task = snapshot?.taskList.find(value => value.name === snapshot.selectedTaskName);
-    if (task) updateCounterText(task as LearnTask);
+    if (task) updateCounterText(task as LearnTask, snapshot!.reverseMode);
 
     const phraseUid = result.status === 'selected' ? snapshot?.phraseUid : null;
     const nextIndex = findTrainerPhraseRowIndex(nextItems, phraseUid ?? null);
@@ -198,9 +198,19 @@ export default function SpeechTrainerPhrase() {
   useEffect(() => {
     if (!ctx) return;
     return subscribeToTrainerPhraseChanges(ctx.taskState, () => trainerActiveRef.current, snapshot => {
+      setReverseMode(snapshot.reverseMode);
+      const directionChanged = snapshot.reverseMode !== reverseMode;
+      if (directionChanged) {
+        setListeningStartedAt(null);
+        setPhase('idle');
+        void commandSessionManagerRef.current?.deactivate();
+        void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR after direction change', err));
+        void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture after direction change', err));
+      }
+      if (!trainerActiveRef.current) return;
       const task = snapshot.taskList.find(value => value.name === snapshot.selectedTaskName);
       if (!task) return;
-      updateCounterText(task as LearnTask);
+      updateCounterText(task as LearnTask, snapshot.reverseMode);
       const nextIndex = findTrainerPhraseRowIndex(itemsRef.current, snapshot.phraseUid);
       if (nextIndex < 0) {
         idleWithoutSelectedPhrase();
@@ -278,7 +288,7 @@ export default function SpeechTrainerPhrase() {
     trainerActiveRef.current = true;
     if (!trainingEngineId.startsWith('vosk-')) void commandSessionManagerRef.current?.deactivate();
     void activateCurrentTaskItem(itemsRef.current);
-  }, [ctx?.currPage, reverseMode, trainingEngineId]);
+  }, [ctx?.currPage, trainingEngineId]);
 
   // ============================================================
   // TTS ready

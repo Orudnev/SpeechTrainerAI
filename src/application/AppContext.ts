@@ -8,6 +8,7 @@ export type ReadonlyLearnTask = Readonly<Omit<LearnTask, 'selectedTopics' | 'ite
 export type SharedTaskSnapshot = Readonly<{
   revision: number;
   commandGeneration: number;
+  reverseMode: boolean;
   taskList: readonly ReadonlyLearnTask[];
   selectedTaskName: string;
   phraseUid: string | null;
@@ -40,12 +41,28 @@ export class AppContextStore {
     return this.publishTaskSnapshot({...current, taskList, phraseUid});
   }
 
-  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid'> & {
-    taskList: readonly LearnTask[]; phraseUid?: string | null;
+  /** Publishes the confirmed direction and its cursor-selected phrase as one transition. */
+  publishTrainingDirection(
+    expectedRevision: number,
+    reverseMode: boolean,
+    phraseUid: string | null,
+  ): SharedTaskSnapshot | null {
+    const current = this.snapshot;
+    if (!current || current.revision !== expectedRevision) return null;
+    if (current.reverseMode === reverseMode && current.phraseUid === phraseUid) return current;
+    const taskList = current.taskList.map(task => ({...task,
+      selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids],
+    }));
+    return this.publishTaskSnapshot({...current, taskList, reverseMode, phraseUid});
+  }
+
+  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode'> & {
+    taskList: readonly LearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
   }): SharedTaskSnapshot {
     const next = Object.freeze({
       revision: input.revision,
       commandGeneration: input.commandGeneration,
+      reverseMode: input.reverseMode ?? this.snapshot?.reverseMode ?? false,
       taskList: Object.freeze(isolate(input.taskList).map(task => Object.freeze({...task,
         selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
       }))),

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import {
     View,
     Text,
@@ -12,13 +12,15 @@ import { Appbar, Button, Switch, TextInput, SegmentedButtons } from 'react-nativ
 import {
     getAppSettingValue,
     loadAppSettingsFromDb,
-    setTrainingReverseMode,
     setAppSettingValue,
 } from '../db/settings';
+import {AppContext} from '../application/AppReactContext';
 import { initSpeechDb } from '../db/speechDb';
 import { synchCloudToLocal, synchLocalToCloud } from '../debug/debugCommands';
 
 export function Settings() {
+    const app = useContext(AppContext);
+    const directionChangeInFlight = useRef(false);
     const screenSize = useWindowDimensions();
     const [hasData, setHasData] = useState(false);
     const [, setSettingsVersion] = useState(0);
@@ -103,10 +105,26 @@ export function Settings() {
                             <Text style={styles.label}>reverseMode</Text>
                             <Switch
                                 value={reverseMode}
+                                disabled={directionChangeInFlight.current}
                                 onValueChange={value => {
-                                    void setTrainingReverseMode(value).then(() => {
+                                    if (directionChangeInFlight.current || !app) return;
+                                    directionChangeInFlight.current = true;
+                                    setSettingsVersion(prev => prev + 1);
+                                    void app.setTrainingDirection.execute(value).then(result => {
+                                        if (result.status === 'persisted-publication-failed') {
+                                            console.warn('Training direction persisted but could not be published', result.error);
+                                            return;
+                                        }
+                                        if (result.status === 'not-ready') {
+                                            console.warn('Training direction cannot change before task state is loaded');
+                                            return;
+                                        }
+                                    }).catch(error => {
+                                        console.warn('Failed to persist training direction', error);
+                                    }).finally(() => {
+                                        directionChangeInFlight.current = false;
                                         setSettingsVersion(prev => prev + 1);
-                                    }).catch(error => console.warn('Failed to persist training direction', error));
+                                    });
                                 }}
                             />
                         </View>

@@ -12,9 +12,9 @@ const projection: PreparedTaskProjection = Object.freeze({baseRevision: 1, taskN
 
 function setup(commit: (context: unknown) => Promise<unknown>, options: {assertActive?: (context: unknown) => void; after?: (snapshot: SharedTaskSnapshot) => void | Promise<void>; onError?: (error: unknown) => void; runtime?: any; reverse?: boolean; candidateTask?: ReturnType<typeof task>} = {}) {
   const app = new AppContextStore();
-  app.publishTaskSnapshot({taskList: [task('A', 'old', 2, 4)], selectedTaskName: 'A', phraseUid: 'old-phrase', revision: 1, commandGeneration: 1});
+  app.publishTaskSnapshot({taskList: [task('A', 'old', 2, 4)], selectedTaskName: 'A', phraseUid: 'old-phrase', reverseMode: options.reverse ?? false, revision: 1, commandGeneration: 1});
   const candidateStore = new AppContextStore();
-  const candidate = candidateStore.publishTaskSnapshot({taskList: [options.candidateTask ?? task('B', ['new-0', 'new-1'])], selectedTaskName: 'B', phraseUid: null, revision: 2, commandGeneration: 2});
+  const candidate = candidateStore.publishTaskSnapshot({taskList: [options.candidateTask ?? task('B', ['new-0', 'new-1'])], selectedTaskName: 'B', phraseUid: null, reverseMode: options.reverse ?? false, revision: 2, commandGeneration: 2});
   const commitProjection = jest.fn(async (context: unknown) => {
     const result = await commit(context) as any;
     return result?.status === 'committed' && !result.snapshot
@@ -27,7 +27,7 @@ function setup(commit: (context: unknown) => Promise<unknown>, options: {assertA
     run: jest.fn(async (_name: string, execute: (ctx: any) => Promise<unknown>) => execute(context)),
     assertActiveContext: jest.fn(options.assertActive ?? (() => undefined)),
   };
-  const trainingController = new TrainingController(manager, app, runtime as any, () => options.reverse ?? false);
+  const trainingController = new TrainingController(manager, app, runtime as any);
   const useCase = new ApplyTaskUseCase(manager, app, trainingController, runtime as any, options.after, options.onError);
   return {app, candidate, context, runtime, trainingController, useCase};
 }
@@ -84,9 +84,11 @@ describe('ApplyTaskUseCase', () => {
     expect((await invalid.useCase.execute(projection)).status).toBe('applied');
     expect(invalid.app.getTaskSnapshot()?.phraseUid).toBeNull();
 
-    const reverse = setup(async () => ({status: 'committed'}), {reverse: true});
+    const reverse = setup(async () => ({status: 'committed'}), {
+      reverse: true, candidateTask: task('B', ['new-0', 'new-1'], 0, 1),
+    });
     expect((await reverse.useCase.execute(projection)).status).toBe('applied');
-    expect(reverse.app.getTaskSnapshot()?.phraseUid).toBe('new-0');
+    expect(reverse.app.getTaskSnapshot()).toMatchObject({reverseMode: true, phraseUid: 'new-1'});
   });
 
   it('consumes unknown persistence inside the real queue without establishing recovery', async () => {

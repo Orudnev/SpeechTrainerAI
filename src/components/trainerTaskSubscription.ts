@@ -34,11 +34,15 @@ export function subscribeToTrainerPhraseChanges(
   isActive: () => boolean,
   onPhraseChanged: (snapshot: SharedTaskSnapshot) => void,
 ): () => void {
-  let previousPhraseUid = taskState.getTaskSnapshot()?.phraseUid ?? null;
+  const initial = taskState.getTaskSnapshot();
+  let previousPhraseUid = initial?.phraseUid ?? null;
+  let previousReverseMode = initial?.reverseMode ?? false;
   return taskState.subscribeTask(snapshot => {
-    if (snapshot.phraseUid === previousPhraseUid) return;
+    const directionChanged = snapshot.reverseMode !== previousReverseMode;
+    if (snapshot.phraseUid === previousPhraseUid && !directionChanged) return;
     previousPhraseUid = snapshot.phraseUid;
-    if (!isActive() || snapshot.phraseUid == null) return;
+    previousReverseMode = snapshot.reverseMode;
+    if (!isActive() && !directionChanged) return;
     onPhraseChanged(snapshot);
   });
 }

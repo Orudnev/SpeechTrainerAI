@@ -19,7 +19,7 @@ function setup(persistMatched: jest.Mock) {
     persist: jest.fn(), persistCursor: jest.fn(), persistMatched, publish: jest.fn(), read: jest.fn(),
   };
   const manager = new TaskManager(app, repository as any);
-  const controller = new TrainingController(manager, app, {run: jest.fn()}, () => false);
+  const controller = new TrainingController(manager, app, {run: jest.fn()});
   const context = {commandId: 5, generation: 2, command: 'matched-training-operation'};
   const runtime = {run: jest.fn(async (_name: string, execute: (ctx: any) => Promise<unknown>, _signal?: unknown, _kind?: unknown) => execute(context))};
   return {app, repository, manager, controller, context, runtime};
@@ -59,7 +59,7 @@ describe('MatchedOperationUseCase', () => {
     const persistMatched = jest.fn(async () => ({status: 'committed' as const}));
     const state = setup(persistMatched);
     state.app.publishTaskSnapshot({taskList: [{...task, indr: 1}], selectedTaskName: task.name,
-      phraseUid: 'phrase-b', revision: 2, commandGeneration: 2});
+      phraseUid: 'phrase-b', reverseMode: true, revision: 2, commandGeneration: 2});
     const useCase = new MatchedOperationUseCase(state.manager, state.controller, state.runtime as any);
     const reverseIntent = {...intent, phraseUid: 'phrase-b', item: {...item, uid: 'phrase-b'}, direction: 'reverse' as const};
     const committed = await useCase.execute(reverseIntent);
@@ -68,7 +68,7 @@ describe('MatchedOperationUseCase', () => {
 
     const before = state.app.getTaskSnapshot();
     state.app.publishTaskSnapshot({taskList: [{...task, indf: 4}], selectedTaskName: task.name,
-      phraseUid: 'phrase-a', revision: 3, commandGeneration: 3});
+      phraseUid: 'phrase-a', reverseMode: false, revision: 3, commandGeneration: 3});
     const invalidBefore = state.app.getTaskSnapshot();
     expect(await useCase.execute(intent)).toMatchObject({status: 'not-committed', reason: 'matched-phrase-is-not-current'});
     expect(state.app.getTaskSnapshot()).toBe(invalidBefore);

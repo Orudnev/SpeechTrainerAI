@@ -4,6 +4,7 @@ import type {TaskManager} from './TaskManager';
 import type {ApplyTaskUseCase} from './ApplyTaskUseCase';
 import type {TrainingController} from './TrainingController';
 import type {MatchedOperationUseCase} from './MatchedOperationUseCase';
+import type {SetTrainingDirectionUseCase} from './SetTrainingDirectionUseCase';
 
 export type TPages = 'main' | 'score' | 'task' | 'settings';
 export type AppContextType = {
@@ -14,6 +15,7 @@ export type AppContextType = {
   applyTask: ApplyTaskUseCase;
   trainingController: TrainingController;
   matchedOperation: MatchedOperationUseCase;
+  setTrainingDirection: SetTrainingDirectionUseCase;
 };
 
 export const AppContext = createContext<AppContextType | null>(null);

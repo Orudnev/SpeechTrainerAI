@@ -16,7 +16,7 @@ import {
   runTaskTrainingCommand,
   saveAppSettingsToDb,
   setAppSettingValue,
-  setTrainingReverseMode,
+  persistTrainingReverseMode,
 } from '../src/db/settings';
 import {
   saveTaskCursorProjectionToDb,
@@ -41,6 +41,11 @@ const task: LearnTask = {
   name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
   itemUids: ['first', 'second'], indf: 0, indr: 0,
 };
+
+function persistReverseModeForTest(value: boolean): Promise<void> {
+  return runTaskTrainingCommand('test-set-training-reverse-mode', context =>
+    persistTrainingReverseMode(value, context), undefined, 'training');
+}
 
 describe('task cursor settings persistence', () => {
   let queries: Query[];
@@ -211,7 +216,7 @@ describe('task cursor settings persistence', () => {
   test('direct reverseMode mutation is rejected and a queued write persists before publication', async () => {
     const previous = getAppSettingValue<boolean>('reverseMode');
     expect(() => setAppSettingValue('reverseMode', !previous)).toThrow('queue-owned state API');
-    const update = setTrainingReverseMode(!previous);
+    const update = persistReverseModeForTest(!previous);
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
     queries[0].success?.(tx, {});
@@ -228,7 +233,7 @@ describe('task cursor settings persistence', () => {
     db.executeSql.mockResolvedValueOnce([{
       rows: {length: 1, item: () => ({settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: previous})})},
     }]);
-    const update = setTrainingReverseMode(!previous);
+    const update = persistReverseModeForTest(!previous);
     await new Promise<void>(resolve => setImmediate(resolve));
     control.reject(new Error('native transaction outcome uncertain'));
     await expect(update).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
@@ -250,7 +255,7 @@ describe('task cursor settings persistence', () => {
         taskList: [{...task}], selectedTaskName: task.name, reverseMode: false, fullAccess: true,
       })})},
     }]);
-    const reverseUpdate = setTrainingReverseMode(true);
+    const reverseUpdate = persistReverseModeForTest(true);
     await new Promise<void>(resolve => setImmediate(resolve));
     control.reject(new Error('native transaction outcome uncertain'));
     await expect(reverseUpdate).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
@@ -262,7 +267,7 @@ describe('task cursor settings persistence', () => {
 
   test('full settings snapshot save is ordered after a pending reverseMode update', async () => {
     const previous = getAppSettingValue<boolean>('reverseMode');
-    const update = setTrainingReverseMode(!previous);
+    const update = persistReverseModeForTest(!previous);
     const genericSave = saveAppSettingsToDb();
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(queries).toHaveLength(1);
@@ -284,7 +289,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('queues fullAccess changes behind reverseMode persistence and includes them in the next snapshot', async () => {
-    const reverseUpdate = setTrainingReverseMode(true);
+    const reverseUpdate = persistReverseModeForTest(true);
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(queries).toHaveLength(1);
 
@@ -317,7 +322,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('queues a different independent setting behind reverseMode persistence', async () => {
-    const reverseUpdate = setTrainingReverseMode(true);
+    const reverseUpdate = persistReverseModeForTest(true);
     await new Promise<void>(resolve => setImmediate(resolve));
     const independentUpdate = setAppSettingValue('asrModelType', 'openai');
     expect(getAppSettingValue<string>('asrModelType')).toBe('vosk');

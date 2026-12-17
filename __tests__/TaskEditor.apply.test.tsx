@@ -69,7 +69,7 @@ function makeTree(
   } as any;
   const runtime = {run: async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 2, command: 'apply'}),
     assertActiveContext: () => undefined};
-  const trainingController = new TrainingController(manager, store, runtime, () => false);
+  const trainingController = new TrainingController(manager, store, runtime);
   const useCase = new ApplyTaskUseCase(manager, store, trainingController, runtime);
   jest.spyOn(useCase, 'execute');
   if (applyResult === 'cancelled') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'cancelled'});
@@ -83,7 +83,7 @@ async function renderReady(result?: Parameters<typeof makeTree>[0], existingStor
   const {store, manager, trainingController, useCase} = makeTree(result, existingStore);
   let tree!: renderer.ReactTestRenderer;
   await act(async () => {
-    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController, matchedOperation: {} as any}}>
+    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController, matchedOperation: {} as any, setTrainingDirection: {} as any}}>
       <TaskEditor />
     </AppContext.Provider>);
     await new Promise<void>(resolve => setImmediate(resolve));

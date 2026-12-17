@@ -5,7 +5,7 @@ import { registerDebugApi } from './src/debug/registerDebugApi';
 import { AsrService } from './src/speech/asr/AsrService';
 import { BottomNavigation, MD3DarkTheme, PaperProvider } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { clearPendingTrainingCommands, getAppSettingValue, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
+import { clearPendingTrainingCommands, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
@@ -13,6 +13,7 @@ import {TaskManager} from './src/application/TaskManager';
 import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
 import {TrainingController} from './src/application/TrainingController';
 import {MatchedOperationUseCase} from './src/application/MatchedOperationUseCase';
+import {SetTrainingDirectionUseCase} from './src/application/SetTrainingDirectionUseCase';
 import {AppContext, TPages} from './src/application/AppReactContext';
 
 export {AppContext};
@@ -40,8 +41,9 @@ export default function App() {
   const taskState = useMemo(() => new AppContextStore(), []);
   const taskManager = useMemo(() => new TaskManager(taskState), [taskState]);
   const trainingController = useMemo(() => new TrainingController(taskManager, taskState,
-    {run: runTaskTrainingCommand}, () => getAppSettingValue<boolean>('reverseMode')),
+    {run: runTaskTrainingCommand}),
     [taskManager, taskState]);
+  const setTrainingDirection = useMemo(() => new SetTrainingDirectionUseCase(taskState), [taskState]);
   const applyTask = useMemo(() => new ApplyTaskUseCase(taskManager, taskState, trainingController),
     [taskManager, taskState, trainingController]);
   const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
@@ -86,7 +88,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection }}>
         <View
           style={{
             flex: 1,

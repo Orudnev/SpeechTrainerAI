@@ -59,4 +59,18 @@ describe('Trainer task snapshot subscription', () => {
     expect(handled).toEqual(['phrase-b', 'phrase-a']);
     unsubscribe();
   });
+
+  it('reacts to a direction transition even when the selected UID is unchanged', () => {
+    const state = new AppContextStore();
+    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-a',
+      reverseMode: false, revision: 4, commandGeneration: 7});
+    const seen: Array<[boolean, string | null]> = [];
+    const unsubscribe = subscribeToTrainerPhraseChanges(state, () => true,
+      snapshot => seen.push([snapshot.reverseMode, snapshot.phraseUid]));
+
+    state.publishTrainingDirection(4, true, 'phrase-a');
+
+    expect(seen).toEqual([[true, 'phrase-a']]);
+    unsubscribe();
+  });
 });

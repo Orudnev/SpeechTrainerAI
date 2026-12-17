@@ -39,6 +39,19 @@ describe('AppContextStore task snapshot', () => {
     expect(seen).toHaveLength(2);
   });
 
+  it('publishes reverseMode and its selected phrase atomically without changing task revision', () => {
+    const store = new AppContextStore();
+    const seen: Array<[boolean, string | null]> = [];
+    store.subscribeTask(snapshot => seen.push([snapshot.reverseMode, snapshot.phraseUid]));
+    store.publishTaskSnapshot({taskList: [{...task, itemUids: ['forward', 'reverse'], indf: 0, indr: 1}],
+      selectedTaskName: 'A', phraseUid: 'forward', reverseMode: false, revision: 8, commandGeneration: 13});
+    seen.length = 0;
+
+    const changed = store.publishTrainingDirection(8, true, 'reverse');
+    expect(changed).toMatchObject({reverseMode: true, phraseUid: 'reverse', revision: 8, commandGeneration: 13});
+    expect(seen).toEqual([[true, 'reverse']]);
+  });
+
   it('rejects phrase publication against an absent or stale revision', () => {
     const store = new AppContextStore();
     expect(store.publishPhraseSelection(1, 'uid-1')).toBeNull();

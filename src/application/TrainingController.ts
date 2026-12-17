@@ -53,19 +53,18 @@ export class TrainingController {
     private readonly taskManager: TaskManager,
     private readonly appContext: AppContextStore,
     private readonly runtime: TrainingRuntime,
-    private readonly isReverse: () => boolean,
   ) {}
 
-  /** Resolves a supplied confirmed candidate using the serialized current direction. */
+  /** Resolves a supplied confirmed candidate using its own published direction. */
   resolvePhraseSelectionForCurrentDirection(snapshot: SharedTaskSnapshot): PhraseSelection {
-    return resolvePhraseSelection(snapshot, this.isReverse() ? 'reverse' : 'forward');
+    return resolvePhraseSelection(snapshot, snapshot.reverseMode ? 'reverse' : 'forward');
   }
 
   /** Resolves the current cursor and publishes its UID without task persistence. */
   selectCurrentPhrase(): Promise<PhraseSelectionResult> {
     return this.runtime.run<PhraseSelectionResult>('training-select-current-phrase', () => {
       const current = this.appContext.getTaskSnapshot();
-      if (!current) return resolvePhraseSelection(null, this.isReverse() ? 'reverse' : 'forward');
+      if (!current) return resolvePhraseSelection(null, 'forward');
       const selection = this.resolvePhraseSelectionForCurrentDirection(current);
       if (selection.status === 'no-task' || selection.status === 'invalid-cursor') return selection;
       const published = current && this.appContext.publishPhraseSelection(current.revision, selection.phraseUid);
@@ -77,6 +76,7 @@ export class TrainingController {
   prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse'): MatchedCursorTransition | null {
     const current = this.appContext.getTaskSnapshot();
     if (!current) return null;
+    if ((direction === 'reverse') !== current.reverseMode) return null;
     const tasks = current.taskList.filter(task => task.name === current.selectedTaskName);
     if (tasks.length !== 1) return null;
     const task = tasks[0];
@@ -112,7 +112,7 @@ export class TrainingController {
       const task = tasks[0];
       if (task.itemUids.length === 0) return {status: 'empty'};
 
-      const direction = this.isReverse() ? 'reverse' : 'forward';
+      const direction = current.reverseMode ? 'reverse' : 'forward';
       const cursorKey = direction === 'reverse' ? 'indr' : 'indf';
       const nextCursor = (task[cursorKey] + 1) % task.itemUids.length;
       const result: TaskResult<unknown> = await this.taskManager.advanceCursor({

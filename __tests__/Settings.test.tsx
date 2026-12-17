@@ -1,6 +1,7 @@
 import React from 'react';
 import TestRenderer, {act} from 'react-test-renderer';
 import {Settings} from '../src/components/Settings';
+import {AppContext} from '../src/application/AppReactContext';
 
 const mockStore: Record<string, any> = {};
 const mockWrites: Array<{
@@ -21,7 +22,10 @@ const mockSetAppSettingValue = jest.fn((name: string, value: unknown) => new Pro
     reject,
   });
 }));
-const mockSetTrainingReverseMode = jest.fn((_value: boolean) => Promise.resolve());
+const mockSetTrainingDirection = jest.fn((_value: boolean) => Promise.resolve({status: 'changed'}));
+const settingsElement = () => <AppContext.Provider value={{setTrainingDirection: {execute: mockSetTrainingDirection}} as any}>
+  <Settings />
+</AppContext.Provider>;
 
 jest.mock('../src/db/settings', () => ({
   getAppSettingValue: (name: string) => mockStore[name],
@@ -33,7 +37,6 @@ jest.mock('../src/db/settings', () => ({
     };
   })),
   setAppSettingValue: (...args: [string, unknown]) => mockSetAppSettingValue(...args),
-  setTrainingReverseMode: (value: boolean) => mockSetTrainingReverseMode(value),
 }));
 
 jest.mock('../src/db/speechDb', () => ({
@@ -67,6 +70,7 @@ describe('Settings text input drafts', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockSetTrainingDirection.mockReset().mockResolvedValue({status: 'changed'});
     mockWrites.length = 0;
     mockResolveLoad = undefined;
     Object.assign(mockStore, {
@@ -80,7 +84,7 @@ describe('Settings text input drafts', () => {
 
   async function renderAfterLoading(): Promise<void> {
     act(() => {
-      renderer = TestRenderer.create(<Settings />);
+      renderer = TestRenderer.create(settingsElement());
     });
     await Promise.resolve();
     expect(mockResolveLoad).toBeDefined();
@@ -165,9 +169,41 @@ describe('Settings text input drafts', () => {
       reverseSwitch.props.onValueChange(true);
       await Promise.resolve();
     });
-    renderer.update(<Settings />);
+    renderer.update(settingsElement());
 
     expect(inputs().map(input => input.props.value)).toContain('local-draft');
     expect(inputs().map(input => input.props.value)).toContain('https://loaded.example/source.json');
+  });
+
+  test('switches direction through the use case and reflects only its confirmed setting', async () => {
+    await renderAfterLoading();
+    mockSetTrainingDirection.mockImplementation(async (value: boolean) => {
+      mockStore.reverseMode = value;
+      return {status: 'changed'};
+    });
+    const directionSwitch = renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch');
+    expect(directionSwitch.props.value).toBe(false);
+    await act(async () => {
+      directionSwitch.props.onValueChange(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockSetTrainingDirection).toHaveBeenCalledWith(true);
+    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(true);
+  });
+
+  test('keeps the confirmed direction visible when its persistence command fails', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await renderAfterLoading();
+    mockSetTrainingDirection.mockRejectedValueOnce(new Error('write failed'));
+    const directionSwitch = renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch');
+    await act(async () => {
+      directionSwitch.props.onValueChange(true);
+      await Promise.resolve();
+    });
+    expect(mockStore.reverseMode).toBe(false);
+    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
+    expect(warn).toHaveBeenCalledWith('Failed to persist training direction', expect.any(Error));
+    warn.mockRestore();
   });
 });
