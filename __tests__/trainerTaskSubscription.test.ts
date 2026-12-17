@@ -1,7 +1,7 @@
 import {AppContextStore} from '../src/application/AppContext';
 import {jest} from '@jest/globals';
 import {canStartTrainerSpeech, findTrainerPhraseRowIndex, hasSelectedTrainerPhrase,
-  subscribeToTrainerPhraseChanges, subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
+  captureTrainerActivationGuard, subscribeToTrainerPhraseChanges, subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
 const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 2,
   maxFreshItemCount: 1, itemUids: ['phrase-a', 'phrase-b', 'phrase-c'], indf: 0, indr: 0};
@@ -17,8 +17,23 @@ describe('Trainer task snapshot subscription', () => {
     expect(hasSelectedTrainerPhrase(items, 1)).toBe(true);
     expect(canStartTrainerSpeech(true, false, true)).toBe(false);
     expect(canStartTrainerSpeech(true, true, true)).toBe(true);
+    expect(canStartTrainerSpeech(true, true, true, false)).toBe(false);
     expect(canStartTrainerSpeech(false, true, true)).toBe(false);
     expect(canStartTrainerSpeech(true, true, false)).toBe(false);
+  });
+
+  it('keeps callbacks from an old activation stale after the page becomes active again', () => {
+    let active = true;
+    let lifecycle = 4;
+    const isCurrentActivation = captureTrainerActivationGuard(() => active, () => lifecycle);
+    expect(isCurrentActivation()).toBe(true);
+
+    active = false;
+    lifecycle += 1;
+    active = true;
+    lifecycle += 1;
+
+    expect(isCurrentActivation()).toBe(false);
   });
 
   it('reactivates only for a new task revision, so phrase-only publication cannot loop', () => {

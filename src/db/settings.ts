@@ -474,13 +474,17 @@ export async function loadAppSettingsFromDb() {
   });
 }
 
-export async function saveAppSettingsToDb() {
+export async function saveAppSettingsToDb(beforeCommandRelease?: () => void) {
   await runTaskTrainingCommand('save-app-settings', async context => {
-    await initSpeechDb();
-    const db = await openSpeechDb();
-    const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(), () => false, () => trainingRuntime.isActiveContext(context));
-    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
-    if (outcome.status === 'not-committed') throw new Error('Settings snapshot was not committed');
+    try {
+      await initSpeechDb();
+      const db = await openSpeechDb();
+      const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(), () => false, () => trainingRuntime.isActiveContext(context));
+      if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+      if (outcome.status === 'not-committed') throw new Error('Settings snapshot was not committed');
+    } finally {
+      beforeCommandRelease?.();
+    }
   });
 }
 

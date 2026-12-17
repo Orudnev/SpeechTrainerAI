@@ -11,8 +11,22 @@ export function hasSelectedTrainerPhrase<T extends {uid: string}>(items: readonl
 }
 
 /** Shared gate used immediately before the Trainer loop can schedule TTS/ASR work. */
-export function canStartTrainerSpeech(ttsReady: boolean, hasSelectedPhrase: boolean, trainerActive: boolean): boolean {
-  return ttsReady && hasSelectedPhrase && trainerActive;
+export function canStartTrainerSpeech(
+  ttsReady: boolean,
+  hasSelectedPhrase: boolean,
+  trainerActive: boolean,
+  activationReady = true,
+): boolean {
+  return ttsReady && hasSelectedPhrase && trainerActive && activationReady;
+}
+
+/** Captures one mounted Trainer activation so old async work stays stale after a quick return. */
+export function captureTrainerActivationGuard(
+  isActive: () => boolean,
+  getLifecycle: () => number,
+): () => boolean {
+  const lifecycle = getLifecycle();
+  return () => isActive() && getLifecycle() === lifecycle;
 }
 
 /** Retriggers activation only for a new confirmed task revision, not phrase-only publication. */

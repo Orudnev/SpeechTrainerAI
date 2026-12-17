@@ -71,18 +71,20 @@ export default function App() {
       return;
     }
 
-    if (nextPage === 'task') {
+    let pendingTrainingCommandsCleared = false;
+    const clearTrainingCommands = () => {
       clearPendingTrainingCommands();
-    }
-
+      pendingTrainingCommandsCleared = true;
+    };
     if (currPage === 'settings') {
       try {
-        await saveAppSettingsToDb();
+        await saveAppSettingsToDb(nextPage === 'task' ? clearTrainingCommands : undefined);
       } catch (err) {
         console.warn('Failed to save app settings', err);
       }
     }
 
+    if (nextPage === 'task' && !pendingTrainingCommandsCleared) clearTrainingCommands();
     setCurrPage(nextPage);
   }
 

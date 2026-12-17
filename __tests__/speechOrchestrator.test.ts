@@ -13,6 +13,7 @@ jest.mock('../src/speech/tts/TtsCoordinator', () => ({
 import {AsrService} from '../src/speech/asr/AsrService';
 import {TtsCoordinator} from '../src/speech/tts/TtsCoordinator';
 import {speakAndListen} from '../src/speech/flow/speechOrchestrator';
+import {captureTrainerActivationGuard} from '../src/components/trainerTaskSubscription';
 
 describe('speakAndListen', () => {
   beforeEach(() => {
@@ -34,16 +35,24 @@ describe('speakAndListen', () => {
     expect(identity).toEqual({engineId: 'vosk-ru', sessionId: 'training-1', sessionRole: 'training'});
   });
 
-  test('does not restart Training ASR if the page is cleaned up during TTS', async () => {
+  test('does not restart Training ASR if TTS finishes after the Trainer activation has ended', async () => {
     let resolveSpeech!: () => void;
+    let markSpeechStarted!: () => void;
+    const speechStarted = new Promise<void>(resolve => { markSpeechStarted = resolve; });
     (TtsCoordinator.speakAndWait as jest.Mock).mockImplementationOnce(() => new Promise<void>(resolve => {
       resolveSpeech = resolve;
+      markSpeechStarted();
     }));
     let trainerActive = true;
-    const speaking = speakAndListen('Текущий вопрос', 'vosk-ru', () => !trainerActive);
+    let lifecycle = 1;
+    const isCurrentActivation = captureTrainerActivationGuard(() => trainerActive, () => lifecycle);
+    const speaking = speakAndListen('Текущий вопрос', 'vosk-ru', () => !isCurrentActivation());
 
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await speechStarted;
     trainerActive = false;
+    lifecycle += 1;
+    trainerActive = true;
+    lifecycle += 1;
     resolveSpeech();
 
     await expect(speaking).resolves.toBeNull();

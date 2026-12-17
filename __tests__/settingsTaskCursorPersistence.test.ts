@@ -10,6 +10,7 @@ jest.mock('../src/db/speechDb', () => {
 import {
   applyAppSettingsPayload,
   commitTaskSettingsProjection,
+  clearPendingTrainingCommands,
   getConfirmedTaskSettingsSnapshot,
   getAppSettingValue,
   publishTaskSettings,
@@ -286,6 +287,35 @@ describe('task cursor settings persistence', () => {
     queries[3].success?.(tx, {});
     control.resolve();
     await genericSave;
+  });
+
+  test('clears waiting training work inside the settings command before its FIFO slot is released', async () => {
+    let releaseBlocker!: () => void;
+    const events: string[] = [];
+    const blocker = runTaskTrainingCommand('active-application', () => new Promise<void>(resolve => {
+      releaseBlocker = resolve;
+    }));
+    const saving = saveAppSettingsToDb(() => {
+      events.push('clear-training');
+      expect(clearPendingTrainingCommands()).toBe(1);
+    });
+    const waitingTraining = runTaskTrainingCommand('waiting-training', () => {
+      events.push('training-ran');
+    }, undefined, 'training').catch(error => error);
+
+    releaseBlocker();
+    await blocker;
+    await flushAsyncQueueMicrotasks();
+    expect(queries).toHaveLength(1);
+    expect(events).toEqual([]);
+
+    queries[0].success?.(tx, {});
+    expect(queries).toHaveLength(2);
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await saving;
+    await expect(waitingTraining).resolves.toMatchObject({name: 'TrainingCommandClearedError'});
+    expect(events).toEqual(['clear-training']);
   });
 
   test('queues fullAccess changes behind reverseMode persistence and includes them in the next snapshot', async () => {

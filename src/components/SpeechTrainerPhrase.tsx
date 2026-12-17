@@ -52,8 +52,9 @@ import SvgTest from './SvgTest';
 import { SvgButton } from './SvgButton';
 import { GradientPanel } from './GradientPanel';
 import { canStartTrainerSpeech, findTrainerPhraseRowIndex, hasSelectedTrainerPhrase, subscribeToTrainerPhraseChanges,
-  subscribeToTrainerTaskRevisionChanges } from './trainerTaskSubscription';
+  subscribeToTrainerTaskRevisionChanges, captureTrainerActivationGuard as captureTrainerActivationGuardImpl } from './trainerTaskSubscription';
 import { runMatchedTrainerContinuation } from './matchedTrainerContinuation';
+import { runTrainerSpeechStep } from './trainerSpeechStep';
 /**
  * Variant statistics (UI only)
  */
@@ -92,6 +93,7 @@ export default function SpeechTrainerPhrase() {
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('idle');
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  const trainerSelectionReadyRef = useRef(false);
   const [ttsInitialized, setTtsInitialized] = useState(false);
   const [reverseMode, setReverseMode] = useState(() => ctx?.taskState.getTaskSnapshot()?.reverseMode ?? false);
   const trainingEngineId = getAsrEngineId();
@@ -103,6 +105,7 @@ export default function SpeechTrainerPhrase() {
   };
 
   function idleWithoutSelectedPhrase() {
+    trainerSelectionReadyRef.current = false;
     setPhraseIndex(-1);
     setListeningStartedAt(null);
     setPhase('idle');
@@ -112,9 +115,22 @@ export default function SpeechTrainerPhrase() {
     void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture without selected phrase', err));
   }
   
+  function captureTrainerActivationGuard() {
+    return captureTrainerActivationGuardImpl(
+      () => trainerActiveRef.current,
+      () => trainerLifecycleGenerationRef.current,
+    );
+  }
+
   async function activateCurrentTaskItem(nextItems: SpItem[]) {
-    if (!ctx) return;
+    const isCurrentActivation = captureTrainerActivationGuard();
+    if (!ctx || !isCurrentActivation()) return;
+    trainerSelectionReadyRef.current = false;
+    setPhraseIndex(-1);
+    setListeningStartedAt(null);
+    setPhase('idle');
     const result = await ctx.trainingController.selectCurrentPhrase();
+    if (!isCurrentActivation()) return;
     const snapshot = ctx.taskState.getTaskSnapshot();
     setReverseMode(snapshot?.reverseMode ?? false);
     const task = snapshot?.taskList.find(value => value.name === snapshot.selectedTaskName);
@@ -127,6 +143,7 @@ export default function SpeechTrainerPhrase() {
       idleWithoutSelectedPhrase();
       return;
     }
+    trainerSelectionReadyRef.current = true;
     setPhraseIndex(nextIndex);
   }
   
@@ -155,10 +172,14 @@ export default function SpeechTrainerPhrase() {
   const compareEngineRef = useRef<SpeechCompareEngine>(new SpeechCompareEngine(''));
 
   // [CM_XA_01] [CS_XA_01] Проверяет Training Vosk identity перед запуском Command ASR.
-  async function ensureCommandSession(trainingSession: Awaited<ReturnType<typeof AsrService.startSession>>) {
-    if (!trainingSession || !trainerActiveRef.current || !trainingSession.engineId.startsWith('vosk-')) return;
+  async function ensureCommandSession(
+    trainingSession: Awaited<ReturnType<typeof AsrService.startSession>>,
+    isCancelled: () => boolean = () => !trainerActiveRef.current,
+  ) {
+    if (!trainingSession || isCancelled() || !trainingSession.engineId.startsWith('vosk-')) return;
     if (trainingSession.engineId !== getAsrEngineId()
         || !AsrService.isActiveSession(trainingSession.engineId, trainingSession.sessionId, 'training')) return;
+    if (isCancelled()) return;
     await commandSessionManagerRef.current?.activate();
   }
 
@@ -279,6 +300,10 @@ export default function SpeechTrainerPhrase() {
       void commandSessionManagerRef.current?.deactivate();
       if (ctx?.currPage !== 'main') {
         trainerActiveRef.current = false;
+        trainerSelectionReadyRef.current = false;
+        setPhraseIndex(-1);
+        setListeningStartedAt(null);
+        setPhase('idle');
       }
       void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR outside trainer', err));
       void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture outside trainer', err));
@@ -286,6 +311,7 @@ export default function SpeechTrainerPhrase() {
     }
 
     trainerActiveRef.current = true;
+    trainerSelectionReadyRef.current = false;
     if (!trainingEngineId.startsWith('vosk-')) void commandSessionManagerRef.current?.deactivate();
     void activateCurrentTaskItem(itemsRef.current);
   }, [ctx?.currPage, trainingEngineId]);
@@ -415,32 +441,34 @@ export default function SpeechTrainerPhrase() {
   // Trainer loop
   // ============================================================
   useEffect(() => {
-    if (!canStartTrainerSpeech(ttsInitialized, hasSelectedPhrase, ctx?.currPage === 'main')) {
+    if (!canStartTrainerSpeech(ttsInitialized, hasSelectedPhrase, ctx?.currPage === 'main', trainerSelectionReadyRef.current)) {
       if (!hasSelectedPhrase && ctx?.currPage === 'main') setPhase('idle');
       return;
     }
 
     let cancelled = false;
-    const timerId = setTimeout(runStep, 300);
-
-    async function runStep() {
-      if (cancelled) return;
-      try {
-        setPhase('speaking');
-        const trainingSession = await speakAndListen(currentQuestion, getAsrEngineId(), () => cancelled || !trainerActiveRef.current);
-        if (cancelled) {
+    const isCurrentTrainerActivation = captureTrainerActivationGuard();
+    const isCancelled = () => cancelled || !isCurrentTrainerActivation();
+    const timerId = setTimeout(() => {
+      void runTrainerSpeechStep({
+        question: currentQuestion,
+        engineId: getAsrEngineId(),
+        isCancelled,
+        speakAndListen,
+        ensureCommandSession,
+        onSpeaking: () => setPhase('speaking'),
+        onListening: startedAt => {
+          setListeningStartedAt(startedAt);
+          setPhase('listening');
+        },
+        onError: error => {
+          console.warn('Failed to run speak/listen step', error);
+          setListeningStartedAt(null);
           setPhase('idle');
-          return;
-        }
-        void ensureCommandSession(trainingSession).catch(err => console.warn('Failed to start Command ASR', err));
-        setListeningStartedAt(Date.now());
-        setPhase('listening');
-      } catch (e) {
-        console.warn('Failed to run speak/listen step', e);
-        setListeningStartedAt(null);
-        setPhase('idle');
-      }
-    }
+        },
+        onCommandSessionError: error => console.warn('Failed to start Command ASR', error),
+      });
+    }, 300);
 
     return () => {
       cancelled = true;
@@ -476,6 +504,8 @@ export default function SpeechTrainerPhrase() {
     matchedEvent: ComparisonInput | null = null,
     capturedPhraseUid: string | null = rawItem?.uid ?? null,
   ) {
+    const isCurrentTrainerActivation = captureTrainerActivationGuard();
+    if (!isCurrentTrainerActivation()) return;
     const matchedItem = rawItem;
     console.log('[PhraseMatch] handleMatched called', {
       uid: matchedItem?.uid,
@@ -497,6 +527,7 @@ export default function SpeechTrainerPhrase() {
     try {
       setPhase('speaking');
       await AsrService.stopSession();
+      if (!isCurrentTrainerActivation()) return;
       console.log('[PhraseMatch] Submitting matched intent', { uid: matchedItem.uid });
 
       const intent = createMatchedIntent({
@@ -511,7 +542,7 @@ export default function SpeechTrainerPhrase() {
       const result = await runMatchedTrainerContinuation(
         () => ctx?.matchedOperation.execute(intent),
         operationResult => operationResult.status === 'committed',
-        () => trainerActiveRef.current,
+        isCurrentTrainerActivation,
         async result => {
           if (result.status !== 'committed') return;
       const updatedItems = itemsRef.current.map(it =>
@@ -542,17 +573,18 @@ export default function SpeechTrainerPhrase() {
       }
 
       console.log('[PhraseMatch] Moving to next phrase', { nextIndex });
-      if (!trainerActiveRef.current) return;
+      if (!isCurrentTrainerActivation()) return;
       setPhraseIndex(nextIndex);
       if (!resetStreakOnError) {
         console.log('✅ Phrase complete!');
         console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
-        if (!trainerActiveRef.current) return;
+        if (!isCurrentTrainerActivation()) return;
         await TtsCoordinator.speakAndWait('Correct!');
         console.log('[PhraseMatch] Confirmation TTS finished');
       }
         },
       );
+      if (!isCurrentTrainerActivation()) return;
       if (!result || result.status !== 'committed') {
         setPhase('idle');
         if (result?.status === 'not-committed') console.warn('Matched operation was not committed', result.reason);
@@ -614,15 +646,24 @@ export default function SpeechTrainerPhrase() {
     if (phase !== 'idle' || !rawItem || !trainerActiveRef.current) {
       return;
     }
+    const isCurrentTrainerActivation = captureTrainerActivationGuard();
 
     try {
       setPhase('listening');
       await AsrService.stopSession();
+      if (!isCurrentTrainerActivation()) return;
       const trainingSession = await AsrService.startSession({ engineId: getAsrEngineId() });
-      void ensureCommandSession(trainingSession).catch(err => console.warn('Failed to start Command ASR', err));
+      if (!isCurrentTrainerActivation()) {
+        if (trainingSession) {
+          await AsrService.stopSession(trainingSession.engineId, trainingSession.sessionId, 'training');
+        }
+        return;
+      }
+      void ensureCommandSession(trainingSession, isCurrentTrainerActivation)
+        .catch(err => console.warn('Failed to start Command ASR', err));
       setListeningStartedAt(Date.now());
     } catch (e) {
-      setPhase('idle');
+      if (isCurrentTrainerActivation()) setPhase('idle');
       console.warn('Failed to start ASR session manually', e);
     }
   }
@@ -694,8 +735,9 @@ export default function SpeechTrainerPhrase() {
           suffixText={compareSnapshot.asrResult}
           statusText={compareSnapshot.status}
           onPress={async () => { 
-            if(currentItem){
-              await speakAndListen(currentItem?.a, getAsrEngineId(), () => !trainerActiveRef.current);
+            const isCurrentTrainerActivation = captureTrainerActivationGuard();
+            if(currentItem && isCurrentTrainerActivation()){
+              await speakAndListen(currentItem.a, getAsrEngineId(), () => !isCurrentTrainerActivation());
             }
           }}
           />
@@ -727,7 +769,8 @@ export default function SpeechTrainerPhrase() {
         }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
           if (!rawItem || !currentWord || !trainerActiveRef.current) return;
-          await speakAndListen(currentWord, getAsrEngineId(), () => !trainerActiveRef.current);
+          const isCurrentTrainerActivation = captureTrainerActivationGuard();
+          await speakAndListen(currentWord, getAsrEngineId(), () => !isCurrentTrainerActivation());
         }} width={isLandscape ? 120 : 150} />
       </View>
     </View>
