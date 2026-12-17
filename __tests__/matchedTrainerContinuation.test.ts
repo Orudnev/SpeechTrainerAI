@@ -49,20 +49,59 @@ describe('matched Trainer continuation boundary', () => {
     let active = true;
     let lifecycle = 8;
     const isCurrentActivation = captureTrainerActivationGuard(() => active, () => lifecycle);
-    const trainerEffects = [jest.fn(), jest.fn(), jest.fn()];
+    let resolveOperation!: (result: Result) => void;
+    let markExecuteStarted!: () => void;
+    const executeStarted = new Promise<void>(resolve => { markExecuteStarted = resolve; });
+    const operationFinished = new Promise<Result>(resolve => { resolveOperation = resolve; });
+    const execute = jest.fn(() => {
+      markExecuteStarted();
+      return operationFinished;
+    });
+    const isCommitted = jest.fn((result: Result) => result.status === 'committed');
+    const continuation = jest.fn();
 
+    // Begin the matched operation under activation 8 and wait until execute is blocked on its deferred promise.
+    const handling = runMatchedTrainerContinuation(
+      execute,
+      isCommitted,
+      isCurrentActivation,
+      continuation,
+    );
+    await executeStarted;
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // The matched operation remains pending across navigation away and reactivation.
     active = false;
     lifecycle += 1;
     active = true;
     lifecycle += 1;
+    expect(isCurrentActivation()).toBe(false);
+
+    // Resolve the old activation's operation only after activation 10 is active.
+    resolveOperation({status: 'committed'});
+    const result = await handling;
+
+    expect(result).toEqual({status: 'committed'});
+    expect(isCommitted).toHaveBeenCalledWith({status: 'committed'});
+    expect(active).toBe(true);
+    expect(continuation).not.toHaveBeenCalled();
+  });
+
+  it('runs a committed continuation once when operation starts and finishes in the same activation', async () => {
+    let active = true;
+    let lifecycle = 21;
+    const isCurrentActivation = captureTrainerActivationGuard(() => active, () => lifecycle);
+    const continuation = jest.fn();
     const result = await runMatchedTrainerContinuation(
       async () => ({status: 'committed' as const}),
       value => value.status === 'committed',
       isCurrentActivation,
-      async () => { trainerEffects.forEach(effect => effect()); },
+      continuation,
     );
 
     expect(result).toEqual({status: 'committed'});
-    expect(trainerEffects.every(effect => effect.mock.calls.length === 0)).toBe(true);
+    expect(continuation).toHaveBeenCalledTimes(1);
+    expect(active).toBe(true);
+    expect(lifecycle).toBe(21);
   });
 });
