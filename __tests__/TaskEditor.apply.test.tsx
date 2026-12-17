@@ -4,6 +4,7 @@ import renderer, {act} from 'react-test-renderer';
 import {AppContext} from '../src/application/AppReactContext';
 import {AppContextStore} from '../src/application/AppContext';
 import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
+import {SetTrainingDirectionUseCase} from '../src/application/SetTrainingDirectionUseCase';
 import {TrainingController} from '../src/application/TrainingController';
 import {TaskEditor} from '../src/components/TaskEditor';
 import {LearnTask} from '../src/helpers/getNextItemUid';
@@ -11,6 +12,16 @@ import {LearnTask} from '../src/helpers/getNextItemUid';
 const mockInitialTask: LearnTask = {name: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 4,
   maxFreshItemCount: 2, itemUids: ['phrase-1'], indf: 2, indr: 3};
 const mockPhrases = [{uid: 'phrase-1', topic: 'topic-a', q: 'question', a: 'answer'}];
+let mockPhraseRows = mockPhrases;
+function directionalPhrases() {
+  const now = Date.now();
+  return [
+    {uid: 'forward-only', topic: 'topic-a', q: 'forward question', a: 'forward answer', cntf: 1, correctf: 0,
+      intf: 300_000, tsf: now - 600_000, cntr: 1, correctr: 0, intr: 300_000, tsr: now},
+    {uid: 'reverse-only', topic: 'topic-a', q: 'reverse question', a: 'reverse answer', cntf: 1, correctf: 0,
+      intf: 300_000, tsf: now, cntr: 1, correctr: 0, intr: 300_000, tsr: now - 600_000},
+  ];
+}
 
 jest.mock('react-native-paper', () => {
   const ReactModule = require('react');
@@ -42,8 +53,10 @@ jest.mock('../src/db/settings', () => ({
 jest.mock('../src/db/speechDb', () => ({
   MSS: jest.fn(() => 0),
   initSpeechDb: jest.fn(async () => undefined),
-  loadAllPhrases: jest.fn(async () => mockPhrases),
-  openSpeechDb: jest.fn(async () => ({executeSql: jest.fn(async () => [{rows: {length: 1, item: () => ({topic: 'topic-a'})}}])})),
+  loadAllPhrases: jest.fn(async () => mockPhraseRows),
+  openSpeechDb: jest.fn(async () => ({executeSql: jest.fn(async () => [{rows: {
+    length: 2, item: (index: number) => ({topic: index === 0 ? 'topic-a' : 'topic-b'}),
+  }}])})),
 }));
 
 function makeTree(
@@ -51,18 +64,24 @@ function makeTree(
   existingStore?: AppContextStore,
 ) {
   const store = existingStore ?? new AppContextStore();
-  if (!existingStore) store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', revision: 1, commandGeneration: 1});
+  if (!existingStore) store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', reverseMode: false, revision: 1, commandGeneration: 1});
   const projection = {baseRevision: 1, taskName: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 5,
     maxFreshItemCount: 2, itemUids: ['phrase-1']};
   const manager = {
     getSnapshot: () => store.getTaskSnapshot(),
-    prepareProjection: jest.fn(() => ({...projection, baseRevision: store.getTaskSnapshot()?.revision ?? 1})),
-    commitProjection: jest.fn(async () => {
+    prepareProjection: jest.fn(() => {
+      const reverseMode = store.getTaskSnapshot()?.reverseMode ?? false;
+      const directional = mockPhraseRows.some(item => item.uid === 'forward-only' || item.uid === 'reverse-only');
+      return {...projection, itemUids: directional ? [reverseMode ? 'reverse-only' : 'forward-only'] : projection.itemUids,
+        reverseMode, baseRevision: store.getTaskSnapshot()?.revision ?? 1};
+    }),
+    commitProjection: jest.fn(async (preparedProjection: any) => {
       if (applyResult === 'unknown') return {status: 'unknown', error: new Error('unknown')};
       if (applyResult === 'not-committed') return {status: 'not-committed', reason: 'rollback'};
-      const tasks = [{...mockInitialTask, plannedDayItemCount: 5, itemUids: ['phrase-1'], indf: 0, indr: 0}];
+      const tasks = [{...mockInitialTask, plannedDayItemCount: 5, itemUids: [...preparedProjection.itemUids], indf: 0, indr: 0}];
       const candidateStore = new AppContextStore();
       const candidate = candidateStore.publishTaskSnapshot({taskList: tasks, selectedTaskName: 'Default Task', phraseUid: null,
+        reverseMode: store.getTaskSnapshot()?.reverseMode ?? false,
         revision: (store.getTaskSnapshot()?.revision ?? 1) + 1, commandGeneration: (store.getTaskSnapshot()?.commandGeneration ?? 1) + 1});
       return {status: 'committed', value: candidate.taskList[0], snapshot: candidate};
     }),
@@ -108,8 +127,14 @@ async function waitForSignal(signal: Promise<void>) {
   await act(async () => { await signal; });
 }
 
+function directionUseCase(store: AppContextStore) {
+  return new SetTrainingDirectionUseCase(store,
+    {run: async (_name, execute) => execute({commandId: 99, generation: 99, command: 'test-direction'} as any)},
+    async () => undefined);
+}
+
 describe('TaskEditor Apply migration', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => { jest.clearAllMocks(); mockPhraseRows = mockPhrases; });
 
   it('uses ApplyTaskUseCase, publishes the returned snapshot once, refreshes preview and clears dirty state', async () => {
     const {tree, store, manager, useCase} = await renderReady('applied');
@@ -128,6 +153,36 @@ describe('TaskEditor Apply migration', () => {
     expect(manager.prepareProjection.mock.results.map(result => result.value.baseRevision)).toEqual([1, 2]);
     expect(store.getTaskSnapshot()?.revision).toBe(3);
     expect(notifications).toEqual([2, 3]);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it.each([
+    [false, true, 'forward-only', 'reverse-only'],
+    [true, false, 'reverse-only', 'forward-only'],
+  ])('refreshes an open %s TaskEditor preview when confirmed direction changes to %s and preserves its draft', async (
+    initialReverse, nextReverse, initialUid, nextUid,
+  ) => {
+    mockPhraseRows = directionalPhrases();
+    const store = new AppContextStore();
+    store.publishTaskSnapshot({taskList: [{...mockInitialTask, itemUids: ['forward-only', 'reverse-only']}],
+      selectedTaskName: 'Default Task', phraseUid: initialReverse ? 'reverse-only' : 'forward-only',
+      reverseMode: initialReverse, revision: 1, commandGeneration: 1});
+    const {tree} = await renderReady(undefined, store);
+
+    expect(tree.root.findAllByProps({children: initialUid}).length).toBeGreaterThan(0);
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-b'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'chip-topic-b'}).props.accessibilityState.selected).toBe(true);
+
+    await act(async () => { await directionUseCase(store).execute(nextReverse); });
+
+    expect(tree.root.findAllByProps({children: nextUid}).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({children: initialUid})).toHaveLength(0);
+    expect(tree.root.findByProps({testID: 'chip-topic-b'}).props.accessibilityState.selected).toBe(true);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((tree.root.findByProps({testID: 'button-Apply'}).props as any).disabled).toBe(true);
+    expect(tree.root.findAllByProps({children: nextUid}).length).toBeGreaterThan(0);
+    expect(store.getTaskSnapshot()?.reverseMode).toBe(nextReverse);
     await act(async () => { tree.unmount(); });
   });
 

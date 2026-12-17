@@ -297,7 +297,13 @@ export function TaskEditor() {
     appContext && applyPublicationFailedStores.has(appContext.taskState),
   ));
   const [draftStale, setDraftStale] = useState(false);
-  const [isReverse, setIsReverse] = useState(false);
+  const [isReverse, setIsReverse] = useState(() => appContext?.taskState.getTaskSnapshot()?.reverseMode ?? false);
+  const hasDataRef = useRef(hasData);
+  const allItemsRef = useRef(allItems);
+  const isReverseRef = useRef(isReverse);
+  hasDataRef.current = hasData;
+  allItemsRef.current = allItems;
+  isReverseRef.current = isReverse;
   const draftBaseRevisionRef = useRef<number | null>(null);
   const applyingRef = useRef(false);
   const taskListRef = useRef<LearnTask[]>([]);
@@ -307,12 +313,29 @@ export function TaskEditor() {
 
   useEffect(() => {
     if (!appContext) return;
+    let previousDirection = appContext.taskState.getTaskSnapshot()?.reverseMode ?? false;
     return appContext.taskState.subscribeTask(snapshot => {
       const baseRevision = draftBaseRevisionRef.current;
       if (baseRevision !== null && snapshot.revision !== baseRevision && !applyingRef.current) {
         setDraftStale(true);
         setApplyError('Task state changed while this draft was open. Reload before applying it.');
       }
+      if (snapshot.reverseMode === previousDirection) return;
+      previousDirection = snapshot.reverseMode;
+      isReverseRef.current = snapshot.reverseMode;
+      setIsReverse(snapshot.reverseMode);
+      if (!hasDataRef.current) return;
+
+      const recalculated = calculateTaskEditorTableData(
+        allItemsRef.current,
+        taskListRef.current,
+        selectedTaskNameRef.current,
+        plannedDayItemCountInputRef.current,
+        maxFreshItemCountInputRef.current,
+        snapshot.reverseMode,
+        Date.now(),
+      );
+      applyLocalTaskState(recalculated.taskList, recalculated.tableData);
     });
   }, [appContext?.taskState]);
 
@@ -368,7 +391,7 @@ export function TaskEditor() {
       nextSelectedTaskName,
       nextPlannedDayItemCountInput,
       nextMaxFreshItemCountInput,
-      isReverse,
+      isReverseRef.current,
       Date.now(),
     );
 
@@ -378,10 +401,10 @@ export function TaskEditor() {
 
   useEffect(() => {
     async function load() {
-      const baseRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
+      const baseSnapshot = appContext?.taskState.getTaskSnapshot() ?? null;
+      const baseRevision = baseSnapshot?.revision ?? null;
       await initSpeechDb();
       const loadedSettings = await loadTaskEditorSettingsFromAppSettings();
-      const loadedReverseMode = getAppSettingValue<boolean>('reverseMode');
       const db = await openSpeechDb();
       const res = await db.executeSql(
         'SELECT DISTINCT topic FROM phrases ORDER BY topic;',
@@ -398,6 +421,9 @@ export function TaskEditor() {
 
       setTopics(dbTopics);
       setAllItems(loadedItems);
+      allItemsRef.current = loadedItems;
+      const loadedReverseMode = appContext?.taskState.getTaskSnapshot()?.reverseMode ?? false;
+      isReverseRef.current = loadedReverseMode;
       setIsReverse(loadedReverseMode);
       setSelectedTaskName(loadedSettings.selectedTaskName);
       selectedTaskNameRef.current = loadedSettings.selectedTaskName;
@@ -536,9 +562,24 @@ export function TaskEditor() {
           maxFreshItemCount: maxFreshItemCountInputRef.current,
         },
         items: allItems,
-        isReverse,
         now: Date.now(),
       });
+      if (projection.reverseMode !== isReverseRef.current) {
+        const recalculated = calculateTaskEditorTableData(
+          allItemsRef.current,
+          taskListRef.current,
+          selectedTaskNameRef.current,
+          plannedDayItemCountInputRef.current,
+          maxFreshItemCountInputRef.current,
+          projection.reverseMode,
+          Date.now(),
+        );
+        isReverseRef.current = projection.reverseMode;
+        setIsReverse(projection.reverseMode);
+        applyLocalTaskState(recalculated.taskList, recalculated.tableData);
+        setApplyError('Training direction changed. The preview was refreshed; review it before applying.');
+        return;
+      }
       applyingRef.current = true;
       const result = await appContext.applyTask.execute(projection);
       applyingRef.current = false;
@@ -570,9 +611,11 @@ export function TaskEditor() {
       const itemsByUid = new Map(allItems.map(item => [item.uid, item]));
       const confirmedTable = (activeTask?.itemUids ?? []).flatMap(uid => {
         const item = itemsByUid.get(uid);
-        return item ? [convertToTaskDisplayItem(item, isReverse, Date.now())] : [];
+        return item ? [convertToTaskDisplayItem(item, result.snapshot.reverseMode, Date.now())] : [];
       });
 
+      isReverseRef.current = result.snapshot.reverseMode;
+      setIsReverse(result.snapshot.reverseMode);
       applyLocalTaskState(confirmedTasks, confirmedTable);
       setSelectedTaskName(result.snapshot.selectedTaskName);
       selectedTaskNameRef.current = result.snapshot.selectedTaskName;
@@ -592,7 +635,11 @@ export function TaskEditor() {
       setIsPreviewDirty(false);
       const loadedItems = await loadAllPhrases();
       setAllItems(loadedItems);
+      allItemsRef.current = loadedItems;
       const loadedSettings = await loadTaskEditorSettingsFromAppSettings();
+      const currentDirection = appContext?.taskState.getTaskSnapshot()?.reverseMode ?? false;
+      isReverseRef.current = currentDirection;
+      setIsReverse(currentDirection);
       setSelectedTaskName(loadedSettings.selectedTaskName);
       selectedTaskNameRef.current = loadedSettings.selectedTaskName;
       syncCurrentTaskInputs(
@@ -605,7 +652,7 @@ export function TaskEditor() {
         loadedSettings.selectedTaskName,
         loadedSettings.plannedDayItemCountInput,
         loadedSettings.maxFreshItemCountInput,
-        isReverse,
+        currentDirection,
         Date.now(),
       );
       const resetTaskList = resetCurrentTaskIndices(

@@ -9,7 +9,7 @@ import {resolvePhraseSelection} from './TrainingController';
 import type {MatchedCursorTransition} from './TrainingController';
 
 export type PreparedTaskProjection = Readonly<{
-  baseRevision: number; taskName: string; selectedTopics: readonly string[];
+  baseRevision: number; reverseMode: boolean; taskName: string; selectedTopics: readonly string[];
   plannedDayItemCount: number; maxFreshItemCount: number; itemUids: readonly string[];
 }>;
 export type TaskResult<T> =
@@ -70,17 +70,18 @@ export class TaskManager {
       revision: (this.getSnapshot()?.revision ?? 0) + 1, commandGeneration: context.generation, reverseMode: loaded.reverseMode});
   }
 
-  prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number; maxFreshItemCount: number}; items: readonly SpItem[]; isReverse: boolean; now: number}): PreparedTaskProjection {
+  prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number; maxFreshItemCount: number}; items: readonly SpItem[]; now: number}): PreparedTaskProjection {
     const confirmed = this.getSnapshot();
     if (!confirmed) throw new Error('Task snapshot must be loaded before preparing a projection');
     const errorTasks = confirmed.taskList.filter(task => task.name === ErrorItemsTask);
     if (errorTasks.length > 1) throw new Error('ErrorItems task identity is ambiguous');
     const errorTask = errorTasks[0];
     const errorItemUids = [...(errorTask?.itemUids ?? [])];
+    const reverseMode = confirmed.reverseMode;
     const itemUids = buildTaskItems({items: input.items.map(item => ({...item})), selectedTopics: [...input.draft.selectedTopics], errorItemUids,
       plannedDayItemCount: input.draft.plannedDayItemCount, maxFreshItemCount: input.draft.maxFreshItemCount,
-      isReverse: input.isReverse, now: input.now}).map(item => item.uid);
-    return freezeProjection({baseRevision: confirmed.revision, taskName: input.draft.taskName,
+      isReverse: reverseMode, now: input.now}).map(item => item.uid);
+    return freezeProjection({baseRevision: confirmed.revision, reverseMode, taskName: input.draft.taskName,
       selectedTopics: input.draft.selectedTopics, plannedDayItemCount: input.draft.plannedDayItemCount,
       maxFreshItemCount: input.draft.maxFreshItemCount, itemUids});
   }
@@ -95,6 +96,7 @@ export class TaskManager {
   async commitProjection(projection: PreparedTaskProjection, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== projection.baseRevision) throw new Error('Prepared task projection is stale');
+    if (current.reverseMode !== projection.reverseMode) throw new Error('Prepared task projection direction is stale');
     const old = current.taskList.find(task => task.name === projection.taskName);
     if (!old || current.taskList.filter(task => task.name === projection.taskName).length !== 1) throw new Error('Task name is missing or ambiguous');
     const next = current.taskList.map(task => task.name === projection.taskName ? {...cloneTask(task), selectedTopics: [...projection.selectedTopics],

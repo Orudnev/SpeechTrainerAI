@@ -40,17 +40,51 @@ describe('TaskManager', () => {
   it('prepares an isolated projection without publishing and rejects stale projections', async () => {
     const {context, manager} = setup();
     const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 3, maxFreshItemCount: 1},
-      items: [{uid: 'x', topic: 'a', q: 'x', a: 'x'}], isReverse: false, now: 100});
+      items: [{uid: 'x', topic: 'a', q: 'x', a: 'x'}], now: 100});
     expect(projection.itemUids).toEqual(['x']);
     expect(context.getTaskSnapshot()?.revision).toBe(1);
     context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, revision: 2, commandGeneration: 1});
     await expect(runTaskTrainingCommand('stale-projection', command => manager.commitProjection(projection, command))).rejects.toThrow('stale');
   });
 
+  it.each([
+    [false, 'forward-only'],
+    [true, 'reverse-only'],
+  ])('prepares direction-specific items from the confirmed %s snapshot', (reverseMode, expectedUid) => {
+    const {context, manager} = setup();
+    const now = Date.now();
+    const directionalItems = [
+      {uid: 'forward-only', topic: 'a', q: 'q', a: 'a', cntf: 1, correctf: 0, intf: 300_000, tsf: now - 600_000,
+        cntr: 1, correctr: 0, intr: 300_000, tsr: now},
+      {uid: 'reverse-only', topic: 'a', q: 'q', a: 'a', cntf: 1, correctf: 0, intf: 300_000, tsf: now,
+        cntr: 1, correctr: 0, intr: 300_000, tsr: now - 600_000},
+    ];
+    if (reverseMode) context.publishTrainingDirection(1, true, 'two');
+
+    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'],
+      plannedDayItemCount: 3, maxFreshItemCount: 2}, items: directionalItems, now});
+
+    expect(projection.reverseMode).toBe(reverseMode);
+    expect(projection.itemUids).toEqual([expectedUid]);
+  });
+
+  it.each([false, true])('rejects commit when direction changes after a %s projection was prepared', async preparedReverse => {
+    const {context, manager, repository} = setup();
+    if (preparedReverse) context.publishTrainingDirection(1, true, 'two');
+    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'],
+      plannedDayItemCount: 1, maxFreshItemCount: 1}, items: [], now: 0});
+    const confirmed = context.getTaskSnapshot()!;
+    context.publishTrainingDirection(confirmed.revision, !preparedReverse, 'one');
+
+    await expect(runTaskTrainingCommand('direction-stale-apply', command => manager.commitProjection(projection, command)))
+      .rejects.toThrow('direction is stale');
+    expect(repository.persist).not.toHaveBeenCalled();
+  });
+
   it('saves with an explicit selection policy and advances the expected direction cursor', async () => {
     const {context, manager, repository} = setup();
     const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 2, maxFreshItemCount: 1},
-      items: [{uid: 'new', topic: 'a', q: 'q', a: 'a'}], isReverse: false, now: 100});
+      items: [{uid: 'new', topic: 'a', q: 'q', a: 'a'}], now: 100});
     await runTaskTrainingCommand('save-as-test', command => manager.saveAs({name: 'New', projection, selection: 'preserve-current'}, command));
     expect(context.getTaskSnapshot()?.selectedTaskName).toBe('Initial');
     expect(context.getTaskSnapshot()?.taskList[1].indf).toBe(0);
@@ -70,7 +104,7 @@ describe('TaskManager', () => {
     const received = jest.fn();
     context.subscribeTask(received);
     const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
-      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], isReverse: false, now: 100});
+      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], now: 100});
     const before = context.getTaskSnapshot();
     const result = await runTaskTrainingCommand('apply-persist-only', command => manager.commitProjection(projection, command));
     expect(result.status).toBe('committed');
@@ -84,7 +118,7 @@ describe('TaskManager', () => {
     const {context, manager, repository} = setup();
     repository.persist.mockResolvedValue({status: 'not-committed', reason: 'write failed'} as any);
     const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
-      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], isReverse: false, now: 100});
+      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], now: 100});
     const before = context.getTaskSnapshot();
     await runTaskTrainingCommand('apply-persistence-failure', command => manager.commitProjection(projection, command));
     expect(context.getTaskSnapshot()).toBe(before);
@@ -94,7 +128,7 @@ describe('TaskManager', () => {
     const {context, manager, repository} = setup();
     repository.persist.mockResolvedValue({status: 'unknown', error: new Error('commit result lost')} as any);
     const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
-      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], isReverse: false, now: 100});
+      items: [{uid: 'replacement', topic: 'a', q: '', a: ''}], now: 100});
     const before = context.getTaskSnapshot();
     await expect(runTaskTrainingCommand('apply-unknown-no-recovery', command => manager.commitProjection(projection, command)))
       .rejects.toMatchObject({name: 'ApplyPersistenceUnknownError'});
@@ -104,7 +138,7 @@ describe('TaskManager', () => {
 
   it('requires a loaded snapshot and rejects ambiguous ErrorItems identity', () => {
     const empty = new TaskManager(new AppContextStore(), {read: jest.fn(), persist: jest.fn(), persistCursor: jest.fn(), publish: jest.fn()} as any);
-    const input = {draft: {taskName: 'T', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1}, items: [], isReverse: false, now: 0};
+    const input = {draft: {taskName: 'T', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1}, items: [], now: 0};
     expect(() => empty.prepareProjection(input)).toThrow('must be loaded');
     const store = new AppContextStore();
     store.publishTaskSnapshot({taskList: [seed, {...seed, name: 'ErrorItems'}, {...seed, name: 'ErrorItems'}],
@@ -116,7 +150,7 @@ describe('TaskManager', () => {
     for (const selection of ['preserve-current', 'select-created'] as const) {
       const {context, manager} = setup();
       const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
-        items: [{uid: 'new', topic: 'a', q: '', a: ''}], isReverse: false, now: 1});
+        items: [{uid: 'new', topic: 'a', q: '', a: ''}], now: 1});
       const result = await runTaskTrainingCommand(`save-as-${selection}`, command => manager.saveAs({name: 'New', projection, selection}, command));
       expect(context.getTaskSnapshot()?.selectedTaskName).toBe('Initial');
       expect(result.status === 'committed' && result.selectionRequest).toBe(selection);

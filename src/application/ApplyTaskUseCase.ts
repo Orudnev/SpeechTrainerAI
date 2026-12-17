@@ -35,7 +35,9 @@ export class ApplyTaskUseCase {
       result = await this.runtime.run('apply-task-projection', async (context: CommandContext): Promise<ApplyTaskResult> => {
         if (signal?.aborted) return {status: 'cancelled'};
         const current = this.taskManager.getSnapshot();
-        if (!current || current.revision !== projection.baseRevision) return {status: 'failed', kind: 'stale'};
+        if (!current || current.revision !== projection.baseRevision || current.reverseMode !== projection.reverseMode) {
+          return {status: 'failed', kind: 'stale'};
+        }
 
         let commit;
         try {

@@ -7,7 +7,7 @@ import {assertActiveTaskTrainingCommandContext, getTaskTrainingReconciliationDia
 
 const task = (name: string, uid: string | string[], indf = 0, indr = 0) => ({name, selectedTopics: ['a'], plannedDayItemCount: 3,
   maxFreshItemCount: 2, itemUids: Array.isArray(uid) ? uid : [uid], indf, indr});
-const projection: PreparedTaskProjection = Object.freeze({baseRevision: 1, taskName: 'B', selectedTopics: Object.freeze(['a']),
+const projection: PreparedTaskProjection = Object.freeze({baseRevision: 1, reverseMode: false, taskName: 'B', selectedTopics: Object.freeze(['a']),
   plannedDayItemCount: 3, maxFreshItemCount: 2, itemUids: Object.freeze(['new'])});
 
 function setup(commit: (context: unknown) => Promise<unknown>, options: {assertActive?: (context: unknown) => void; after?: (snapshot: SharedTaskSnapshot) => void | Promise<void>; onError?: (error: unknown) => void; runtime?: any; reverse?: boolean; candidateTask?: ReturnType<typeof task>} = {}) {
@@ -29,7 +29,7 @@ function setup(commit: (context: unknown) => Promise<unknown>, options: {assertA
   };
   const trainingController = new TrainingController(manager, app, runtime as any);
   const useCase = new ApplyTaskUseCase(manager, app, trainingController, runtime as any, options.after, options.onError);
-  return {app, candidate, context, runtime, trainingController, useCase};
+  return {app, candidate, context, runtime, manager, trainingController, useCase};
 }
 
 describe('ApplyTaskUseCase', () => {
@@ -87,8 +87,23 @@ describe('ApplyTaskUseCase', () => {
     const reverse = setup(async () => ({status: 'committed'}), {
       reverse: true, candidateTask: task('B', ['new-0', 'new-1'], 0, 1),
     });
-    expect((await reverse.useCase.execute(projection)).status).toBe('applied');
+    expect((await reverse.useCase.execute({...projection, reverseMode: true})).status).toBe('applied');
     expect(reverse.app.getTaskSnapshot()).toMatchObject({reverseMode: true, phraseUid: 'new-1'});
+  });
+
+  it.each([
+    [false, true],
+    [true, false],
+  ])('rejects a projection when confirmed direction changes from %s to %s before Apply', async (preparedReverse, currentReverse) => {
+    const state = setup(async () => ({status: 'committed'}), {reverse: preparedReverse});
+    const oldSnapshot = state.app.getTaskSnapshot()!;
+    state.app.publishTrainingDirection(oldSnapshot.revision, currentReverse, currentReverse ? 'old-reverse' : 'old-forward');
+
+    const result = await state.useCase.execute({...projection, reverseMode: preparedReverse});
+
+    expect(result).toEqual({status: 'failed', kind: 'stale'});
+    expect((state.manager as any).commitProjection).not.toHaveBeenCalled();
+    expect(state.app.getTaskSnapshot()).toMatchObject({reverseMode: currentReverse});
   });
 
   it('consumes unknown persistence inside the real queue without establishing recovery', async () => {
