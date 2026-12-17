@@ -12,10 +12,10 @@ import { Appbar, Button, Chip, DataTable, TextInput } from 'react-native-paper';
 import Toolbar from './Toolbar';
 import {AppContext} from '../application/AppReactContext';
 import {
-  commitTaskSettingsProjection,
   getAppSettingValue,
   loadAppSettingsFromDb,
   publishTaskList,
+  publishTaskSettings,
   runTaskTrainingCommand,
   saveTaskSettingsProjectionToDb,
   SettingsSnapshotOutcomeUnknownError,
@@ -145,13 +145,6 @@ function calculateTaskEditorTableData(
     ),
     taskList: nextTaskList,
   };
-}
-
-async function saveTaskEditorSettingsToAppSettings(
-  taskList: LearnTask[],
-  selectedTaskName: string,
-) {
-  await commitTaskSettingsProjection(taskList, selectedTaskName);
 }
 
 function resetCurrentTaskIndices(
@@ -711,10 +704,34 @@ export function TaskEditor() {
     syncCurrentTaskInputs(recalculatedTaskList, trimmedTaskName);
 
     try {
-      await saveTaskEditorSettingsToAppSettings(
-        recalculatedTaskList,
-        trimmedTaskName,
-      );
+      const saved = await runTaskTrainingCommand('task-editor-apply-or-save-as', async context => {
+        const confirmed = appContext?.taskState.getTaskSnapshot();
+        if (!confirmed) throw new Error('Task state is not loaded');
+        const calculated = calculateTaskEditorTableData(
+          allItems,
+          nextTaskList,
+          trimmedTaskName,
+          nextTask.plannedDayItemCount,
+          nextTask.maxFreshItemCount,
+          confirmed.reverseMode,
+          Date.now(),
+        );
+        const outcome = await saveTaskSettingsProjectionToDb(
+          calculated.taskList,
+          trimmedTaskName,
+          context,
+        );
+        if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
+        if (outcome.status !== 'committed') throw new Error('Task settings projection was not committed');
+        publishTaskSettings(calculated.taskList, trimmedTaskName, context);
+        return {calculated, reverseMode: confirmed.reverseMode};
+      });
+      isReverseRef.current = saved.reverseMode;
+      setIsReverse(saved.reverseMode);
+      applyLocalTaskState(saved.calculated.taskList, saved.calculated.tableData);
+      setSelectedTaskName(trimmedTaskName);
+      selectedTaskNameRef.current = trimmedTaskName;
+      syncCurrentTaskInputs(saved.calculated.taskList, trimmedTaskName);
       setIsPreviewDirty(false);
       setShowSaveAs(false);
       setNewTaskName('');
