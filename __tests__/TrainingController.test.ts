@@ -2,6 +2,7 @@ import {AppContextStore} from '../src/application/AppContext';
 import {resolvePhraseSelection, TrainingController} from '../src/application/TrainingController';
 import type {TaskManager} from '../src/application/TaskManager';
 import {createTrainerActions} from '../src/speech/actions/TrainerActions';
+import {CommandExecutor} from '../src/speech/commands/CommandExecutor';
 import {describe, expect, it, jest} from '@jest/globals';
 import {getTaskItemIndex} from '../src/helpers/getNextItemUid';
 import {subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
@@ -84,12 +85,47 @@ describe('TrainingController nextPhrase', () => {
     expect(manager.advanceCursor).not.toHaveBeenCalled();
   });
 
-  it('routes the shared UI/voice next action to one controller transition', async () => {
+  it('routes UI and next_word through the same controller operation', async () => {
     const {manager, controller} = setup();
+    const transition = jest.spyOn(controller, 'nextPhrase');
     const actions = createTrainerActions({getCurrentQuestion: () => 'q', getTrainingEngineId: () => 'vosk-ru',
-      isActive: () => true, nextPhrase: async isCancelled => { await controller.nextPhrase(isCancelled); }, repeatQuestion: async () => undefined});
+      isActive: () => true, nextPhrase: async isCancelled => {
+        const result = await controller.nextPhrase(isCancelled);
+        if (result.status === 'failed') throw result.reason;
+      }, repeatQuestion: async () => undefined});
+    const voice = new CommandExecutor(actions);
     await actions.nextPhrase();
     expect(manager.advanceCursor).toHaveBeenCalledTimes(1);
+    expect(transition).toHaveBeenCalledTimes(1);
+    await expect(voice.execute('next_word')).resolves.toEqual({status: 'success'});
+    expect(manager.advanceCursor).toHaveBeenCalledTimes(2);
+    expect(transition).toHaveBeenCalledTimes(2);
+  });
+
+  it('coalesces concurrent Next requests while one cursor transition is in flight', async () => {
+    const {manager, runtime, controller} = setup();
+    const advanceCursor = manager.advanceCursor as jest.Mock;
+    const normalAdvance = advanceCursor.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    advanceCursor.mockImplementationOnce(async (...args: any[]) => {
+      await gate;
+      return normalAdvance(...args);
+    });
+
+    const actions = createTrainerActions({getCurrentQuestion: () => 'q', getTrainingEngineId: () => 'vosk-ru',
+      isActive: () => true, nextPhrase: async isCancelled => { await controller.nextPhrase(isCancelled); },
+      repeatQuestion: async () => undefined});
+    const uiNext = actions.nextPhrase();
+    const voiceNext = new CommandExecutor(actions).execute('next_word');
+    expect(runtime.run).toHaveBeenCalledTimes(1);
+    expect(advanceCursor).toHaveBeenCalledTimes(1);
+    release();
+    await uiNext;
+    await expect(voiceNext).resolves.toEqual({status: 'success'});
+
+    await actions.nextPhrase();
+    expect(advanceCursor).toHaveBeenCalledTimes(2);
   });
 
   it('keeps a confirmed UID detectable as missing from the loaded phrase rows', async () => {

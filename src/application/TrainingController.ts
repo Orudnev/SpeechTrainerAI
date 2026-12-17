@@ -47,6 +47,8 @@ export function resolvePhraseSelection(
 
 /** Coordinates cursor navigation while keeping confirmed state in AppContextStore. */
 export class TrainingController {
+  private nextPhraseInFlight: Promise<NextPhraseResult> | null = null;
+
   constructor(
     private readonly taskManager: TaskManager,
     private readonly appContext: AppContextStore,
@@ -87,7 +89,20 @@ export class TrainingController {
       expectedRevision: current.revision, nextCursor, nextPhraseUid: task.itemUids[nextCursor] ?? null});
   }
 
+  /** Owns one in-flight Next transition, matching the former Trainer interaction guard. */
   nextPhrase(isCancelled: () => boolean = () => false): Promise<NextPhraseResult> {
+    if (isCancelled()) return Promise.resolve({status: 'cancelled'});
+    if (this.nextPhraseInFlight) return this.nextPhraseInFlight;
+    const transition = this.executeNextPhrase(isCancelled);
+    this.nextPhraseInFlight = transition;
+    const clearInFlight = () => {
+      if (this.nextPhraseInFlight === transition) this.nextPhraseInFlight = null;
+    };
+    void transition.then(clearInFlight, clearInFlight);
+    return transition;
+  }
+
+  private executeNextPhrase(isCancelled: () => boolean): Promise<NextPhraseResult> {
     return this.runtime.run<NextPhraseResult>('training-next-phrase', async (context: CommandContext): Promise<NextPhraseResult> => {
       if (isCancelled()) return {status: 'cancelled'};
       const current = this.appContext.getTaskSnapshot();

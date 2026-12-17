@@ -88,6 +88,8 @@ export default function SpeechTrainerPhrase() {
   const phraseRowsLoadedRef = useRef(false);
   itemsRef.current = items;
   const [phraseIndex, setPhraseIndex] = useState(-1);
+  const phraseIndexRef = useRef(phraseIndex);
+  phraseIndexRef.current = phraseIndex;
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('idle');
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
@@ -149,7 +151,6 @@ export default function SpeechTrainerPhrase() {
     null,
   );
   const handlingMatchRef = useRef(false);
-  const nextPhraseTransitionRef = useRef(false);
   const stoppingAfterErrorRef = useRef(false);
   const compareEngineRef = useRef<SpeechCompareEngine>(new SpeechCompareEngine(''));
 
@@ -174,13 +175,16 @@ export default function SpeechTrainerPhrase() {
   const currentQuestion = currentItem?.q ?? '';
   const currentQuestionRef = useRef(currentQuestion);
   currentQuestionRef.current = currentQuestion;
-  const nextPhraseHandlerRef = useRef<(isCancelled?: () => boolean) => Promise<void>>(async () => undefined);
   const trainerActionsRef = useRef<TrainerActions | null>(null);
   if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
     getCurrentQuestion: () => currentQuestionRef.current,
     getTrainingEngineId: getAsrEngineId,
     isActive: () => trainerActiveRef.current,
-    nextPhrase: isCancelled => nextPhraseHandlerRef.current(isCancelled),
+    nextPhrase: async isCancelled => {
+      if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return;
+      const result = await ctx?.trainingController.nextPhrase(isCancelled);
+      if (result?.status === 'failed') console.warn('Failed to persist task progress', result.reason);
+    },
   });
   if (!commandSessionManagerRef.current) {
     commandSessionManagerRef.current = new CommandAsrSessionManager(
@@ -614,23 +618,6 @@ export default function SpeechTrainerPhrase() {
     }
   }
 
-  // [CM_XA_02] Выполняет штатный переход тренажёра для команды next_word.
-  async function handleNextPhrasePress(isCancelled: () => boolean = () => false) {
-    if (isCancelled() || nextPhraseTransitionRef.current || !hasData) return;
-
-    if (!rawItem) {
-      return;
-    }
-
-    nextPhraseTransitionRef.current = true;
-    try {
-      const result = await ctx?.trainingController.nextPhrase(isCancelled);
-      if (result?.status === 'failed') console.warn('Failed to persist task progress', result.reason);
-    } finally {
-      nextPhraseTransitionRef.current = false;
-    }
-  }
-  nextPhraseHandlerRef.current = handleNextPhrasePress;
   const openWordDisabled = phase !== 'listening';
   const styles = isLandscape ? lStyles : pStyles;
   const openWordStyle = openWordDisabled ? { opacity: 0.5 } : {};
