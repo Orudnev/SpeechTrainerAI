@@ -11,6 +11,22 @@ export type TrainerActionsDependencies = {
   playSound: (soundUid: string, isCancelled: () => boolean) => Promise<void>;
 };
 
+export type NextPhraseActionResult = {status: string; reason?: unknown};
+
+/** Propagates a failed application transition so CommandExecutor cannot report success. */
+export async function runNextPhraseAction(
+  execute: () => Promise<NextPhraseActionResult | undefined>,
+): Promise<void> {
+  const result = await execute();
+  if (result?.status !== 'failed') return;
+
+  console.warn('Failed to persist task progress', result.reason);
+  if (result.reason instanceof Error) throw result.reason;
+  const error = new Error('Next phrase persistence failed');
+  Object.assign(error, {cause: result.reason});
+  throw error;
+}
+
 /** Stable, React-independent API for actions shared by the trainer UI and voice commands. */
 export class TrainerActions {
   constructor(private readonly dependencies: TrainerActionsDependencies) {}

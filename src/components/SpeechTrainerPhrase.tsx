@@ -17,7 +17,7 @@ import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
 import { CommandAsrSessionManager } from '../speech/commands/CommandAsrSessionManager';
 import { CommandExecutor } from '../speech/commands/CommandExecutor';
-import { createTrainerActions, TrainerActions } from '../speech/actions/TrainerActions';
+import { createTrainerActions, runNextPhraseAction, TrainerActions } from '../speech/actions/TrainerActions';
 import { AsrResultEvent } from '../speech/asr/types';
 import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
@@ -180,11 +180,10 @@ export default function SpeechTrainerPhrase() {
     getCurrentQuestion: () => currentQuestionRef.current,
     getTrainingEngineId: getAsrEngineId,
     isActive: () => trainerActiveRef.current,
-    nextPhrase: async isCancelled => {
-      if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return;
-      const result = await ctx?.trainingController.nextPhrase(isCancelled);
-      if (result?.status === 'failed') console.warn('Failed to persist task progress', result.reason);
-    },
+    nextPhrase: isCancelled => runNextPhraseAction(() => {
+      if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return Promise.resolve(undefined);
+      return ctx?.trainingController.nextPhrase(isCancelled) ?? Promise.resolve(undefined);
+    }),
   });
   if (!commandSessionManagerRef.current) {
     commandSessionManagerRef.current = new CommandAsrSessionManager(

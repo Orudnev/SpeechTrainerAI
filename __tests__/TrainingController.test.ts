@@ -1,7 +1,7 @@
 import {AppContextStore} from '../src/application/AppContext';
 import {resolvePhraseSelection, TrainingController} from '../src/application/TrainingController';
 import type {TaskManager} from '../src/application/TaskManager';
-import {createTrainerActions} from '../src/speech/actions/TrainerActions';
+import {createTrainerActions, runNextPhraseAction} from '../src/speech/actions/TrainerActions';
 import {CommandExecutor} from '../src/speech/commands/CommandExecutor';
 import {describe, expect, it, jest} from '@jest/globals';
 import {getTaskItemIndex} from '../src/helpers/getNextItemUid';
@@ -29,6 +29,13 @@ function setup(options: {reverse?: boolean; task?: ReturnType<typeof makeTask>} 
   } as unknown as TaskManager;
   const controller = new TrainingController(manager, state, runtime, () => options.reverse ?? false);
   return {state, manager, runtime, controller};
+}
+
+function makeNextActions(controller: TrainingController) {
+  return createTrainerActions({getCurrentQuestion: () => 'q', getTrainingEngineId: () => 'vosk-ru',
+    isActive: () => true,
+    nextPhrase: isCancelled => runNextPhraseAction(() => controller.nextPhrase(isCancelled)),
+    repeatQuestion: async () => undefined});
 }
 
 describe('TrainingController nextPhrase', () => {
@@ -88,11 +95,7 @@ describe('TrainingController nextPhrase', () => {
   it('routes UI and next_word through the same controller operation', async () => {
     const {manager, controller} = setup();
     const transition = jest.spyOn(controller, 'nextPhrase');
-    const actions = createTrainerActions({getCurrentQuestion: () => 'q', getTrainingEngineId: () => 'vosk-ru',
-      isActive: () => true, nextPhrase: async isCancelled => {
-        const result = await controller.nextPhrase(isCancelled);
-        if (result.status === 'failed') throw result.reason;
-      }, repeatQuestion: async () => undefined});
+    const actions = makeNextActions(controller);
     const voice = new CommandExecutor(actions);
     await actions.nextPhrase();
     expect(manager.advanceCursor).toHaveBeenCalledTimes(1);
@@ -113,9 +116,7 @@ describe('TrainingController nextPhrase', () => {
       return normalAdvance(...args);
     });
 
-    const actions = createTrainerActions({getCurrentQuestion: () => 'q', getTrainingEngineId: () => 'vosk-ru',
-      isActive: () => true, nextPhrase: async isCancelled => { await controller.nextPhrase(isCancelled); },
-      repeatQuestion: async () => undefined});
+    const actions = makeNextActions(controller);
     const uiNext = actions.nextPhrase();
     const voiceNext = new CommandExecutor(actions).execute('next_word');
     expect(runtime.run).toHaveBeenCalledTimes(1);
@@ -126,6 +127,37 @@ describe('TrainingController nextPhrase', () => {
 
     await actions.nextPhrase();
     expect(advanceCursor).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates persistence failure through the production Next action into CommandExecutor', async () => {
+    const failed = setup();
+    const persistenceError = new Error('cursor write failed');
+    (failed.manager.advanceCursor as any).mockResolvedValueOnce({status: 'not-committed', reason: persistenceError});
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const command = new CommandExecutor(makeNextActions(failed.controller));
+
+    const result = await command.execute('next_word');
+    expect(result.status).toBe('failed');
+    expect(result).toMatchObject({stage: 'runHandler', error: {message: 'Next phrase persistence failed'}});
+    expect((result as any).error.cause).toMatchObject({status: 'not-committed', reason: persistenceError});
+    expect(failed.state.getTaskSnapshot()?.phraseUid).toBe('u1');
+    expect(warn).toHaveBeenCalledWith('Failed to persist task progress', expect.objectContaining({status: 'not-committed'}));
+    warn.mockRestore();
+  });
+
+  it('preserves cancelled and unknown outcomes through the production Next action', async () => {
+    const cancelled = setup();
+    const cancelledCommand = new CommandExecutor(makeNextActions(cancelled.controller));
+    await expect(cancelledCommand.execute('next_word', () => true)).resolves.toEqual({status: 'cancelled'});
+    expect(cancelled.manager.advanceCursor).not.toHaveBeenCalled();
+
+    const unknown = setup();
+    (unknown.manager.advanceCursor as any).mockResolvedValueOnce({status: 'unknown', error: new Error('commit response lost')});
+    const unknownCommand = new CommandExecutor(makeNextActions(unknown.controller));
+    const result = await unknownCommand.execute('next_word');
+    expect(result.status).toBe('failed');
+    expect((result as any).error).toMatchObject({requiresReconciliation: true, message: 'Cursor persistence outcome is unknown'});
+    expect(unknown.state.getTaskSnapshot()?.phraseUid).toBe('u1');
   });
 
   it('keeps a confirmed UID detectable as missing from the loaded phrase rows', async () => {
