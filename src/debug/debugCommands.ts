@@ -264,8 +264,9 @@ export function printObjectArray(objArray: any[]) {
   }
 }
 
-export async function asrinit() {
-  await AsrService.initAllEngines();
+export async function asrinit(reverseMode: boolean) {
+  if (typeof reverseMode !== 'boolean') throw new Error('Pass the confirmed reverseMode explicitly');
+  await AsrService.initAllEngines(reverseMode);
 }
 
 export async function asrshutdown() {

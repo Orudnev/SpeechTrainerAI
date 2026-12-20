@@ -3,6 +3,8 @@ import renderer, {act} from 'react-test-renderer';
 import App from '../App';
 
 const mockClearPendingTrainingCommands = jest.fn();
+const mockLoadTaskSnapshot = jest.fn();
+const mockInitAllEngines = jest.fn();
 let mockCompleteSettingsSave: (() => void) | null = null;
 let mockSettingsSaveStarted: (() => void) | null = null;
 
@@ -25,7 +27,7 @@ jest.mock('../src/components/Settings', () => ({Settings: () => null}));
 jest.mock('../src/components/Score', () => ({Score: () => null}));
 jest.mock('../src/components/TaskEditor', () => ({TaskEditor: () => null}));
 jest.mock('../src/debug/registerDebugApi', () => ({registerDebugApi: jest.fn()}));
-jest.mock('../src/speech/asr/AsrService', () => ({AsrService: {initAllEngines: jest.fn()}}));
+jest.mock('../src/speech/asr/AsrService', () => ({AsrService: {initAllEngines: (...args: unknown[]) => mockInitAllEngines(...args)}}));
 jest.mock('../src/db/settings', () => ({
   clearPendingTrainingCommands: (...args: unknown[]) => mockClearPendingTrainingCommands(...args),
   runTaskTrainingCommand: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({})),
@@ -38,7 +40,7 @@ jest.mock('../src/db/settings', () => ({
   })),
 }));
 jest.mock('../src/application/TaskManager', () => ({TaskManager: class {
-  load = jest.fn(async () => undefined);
+  load = (...args: unknown[]) => mockLoadTaskSnapshot(...args);
 }}));
 jest.mock('../src/application/TrainingController', () => ({TrainingController: class {}}));
 jest.mock('../src/application/ApplyTaskUseCase', () => ({ApplyTaskUseCase: class {}}));
@@ -54,8 +56,27 @@ function deferred<T>() {
 describe('App navigation lifecycle', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockLoadTaskSnapshot.mockResolvedValue({reverseMode: true});
     mockCompleteSettingsSave = null;
     mockSettingsSaveStarted = null;
+  });
+
+  it('waits for the confirmed task snapshot before initializing ASR with its direction', async () => {
+    const load = deferred<{reverseMode: boolean}>();
+    mockLoadTaskSnapshot.mockReturnValue(load.promise);
+    let tree: any;
+    await act(async () => { tree = renderer.create(<App />); });
+
+    expect(mockLoadTaskSnapshot).toHaveBeenCalledTimes(1);
+    expect(mockInitAllEngines).not.toHaveBeenCalled();
+
+    await act(async () => {
+      load.resolve({reverseMode: true});
+      await load.promise;
+    });
+    expect(mockInitAllEngines).toHaveBeenCalledTimes(1);
+    expect(mockInitAllEngines).toHaveBeenCalledWith(true);
+    await act(async () => { tree.unmount(); });
   });
 
   it('clears waiting training commands before direct entry into TaskEditor', async () => {

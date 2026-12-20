@@ -16,9 +16,8 @@ function isAsrEngineId(value: unknown): value is AsrEngineId {
 
 
 
-export function getAsrEngineId(): AsrEngineId {
+export function getAsrEngineId(reverseMode: boolean): AsrEngineId {
   const asrModelType = getAppSettingValue<string>('asrModelType');
-  const reverseMode = getAppSettingValue<boolean>('reverseMode');
 
   if (asrModelType === 'vosk') {
     return reverseMode ? 'vosk-ru' : 'vosk-en';
@@ -55,11 +54,11 @@ export class AsrServiceImpl {
   /**
    * Инициализация всех движков при старте приложения.
    */
-  async initAllEngines() {
+  async initAllEngines(reverseMode: boolean) {
     console.log("🚀 Initializing ASR engines...");
 
     await RnJavaConnector.init();
-    const asrModelId = getAsrEngineId();
+    const asrModelId = getAsrEngineId(reverseMode);
     if (asrModelId === "vosk-en" || asrModelId === "vosk-ru") {
       const defaultModelPath = await RnJavaConnector.prepareModel(asrModelId);
       console.log("📦 Initial Vosk model prepared:", asrModelId, defaultModelPath);

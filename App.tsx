@@ -49,9 +49,16 @@ export default function App() {
   const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
     [taskManager, trainingController, taskState]);
   useEffect(() => {
-    AsrService.initAllEngines();
-    void runTaskTrainingCommand('load-task-manager-snapshot', context => taskManager.load(context))
-      .catch(error => console.warn('Failed to load task snapshot', error));
+    void (async () => {
+      try {
+        const snapshot = await runTaskTrainingCommand(
+          'load-task-manager-snapshot', context => taskManager.load(context),
+        );
+        await AsrService.initAllEngines(snapshot.reverseMode);
+      } catch (error) {
+        console.warn('Failed to load task snapshot or initialize ASR engines', error);
+      }
+    })();
     if (__DEV__) {
       registerDebugApi();
     }

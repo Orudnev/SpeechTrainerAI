@@ -34,7 +34,9 @@ jest.mock("../src/speech/permissions/audioPermission", () => ({
 jest.mock("../src/db/settings", () => ({ getAppSettingValue: jest.fn((key: string) => key === "openAiApiKey" ? "test-key" : "") }));
 
 import { DeviceEventEmitter, NativeModules } from "react-native";
-import { AsrServiceImpl } from "../src/speech/asr/AsrService";
+import { getAppSettingValue } from "../src/db/settings";
+import { AsrServiceImpl, getAsrEngineId } from "../src/speech/asr/AsrService";
+import { AppContextStore } from "../src/application/AppContext";
 
 const bridge = (NativeModules as any).RnJavaConnector;
 const emitter = DeviceEventEmitter as any;
@@ -54,6 +56,7 @@ describe("AsrService session lifecycle", () => {
   beforeEach(() => {
     jest.useFakeTimers();
     jest.clearAllMocks();
+    (getAppSettingValue as jest.Mock).mockImplementation((name: string) => name === "openAiApiKey" ? "test-key" : "android");
     emitter.__reset();
     service = new AsrServiceImpl();
     bridge.createRecognitionSession.mockReset();
@@ -65,6 +68,49 @@ describe("AsrService session lifecycle", () => {
   afterEach(() => {
     jest.clearAllTimers();
     jest.useRealTimers();
+  });
+
+  test("selects each engine family from explicit confirmed direction", () => {
+    const settingReader = getAppSettingValue as jest.Mock;
+    const expected = {
+      vosk: ["vosk-en", "vosk-ru"],
+      openai: ["openai-en", "openai-ru"],
+      android: ["android-en", "android-ru"],
+    } as const;
+
+    for (const [model, engineIds] of Object.entries(expected)) {
+      settingReader.mockReturnValue(model);
+      expect(getAsrEngineId(false)).toBe(engineIds[0]);
+      expect(getAsrEngineId(true)).toBe(engineIds[1]);
+    }
+
+    expect(settingReader.mock.calls.every(([name]) => name === "asrModelType")).toBe(true);
+    expect(settingReader).not.toHaveBeenCalledWith("reverseMode");
+  });
+
+  test("selection follows the latest AppContext direction snapshot", () => {
+    const settingReader = getAppSettingValue as jest.Mock;
+    settingReader.mockReturnValue("vosk");
+    const taskState = new AppContextStore();
+    taskState.publishTaskSnapshot({
+      taskList: [], selectedTaskName: "Default Task", revision: 1, commandGeneration: 1, reverseMode: false,
+    });
+
+    expect(getAsrEngineId(taskState.getTaskSnapshot()!.reverseMode)).toBe("vosk-en");
+    taskState.publishTrainingDirection(1, true, null);
+    expect(getAsrEngineId(taskState.getTaskSnapshot()!.reverseMode)).toBe("vosk-ru");
+  });
+
+  test("initializes the Vosk model for the supplied direction", async () => {
+    const settingReader = getAppSettingValue as jest.Mock;
+    settingReader.mockReturnValue("vosk");
+
+    await service.initAllEngines(true);
+
+    expect(bridge.prepareModel).toHaveBeenCalledWith("vosk-ru");
+    expect(bridge.loadModelForEngine).toHaveBeenCalledWith("vosk-ru", "/models/vosk-ru");
+    expect(settingReader).toHaveBeenCalledWith("asrModelType");
+    expect(settingReader).not.toHaveBeenCalledWith("reverseMode");
   });
 
   test("registers a session before native start can emit its first result", async () => {

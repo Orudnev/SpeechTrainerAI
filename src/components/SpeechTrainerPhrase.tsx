@@ -96,7 +96,15 @@ export default function SpeechTrainerPhrase() {
   const trainerSelectionReadyRef = useRef(false);
   const [ttsInitialized, setTtsInitialized] = useState(false);
   const [reverseMode, setReverseMode] = useState(() => ctx?.taskState.getTaskSnapshot()?.reverseMode ?? false);
-  const trainingEngineId = getAsrEngineId();
+  const initialTaskSnapshot = ctx?.taskState.getTaskSnapshot();
+  const trainingEngineId = initialTaskSnapshot
+    ? getAsrEngineId(initialTaskSnapshot.reverseMode)
+    : null;
+  const getConfirmedTrainingEngineId = () => {
+    const snapshot = ctx?.taskState.getTaskSnapshot();
+    if (!snapshot) throw new Error('Confirmed task snapshot is not loaded');
+    return getAsrEngineId(snapshot.reverseMode);
+  };
   const [showCurrentItem, setShowCurrentItem] = useState(false);
   const [openWordCounter, setOpenWordCounter] = useState(0); // Счетчик для принудительного обновления при открытии слова
   const [counterText,setCounterText] = useState("0/0");
@@ -177,7 +185,7 @@ export default function SpeechTrainerPhrase() {
     isCancelled: () => boolean = () => !trainerActiveRef.current,
   ) {
     if (!trainingSession || isCancelled() || !trainingSession.engineId.startsWith('vosk-')) return;
-    if (trainingSession.engineId !== getAsrEngineId()
+    if (trainingSession.engineId !== getConfirmedTrainingEngineId()
         || !AsrService.isActiveSession(trainingSession.engineId, trainingSession.sessionId, 'training')) return;
     if (isCancelled()) return;
     await commandSessionManagerRef.current?.activate();
@@ -199,7 +207,7 @@ export default function SpeechTrainerPhrase() {
   const trainerActionsRef = useRef<TrainerActions | null>(null);
   if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
     getCurrentQuestion: () => currentQuestionRef.current,
-    getTrainingEngineId: getAsrEngineId,
+    getTrainingEngineId: getConfirmedTrainingEngineId,
     isActive: () => trainerActiveRef.current,
     nextPhrase: isCancelled => runNextPhraseAction(() => {
       if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return Promise.resolve(undefined);
@@ -312,7 +320,7 @@ export default function SpeechTrainerPhrase() {
 
     trainerActiveRef.current = true;
     trainerSelectionReadyRef.current = false;
-    if (!trainingEngineId.startsWith('vosk-')) void commandSessionManagerRef.current?.deactivate();
+    if (!trainingEngineId || !trainingEngineId.startsWith('vosk-')) void commandSessionManagerRef.current?.deactivate();
     void activateCurrentTaskItem(itemsRef.current);
   }, [ctx?.currPage, trainingEngineId]);
 
@@ -452,7 +460,7 @@ export default function SpeechTrainerPhrase() {
     const timerId = setTimeout(() => {
       void runTrainerSpeechStep({
         question: currentQuestion,
-        engineId: getAsrEngineId(),
+        engineId: getConfirmedTrainingEngineId(),
         isCancelled,
         speakAndListen,
         ensureCommandSession,
@@ -652,7 +660,7 @@ export default function SpeechTrainerPhrase() {
       setPhase('listening');
       await AsrService.stopSession();
       if (!isCurrentTrainerActivation()) return;
-      const trainingSession = await AsrService.startSession({ engineId: getAsrEngineId() });
+      const trainingSession = await AsrService.startSession({ engineId: getConfirmedTrainingEngineId() });
       if (!isCurrentTrainerActivation()) {
         if (trainingSession) {
           await AsrService.stopSession(trainingSession.engineId, trainingSession.sessionId, 'training');
@@ -737,7 +745,7 @@ export default function SpeechTrainerPhrase() {
           onPress={async () => { 
             const isCurrentTrainerActivation = captureTrainerActivationGuard();
             if(currentItem && isCurrentTrainerActivation()){
-              await speakAndListen(currentItem.a, getAsrEngineId(), () => !isCurrentTrainerActivation());
+              await speakAndListen(currentItem.a, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation());
             }
           }}
           />
@@ -770,7 +778,7 @@ export default function SpeechTrainerPhrase() {
         <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
           if (!rawItem || !currentWord || !trainerActiveRef.current) return;
           const isCurrentTrainerActivation = captureTrainerActivationGuard();
-          await speakAndListen(currentWord, getAsrEngineId(), () => !isCurrentTrainerActivation());
+          await speakAndListen(currentWord, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation());
         }} width={isLandscape ? 120 : 150} />
       </View>
     </View>
