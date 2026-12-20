@@ -1,0 +1,139 @@
+jest.mock('../src/db/settings', () => ({
+  applyAppSettingsPayload: jest.fn(),
+  getAppSettingValue: jest.fn(() => { throw new Error('legacy settings mirror must not be read'); }),
+  getSelectedTaskTopics: jest.fn(() => { throw new Error('legacy settings mirror must not be read'); }),
+  saveAppSettingsToDb: jest.fn(),
+  setAppSettingValue: jest.fn(),
+}));
+
+jest.mock('../src/db/speechDb', () => ({
+  executeSql: jest.fn(),
+  initSpeechDb: jest.fn(),
+  seedSpeechDbIfEmpty: jest.fn(),
+  loadAllPhrases: jest.fn(),
+  openSpeechDb: jest.fn(),
+  generatePseudoUniqueId: jest.fn(),
+  syncPhrasesRows: jest.fn(),
+  MSS: jest.fn((_item: unknown, reverse = false) => reverse ? 2 : 1),
+}));
+
+jest.mock('../src/helpers/statistics', () => ({getDataForBarDiagram: jest.fn()}));
+jest.mock('../src/speech/asr/AsrService', () => ({AsrService: {}}));
+jest.mock('../src/OAuth/siwc', () => ({SiwcStreamTest: jest.fn(), SiwcTest: jest.fn()}));
+jest.mock('../src/speech/sound/SoundEffectsService', () => ({SoundEffectsService: {play: jest.fn()}}));
+
+import {AppContextStore, SharedTaskSnapshot} from '../src/application/AppContext';
+import {getAppSettingValue, getSelectedTaskTopics} from '../src/db/settings';
+import {openSpeechDb} from '../src/db/speechDb';
+import {registerDebugApi} from '../src/debug/registerDebugApi';
+
+const phrase = {
+  uid: 'phrase-1', topic: 'blue', q: 'question text', a: 'answer text', variants: '',
+  cntf: 1, df: 1, dwf: 1, correctf: 1, streakf: 1, intf: 1,
+  cntr: 1, dr: 1, dwr: 1, correctr: 1, streakr: 1, intr: 1,
+};
+
+async function flushCommandWork(): Promise<void> {
+  await new Promise<void>(resolve => setImmediate(resolve));
+}
+
+function snapshot(reverseMode: boolean, selectedTopics: string[], revision: number): SharedTaskSnapshot {
+  return Object.freeze({
+    revision,
+    commandGeneration: revision,
+    reverseMode,
+    taskList: Object.freeze([Object.freeze({
+      name: 'Selected', selectedTopics: Object.freeze(selectedTopics), itemUids: Object.freeze(['phrase-1']),
+      plannedDayItemCount: 1, maxFreshItemCount: 1, indf: 0, indr: 0,
+    })]),
+    selectedTaskName: 'Selected',
+    phraseUid: 'phrase-1',
+  });
+}
+
+describe('debug task-state consumers use the current AppContext snapshot', () => {
+  const db = {executeSql: jest.fn()};
+  let store: AppContextStore;
+  let log: jest.SpyInstance;
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    store = new AppContextStore();
+    (openSpeechDb as jest.Mock).mockResolvedValue(db);
+    db.executeSql.mockResolvedValue([{rows: {length: 1, item: () => phrase}}]);
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    registerDebugApi(store);
+  });
+
+  afterEach(() => {
+    log.mockRestore();
+    warn.mockRestore();
+    delete (globalThis as any).dbg;
+  });
+
+  it('uses the latest published reverseMode for listc and preserves the row output format', async () => {
+    store.publishTaskSnapshot(snapshot(false, ['blue'], 1));
+    log.mockClear();
+    await (globalThis as any).dbg.listc();
+    await flushCommandWork();
+    const forwardOutput = log.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(forwardOutput).toContain('question text');
+    expect(forwardOutput).not.toContain('answer text');
+
+    log.mockClear();
+    store.publishTaskSnapshot(snapshot(true, ['blue'], 2));
+    await (globalThis as any).dbg.listc();
+    await flushCommandWork();
+    const reverseOutput = log.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(reverseOutput).toContain('answer text');
+    expect(reverseOutput).not.toContain('question text');
+    expect(getAppSettingValue).not.toHaveBeenCalled();
+
+    log.mockClear();
+    await (globalThis as any).dbg.list();
+    await flushCommandWork();
+    const bothDirectionsOutput = log.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(bothDirectionsOutput).toContain('question text');
+    expect(bothDirectionsOutput).toContain('answer text');
+  });
+
+  it('queries selected topics from the latest snapshot regardless of legacy mirror state', async () => {
+    store.publishTaskSnapshot(snapshot(false, ['blue'], 1));
+    await (globalThis as any).dbg.getSelTopicItems();
+    expect(db.executeSql).toHaveBeenLastCalledWith(
+      'SELECT * FROM phrases WHERE topic IN (?)', ['blue'],
+    );
+
+    store.publishTaskSnapshot(snapshot(false, ['green', 'amber'], 2));
+    await (globalThis as any).dbg.getSelTopicItems();
+    expect(db.executeSql).toHaveBeenLastCalledWith(
+      'SELECT * FROM phrases WHERE topic IN (?,?)', ['green', 'amber'],
+    );
+    expect(getSelectedTaskTopics).not.toHaveBeenCalled();
+  });
+
+  it('keeps debug API names and safely stops task-reading commands before snapshot publication', async () => {
+    const api = (globalThis as any).dbg;
+    expect(api).toEqual(expect.objectContaining({list: expect.any(Function), listc: expect.any(Function), getSelTopicItems: expect.any(Function)}));
+
+    await api.listc();
+    await expect(api.getSelTopicItems()).resolves.toEqual([]);
+    expect(openSpeechDb).not.toHaveBeenCalled();
+    expect(db.executeSql).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('No confirmed task snapshot'));
+    expect(getAppSettingValue).not.toHaveBeenCalled();
+    expect(getSelectedTaskTopics).not.toHaveBeenCalled();
+  });
+
+  it('skips the topic query when the snapshot has no valid selected task or topic list', async () => {
+    store.publishTaskSnapshot({
+      taskList: snapshot(false, ['blue'], 1).taskList,
+      selectedTaskName: 'missing', revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'phrase-1',
+    });
+    await expect((globalThis as any).dbg.getSelTopicItems()).resolves.toEqual([]);
+    expect(db.executeSql).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no valid selected task topics'));
+  });
+});

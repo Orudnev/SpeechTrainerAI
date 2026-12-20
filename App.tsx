@@ -60,7 +60,7 @@ export default function App() {
       }
     })();
     if (__DEV__) {
-      registerDebugApi();
+      registerDebugApi(taskState);
     }
   }, [taskManager]);
   const [currPage, setCurrPage] = useState<TPages>('main');

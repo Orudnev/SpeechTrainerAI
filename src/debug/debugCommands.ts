@@ -1,11 +1,10 @@
 import { DeviceEventEmitter } from "react-native";
 import {
   applyAppSettingsPayload,
-  getAppSettingValue,
-  getSelectedTaskTopics,
   saveAppSettingsToDb,
   setAppSettingValue,
 } from "../db/settings";
+import type {SharedTaskSnapshot} from '../application/AppContext';
 import {
   initSpeechDb,
   seedSpeechDbIfEmpty,
@@ -84,8 +83,7 @@ export async function synchLocalToCloud() {
   console.log("Local database synchronized to cloud");
 }
 
-function printRows(rows: SpItem[],allDirections:boolean) {
-  const isReverse = getAppSettingValue<boolean>("reverseMode");
+function printRows(rows: SpItem[],allDirections:boolean,snapshot: SharedTaskSnapshot) {
   const fml = (o:any, length: number) => {
     return o.toString().padEnd(length, " ").substr(0,length);
   };
@@ -99,7 +97,7 @@ function printRows(rows: SpItem[],allDirections:boolean) {
     let str2 = `${fml(r.topic,15)}cntr:${fmr(r.cntr, 5)} dr:${fmr(r.dr.toFixed(0),5)} dwr:${fmr(r.dwr.toFixed(0),5)} correctr:${fmr(r.correctr, 5)} streakr:${fmr(r.streakr, 5)} intr:${fmr(r.intr, 10)} mssr:${fmr(MSS(r,true),4)} ${r.a} variants:${r.variants}`;
     if(allDirections){
       console.log(`${str1}\n    ${str2}\n`);
-    } else if(isReverse){
+    } else if(snapshot.reverseMode){
       console.log(`${lineNum} ${str2}`);
     } else {  
       console.log(str1);
@@ -107,7 +105,11 @@ function printRows(rows: SpItem[],allDirections:boolean) {
   }
 }
 
-async function listimpl(predicate?:()=>boolean,allDirections:boolean=true) {
+async function listimpl(predicate: (() => boolean) | undefined,allDirections:boolean,snapshot: SharedTaskSnapshot | null) {
+  if (!snapshot) {
+    console.warn('No confirmed task snapshot is available; rows were not printed');
+    return;
+  }
   const db = await openSpeechDb();
   const res = await db.executeSql(`SELECT * FROM phrases ORDER BY topic;`);
   let allRows = res[0].rows;
@@ -118,15 +120,15 @@ async function listimpl(predicate?:()=>boolean,allDirections:boolean=true) {
   if(predicate){
     rows = rows.filter(predicate);
   } 
-  printRows(rows,allDirections);
+  printRows(rows,allDirections,snapshot);
 }
 
-export async function list(predicate?:()=>boolean) {
-  listimpl(predicate,true);
+export async function list(predicate?:()=>boolean,snapshot: SharedTaskSnapshot | null = null) {
+  listimpl(predicate,true,snapshot);
 }
 
-export async function listc(predicate?:()=>boolean) {
-  listimpl(predicate,false);
+export async function listc(predicate?:()=>boolean,snapshot: SharedTaskSnapshot | null = null) {
+  listimpl(predicate,false,snapshot);
 }
 
 export function fireSpeechResultEvent(recognizedText: string) {
@@ -146,9 +148,19 @@ export function fireSpeechResultEvent(recognizedText: string) {
   }));
 }
 
-export async function getSelTopicItems(): Promise<SpItem[]> {
-  const selectedTopics = getSelectedTaskTopics();
-  if (!selectedTopics || !Array.isArray(selectedTopics)) return [];
+export async function getSelTopicItems(snapshot: SharedTaskSnapshot | null = null): Promise<SpItem[]> {
+  if (!snapshot) {
+    console.warn('No confirmed task snapshot is available; selected-topic query was skipped');
+    return [];
+  }
+  const selectedTasks = snapshot.taskList.filter(task => task.name === snapshot.selectedTaskName);
+  if (selectedTasks.length !== 1 || !Array.isArray(selectedTasks[0].selectedTopics) ||
+    !selectedTasks[0].selectedTopics.every(topic => typeof topic === 'string')) {
+    console.warn('Confirmed task snapshot has no valid selected task topics; query was skipped');
+    return [];
+  }
+  const selectedTopics = selectedTasks[0].selectedTopics;
+  if (selectedTopics.length === 0) return [];
   
   // Build the SQL query with placeholders for IN clause
   const placeholders = selectedTopics.map(() => '?').join(',');
@@ -156,7 +168,7 @@ export async function getSelTopicItems(): Promise<SpItem[]> {
   
   // Execute the query
   const db = await openSpeechDb();
-  const res = await db.executeSql(sql, selectedTopics);
+  const res = await db.executeSql(sql, [...selectedTopics]);
   // Extract rows
 
   let rows: SpItem[] = [];
