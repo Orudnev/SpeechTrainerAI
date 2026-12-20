@@ -24,7 +24,7 @@ import {
   saveTaskSettingsProjectionToDb,
   TaskCursorPersistenceOutcomeUnknownError,
 } from '../src/db/settings';
-import {advanceTaskCursorIfActive, LearnTask} from '../src/helpers/getNextItemUid';
+import {LearnTask} from '../src/helpers/getNextItemUid';
 import {AppContextStore} from '../src/application/AppContext';
 import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
 import {TaskManager} from '../src/application/TaskManager';
@@ -115,32 +115,6 @@ describe('task cursor settings persistence', () => {
     control.reject(new Error('transaction rolled back'));
 
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
-  });
-
-  test('integrated cancellation during save leaves both live and persisted cursor at the old position', async () => {
-    let cancelled = false;
-    const liveTask = getAppSettingValue<LearnTask[]>('taskList')[0];
-    const advancing = advanceTaskCursorIfActive(
-      liveTask,
-      false,
-      () => cancelled,
-      (projected, isCancelled, context) => saveTaskCursorProjectionToDb(
-        projected, confirmedTaskState([liveTask]), isCancelled, context,
-      ),
-      error => { throw error; },
-    );
-    await new Promise<void>(resolve => setImmediate(resolve));
-
-    expect(queries[0].sql).toBe('DELETE FROM appSettings;');
-    expect(liveTask.indf).toBe(0);
-    cancelled = true;
-    queries[0].success?.(tx, {});
-    expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
-    control.reject(new Error('transaction rolled back'));
-
-    await expect(advancing).resolves.toBeNull();
-    expect(liveTask.indf).toBe(0);
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
   });
 
   test('aborts if cancellation arrives while the projected INSERT is pending', async () => {
@@ -504,43 +478,6 @@ describe('task cursor settings persistence', () => {
     queries[queryStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
     expect(JSON.parse(String(queries[queryStart + 1].params[0])).asrModelType).toBe('openai');
-    queries[queryStart + 1].success?.(tx, {});
-    control.resolve();
-    await nextSave;
-  });
-
-  test('queues an independent setting change behind a full cursor snapshot', async () => {
-    const liveTask = getAppSettingValue<LearnTask[]>('taskList')[0];
-    const cursorAdvance = advanceTaskCursorIfActive(
-      liveTask,
-      false,
-      () => false,
-      (projected, isCancelled, context) => saveTaskCursorProjectionToDb(
-        projected, confirmedTaskState([liveTask]), isCancelled, context,
-      ),
-      error => { throw error; },
-    );
-    await new Promise<void>(resolve => setImmediate(resolve));
-    const settingUpdate = setAppSettingValue('groupingPeriod', '5 minutes');
-    expect(getAppSettingValue<string>('groupingPeriod')).toBe('1 minute');
-
-    queries[0].success?.(tx, {});
-    queries[1].success?.(tx, {});
-    control.resolve();
-    await cursorAdvance;
-    await settingUpdate;
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
-    expect(getAppSettingValue<string>('groupingPeriod')).toBe('5 minutes');
-
-    mockPersistedSettingsSnapshot({taskList: [{...task, indf: 1}], selectedTaskName: task.name, reverseMode: false});
-    const queryStart = queries.length;
-    const nextSave = saveAppSettingsToDb();
-    await flushAsyncQueueMicrotasks();
-    queries[queryStart].success?.(tx, {});
-    await flushAsyncQueueMicrotasks();
-    const nextSnapshot = JSON.parse(String(queries[queryStart + 1].params[0]));
-    expect(nextSnapshot.taskList[0].indf).toBe(1);
-    expect(nextSnapshot.groupingPeriod).toBe('5 minutes');
     queries[queryStart + 1].success?.(tx, {});
     control.resolve();
     await nextSave;

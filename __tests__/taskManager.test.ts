@@ -101,6 +101,55 @@ describe('TaskManager', () => {
     expect(repository.persistCursor.mock.calls[0][2]()).toBe(false);
   });
 
+  it('does not publish or advance the confirmed snapshot when cursor persistence is not committed', async () => {
+    const {context, manager, repository} = setup();
+    const before = context.getTaskSnapshot();
+    const observed: number[] = [];
+    context.subscribeTask(snapshot => observed.push(snapshot.revision));
+    repository.persistCursor.mockResolvedValueOnce({status: 'not-committed', reason: 'cancelled-before-commit'});
+
+    const result = await runTaskTrainingCommand('cancelled-cursor-advance', command => manager.advanceCursor({
+      taskName: seed.name,
+      direction: 'forward',
+      expectedCursor: seed.indf,
+      expectedRevision: before!.revision,
+      phraseUid: 'two',
+      isCancelled: () => true,
+    }, command));
+
+    expect(result).toMatchObject({status: 'not-committed'});
+    expect(context.getTaskSnapshot()).toBe(before);
+    expect(observed).toEqual([]);
+    expect(repository.publish).not.toHaveBeenCalled();
+  });
+
+  it('publishes the cursor snapshot only after persistence confirms commit', async () => {
+    const {context, manager, repository} = setup();
+    const before = context.getTaskSnapshot();
+    let resolvePersistence!: (outcome: {status: 'committed'}) => void;
+    repository.persistCursor.mockReturnValueOnce(new Promise(resolve => { resolvePersistence = resolve; }));
+    const observed: Array<[number, string | null]> = [];
+    context.subscribeTask(snapshot => observed.push([snapshot.taskList[0].indf, snapshot.phraseUid]));
+
+    const advancing = runTaskTrainingCommand('pending-cursor-commit', command => manager.advanceCursor({
+      taskName: seed.name,
+      direction: 'forward',
+      expectedCursor: seed.indf,
+      expectedRevision: before!.revision,
+      phraseUid: 'two',
+    }, command));
+    await Promise.resolve();
+    expect(repository.persistCursor).toHaveBeenCalledTimes(1);
+    expect(context.getTaskSnapshot()).toBe(before);
+    expect(observed).toEqual([]);
+
+    resolvePersistence({status: 'committed'});
+    await expect(advancing).resolves.toMatchObject({status: 'committed'});
+    expect(context.getTaskSnapshot()).toMatchObject({revision: before!.revision + 1, phraseUid: 'two'});
+    expect(context.getTaskSnapshot()?.taskList[0].indf).toBe(1);
+    expect(observed).toEqual([[1, 'two']]);
+  });
+
   it('publishes preserve-current Save As once after persistence and retains phrase and direction', async () => {
     const {context, manager, repository} = setup();
     context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, phraseUid: 'two', reverseMode: true,
