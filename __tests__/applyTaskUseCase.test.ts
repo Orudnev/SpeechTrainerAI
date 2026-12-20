@@ -79,16 +79,21 @@ describe('ApplyTaskUseCase', () => {
     expect(state.manager.publishAppliedCompatibilityProjection).not.toHaveBeenCalled();
   });
 
-  it('does not report Apply success when compatibility mirror publication fails', async () => {
-    const state = setup(async () => ({status: 'committed'}));
+  it('reports mirror failure after successful AppContext publication with the exact published snapshot', async () => {
+    const after = jest.fn();
+    const state = setup(async () => ({status: 'committed'}), {after});
     (state.manager.publishAppliedCompatibilityProjection as jest.Mock).mockImplementation(() => {
       throw new Error('mirror publication failed');
     });
 
     const result = await state.useCase.execute(projection);
 
-    expect(result).toMatchObject({status: 'persisted-publication-failed'});
-    expect(state.app.getTaskSnapshot()).toMatchObject({selectedTaskName: 'B'});
+    expect(result).toMatchObject({status: 'applied-mirror-publication-failed', error: new Error('mirror publication failed')});
+    expect(result.status).toBe('applied-mirror-publication-failed');
+    expect(result.snapshot).toBe(state.app.getTaskSnapshot());
+    expect(result.snapshot).toMatchObject({selectedTaskName: 'B', phraseUid: 'new-0'});
+    await Promise.resolve();
+    expect(after).toHaveBeenCalledWith(result.snapshot);
   });
 
   it('retains A for definite persistence failure and unknown Apply outcome', async () => {

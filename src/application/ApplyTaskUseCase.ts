@@ -6,6 +6,7 @@ import {assertActiveTaskTrainingCommandContext, runTaskTrainingCommand} from '..
 
 export type ApplyTaskResult =
   | {status: 'applied'; snapshot: SharedTaskSnapshot}
+  | {status: 'applied-mirror-publication-failed'; snapshot: SharedTaskSnapshot; error: unknown}
   | {status: 'cancelled'}
   | {status: 'failed'; kind: 'stale' | 'not-committed' | 'unknown' | 'error'; error?: unknown}
   | {status: 'persisted-publication-failed'; snapshot: SharedTaskSnapshot; error: unknown};
@@ -58,7 +59,11 @@ export class ApplyTaskUseCase {
           const phraseSelection = this.trainingController.resolvePhraseSelectionForCurrentDirection(candidate);
           const coordinatedCandidate = {...candidate, phraseUid: phraseSelection.phraseUid};
           const published = this.appContext.publishAppliedSnapshot(coordinatedCandidate);
-          this.taskManager.publishAppliedCompatibilityProjection(published, context);
+          try {
+            this.taskManager.publishAppliedCompatibilityProjection(published, context);
+          } catch (error) {
+            return {status: 'applied-mirror-publication-failed', snapshot: published, error};
+          }
           return {status: 'applied', snapshot: published};
         } catch (error) {
           // Persistence is confirmed. Keep this distinct; compensation would violate Apply policy.
@@ -70,7 +75,7 @@ export class ApplyTaskUseCase {
       return {status: 'failed', kind: 'error', error};
     }
 
-    if (result.status === 'applied' && this.afterPublication) {
+    if ((result.status === 'applied' || result.status === 'applied-mirror-publication-failed') && this.afterPublication) {
       // Queue execution has completed: runtime/speech work cannot hold FIFO or change Apply's result.
       const appliedSnapshot = result.snapshot;
       void Promise.resolve().then(() => this.afterPublication!(appliedSnapshot)).catch(this.onPostPublicationError);

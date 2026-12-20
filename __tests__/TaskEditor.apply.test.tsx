@@ -66,7 +66,7 @@ jest.mock('../src/db/speechDb', () => ({
 }));
 
 function makeTree(
-  applyResult?: 'applied' | 'cancelled' | 'stale' | 'not-committed' | 'unknown' | 'error' | 'persisted-publication-failed',
+  applyResult?: 'applied' | 'applied-mirror-publication-failed' | 'cancelled' | 'stale' | 'not-committed' | 'unknown' | 'error' | 'persisted-publication-failed',
   existingStore?: AppContextStore,
 ) {
   const store = existingStore ?? new AppContextStore();
@@ -120,6 +120,11 @@ function makeTree(
   if (applyResult === 'stale') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'stale'});
   if (applyResult === 'error') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'error', error: new Error('storage unavailable')});
   if (applyResult === 'persisted-publication-failed') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'persisted-publication-failed', snapshot: store.getTaskSnapshot()!, error: new Error('publish failed')});
+  if (applyResult === 'applied-mirror-publication-failed') {
+    const current = store.getTaskSnapshot()!;
+    const published = store.publishAppliedSnapshot({...current, revision: current.revision + 1, commandGeneration: current.commandGeneration + 1});
+    jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'applied-mirror-publication-failed', snapshot: published, error: new Error('mirror failed')});
+  }
   return {store, manager, trainingController, useCase};
 }
 
@@ -180,6 +185,19 @@ describe('TaskEditor Apply migration', () => {
     expect(store.getTaskSnapshot()?.revision).toBe(3);
     expect(notifications).toEqual([2, 3]);
     await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps the published AppContext state and reports mirror failure without locking or retrying Apply', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const {tree, store, useCase} = await renderReady('applied-mirror-publication-failed');
+    await dirtyAndApply(tree);
+    expect((useCase as any).execute).toHaveBeenCalledTimes(1);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    expect(JSON.stringify(tree.toJSON())).not.toContain('could not publish the new state');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('published to AppContext'), expect.any(Error));
+    expect(store.getTaskSnapshot()?.revision).toBe(2);
+    await act(async () => { tree.unmount(); });
+    warn.mockRestore();
   });
 
   it.each([

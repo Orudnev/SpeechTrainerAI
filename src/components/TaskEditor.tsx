@@ -593,6 +593,9 @@ export function TaskEditor() {
         setApplyError('Task changes were saved, but the app could not publish the new state. Do not retry automatically.');
         return;
       }
+      if (result.status === 'applied-mirror-publication-failed') {
+        console.warn('Task was applied and published to AppContext, but the compatibility mirror update failed', result.error);
+      }
 
       const confirmedTasks: LearnTask[] = result.snapshot.taskList.map(task => ({
         ...task,
