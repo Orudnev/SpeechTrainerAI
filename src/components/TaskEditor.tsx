@@ -12,13 +12,7 @@ import { Appbar, Button, Chip, DataTable, TextInput } from 'react-native-paper';
 import Toolbar from './Toolbar';
 import {AppContext} from '../application/AppReactContext';
 import type {SharedTaskSnapshot} from '../application/AppContext';
-import {
-  getAppSettingValue,
-  publishTaskList,
-  runTaskTrainingCommand,
-  saveTaskSettingsProjectionToDb,
-  SettingsSnapshotOutcomeUnknownError,
-} from '../db/settings';
+import { runTaskTrainingCommand } from '../db/settings';
 import {
   initSpeechDb,
   loadAllPhrases,
@@ -222,31 +216,6 @@ function TaskSlider({
       </View>
     </View>
   );
-}
-
-/** Legacy standalone ErrorItems compatibility path; not used by task editing or matched processing. */
-export async function addItemToErrorTask(item: SpItem) {
-  await runTaskTrainingCommand('append-error-item-task', async context => {
-  const taskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({
-    ...task,
-    itemUids: [...task.itemUids],
-    selectedTopics: [...task.selectedTopics],
-  }));
-  const errTask = taskList.find(t => t.name == ErrorItemsTask);
-  if (!errTask) {
-    taskList.push({ name: ErrorItemsTask, itemUids: [item.uid], plannedDayItemCount: 10, selectedTopics: [ErrorItemsTaskTopic], maxFreshItemCount: 0, indf: 0, indr: 0 });
-  } else {
-    if(errTask.itemUids.length+1>errTask.plannedDayItemCount){
-      errTask.itemUids.pop();
-    }
-    errTask.itemUids.push(item.uid);
-  }
-  const selectedTaskName = getAppSettingValue<string>('selectedTaskName');
-  const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context);
-  if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
-  if (outcome.status !== 'committed') throw new Error('ErrorItems settings were not committed');
-  publishTaskList(taskList, context);
-  });
 }
 
 export function TaskEditor() {

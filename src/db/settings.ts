@@ -261,19 +261,6 @@ function publishCommandSettingsSnapshot(
   }
 }
 
-export function publishTaskList(taskList: LearnTask[], context: CommandContext): void {
-  trainingRuntime.assertActiveContext(context);
-  const isolatedTaskList = cloneTaskList(taskList);
-  const selectedTask = normalizeSelectedTask(
-    getAppSettingValue<string>('selectedTaskName'),
-    isolatedTaskList,
-    getAppSettingOrFail('selectedTaskName').defaultValue,
-  );
-  getAppSettingOrFail('taskList').value = isolatedTaskList;
-  getAppSettingOrFail('selectedTaskName').value = selectedTask;
-  recordConfirmedTaskSettings(context.generation);
-}
-
 export function publishTaskSettings(
   taskList: LearnTask[],
   selectedTaskName: string,

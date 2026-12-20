@@ -49,11 +49,9 @@ jest.mock('../src/db/settings', () => ({
     return undefined;
   }),
   loadAppSettingsFromDb: jest.fn(async () => undefined),
-  publishTaskList: jest.fn(),
   publishTaskSettings: jest.fn(),
   runTaskTrainingCommand: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 1, command: 'test'})),
   saveTaskSettingsProjectionToDb: jest.fn(async () => ({status: 'committed'})),
-  SettingsSnapshotOutcomeUnknownError: class extends Error {},
 }));
 jest.mock('../src/db/speechDb', () => ({
   MSS: jest.fn(() => 0),
@@ -376,7 +374,6 @@ describe('TaskEditor Apply migration', () => {
     expect(tree.root.findByProps({testID: 'chip-topic-a'}).props.accessibilityState.selected).toBe(true);
     expect(settings.loadAppSettingsFromDb).not.toHaveBeenCalled();
     expect(settings.saveTaskSettingsProjectionToDb).not.toHaveBeenCalled();
-    expect(settings.publishTaskList).not.toHaveBeenCalled();
     expect(settings.publishTaskSettings).not.toHaveBeenCalled();
     expect((useCase as any).execute).not.toHaveBeenCalled();
     await act(async () => { tree.unmount(); });
@@ -422,7 +419,6 @@ describe('TaskEditor Apply migration', () => {
     expect(notifications).toEqual([2]);
     expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Second Task');
     expect(settings.saveTaskSettingsProjectionToDb).not.toHaveBeenCalled();
-    expect(settings.publishTaskList).not.toHaveBeenCalled();
     expect(settings.publishTaskSettings).not.toHaveBeenCalled();
     await act(async () => { tree.unmount(); });
   });
