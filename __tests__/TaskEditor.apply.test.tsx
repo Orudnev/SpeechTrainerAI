@@ -42,7 +42,6 @@ jest.mock('react-native-element-dropdown', () => {
 });
 jest.mock('../src/components/Toolbar', () => ({__esModule: true, default: ({children}: any) => children}));
 jest.mock('../src/db/settings', () => ({
-  commitTaskSettingsProjection: jest.fn(async () => undefined),
   getAppSettingValue: jest.fn((key: string) => {
     if (key === 'taskList') return [{...mockInitialTask, selectedTopics: [...mockInitialTask.selectedTopics], itemUids: [...mockInitialTask.itemUids]}];
     if (key === 'selectedTaskName') return 'Default Task';
@@ -174,7 +173,6 @@ describe('TaskEditor Apply migration', () => {
     expect(manager.prepareProjection).toHaveBeenCalledWith(expect.objectContaining({draft: expect.objectContaining({taskName: 'Default Task'})}));
     expect((useCase as any).execute).toHaveBeenCalledTimes(1);
     expect(manager.publishAppliedCompatibilityProjection).toHaveBeenCalledTimes(1);
-    expect(require('../src/db/settings').commitTaskSettingsProjection).not.toHaveBeenCalled();
     expect(notifications).toEqual([2]);
     expect(store.getTaskSnapshot()?.taskList[0].indf).toBe(0);
     expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);

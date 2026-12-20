@@ -1,3 +1,4 @@
+import {expect} from '@jest/globals';
 import {AppContextStore, SharedTaskSnapshot} from '../src/application/AppContext';
 import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
 import {ApplyPersistenceUnknownError, PreparedTaskProjection, TaskManager} from '../src/application/TaskManager';
@@ -37,9 +38,13 @@ function setup(commit: (context: unknown) => Promise<unknown>, options: {assertA
 }
 
 describe('ApplyTaskUseCase', () => {
-  it('waits for persistence, then publishes the exact confirmed candidate atomically once', async () => {
+  it('waits behind an active cursor command, then publishes the confirmed candidate atomically once after persistence', async () => {
+    let releaseCursor!: () => void;
+    const cursor = runTaskTrainingCommand('pending-cursor', () => new Promise<void>(resolve => { releaseCursor = resolve; }));
     let finish!: (result: unknown) => void;
-    const {app, candidate, useCase, manager, publicationOrder} = setup(() => new Promise(resolve => { finish = resolve; }));
+    const {app, candidate, useCase, manager, publicationOrder} = setup(() => new Promise(resolve => { finish = resolve; }), {
+      runtime: {run: runTaskTrainingCommand, assertActiveContext: assertActiveTaskTrainingCommandContext},
+    });
     const received: SharedTaskSnapshot[] = [];
     app.subscribeTask(snapshot => {
       received.push(snapshot);
@@ -47,6 +52,14 @@ describe('ApplyTaskUseCase', () => {
     });
     const applying = useCase.execute(projection);
     await Promise.resolve();
+    try {
+      expect(manager.commitProjection).not.toHaveBeenCalled();
+      expect(received).toHaveLength(0);
+    } finally {
+      releaseCursor();
+    }
+    await cursor;
+    expect(manager.commitProjection).toHaveBeenCalledTimes(1);
     expect(received).toHaveLength(0);
     finish({status: 'committed', value: candidate.taskList[0], snapshot: candidate});
     const result = await applying;

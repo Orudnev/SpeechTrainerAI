@@ -349,20 +349,6 @@ export function setAppSettingValue(name: TSettingName, value: any): Promise<void
   });
 }
 
-export function getConfirmedTaskSettingsSnapshot(): {
-  revision: number;
-  commandGeneration: number;
-  taskList: LearnTask[];
-  selectedTaskName: string;
-} {
-  return {
-    revision: confirmedTaskSettingsRevision,
-    commandGeneration: latestConfirmedCommandGeneration,
-    taskList: getAppSettingValue<LearnTask[]>('taskList'),
-    selectedTaskName: getAppSettingValue<string>('selectedTaskName'),
-  };
-}
-
 /** Read-only serializable settings metadata for export/backup consumers. */
 export function getAppSettingsSnapshot(): TsettingsItem[] {
   return AppSettings.map(item => ({
@@ -674,19 +660,6 @@ export async function saveTaskSettingsProjectionToDb(
   return writeSettingsSnapshot(db, payload, () => false, isOwnerActive);
 }
 
-/** Queue TaskEditor Apply/Save as and publish only the snapshot that committed. */
-export async function commitTaskSettingsProjection(
-  taskList: LearnTask[],
-  selectedTaskName: string,
-): Promise<void> {
-  await runTaskTrainingCommand('task-editor-apply-or-save-as', async context => {
-    const outcome = await saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context);
-    if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
-    if (outcome.status !== 'committed') throw new Error('Task settings projection was not committed');
-    publishTaskSettings(taskList, selectedTaskName, context);
-  });
-}
-
 async function readPersistedSettingsSnapshot(): Promise<Record<TSettingName, any>> {
   await initSpeechDb();
   const db = await openSpeechDb();
@@ -764,11 +737,3 @@ export function retryTaskTrainingReconciliation(): Promise<void> {
 export function cancelTaskTrainingReconciliation(): void {
   trainingRuntime.cancelActiveReconciliation();
 }
-
-export function getSelectedTaskTopics(): string[] {
-  const taskList = getAppSettingValue<LearnTask[]>('taskList');
-  const selectedTask = getAppSettingValue<string>('selectedTaskName');
-  const currentTask = taskList.find(task => task.name === selectedTask);
-  return currentTask?.selectedTopics ?? [];
-}
-

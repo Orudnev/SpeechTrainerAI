@@ -1,7 +1,6 @@
 jest.mock('../src/db/settings', () => ({
   applyAppSettingsPayload: jest.fn(),
   getAppSettingValue: jest.fn(() => { throw new Error('legacy settings mirror must not be read'); }),
-  getSelectedTaskTopics: jest.fn(() => { throw new Error('legacy settings mirror must not be read'); }),
   saveAppSettingsToDb: jest.fn(),
   setAppSettingValue: jest.fn(),
 }));
@@ -23,7 +22,7 @@ jest.mock('../src/OAuth/siwc', () => ({SiwcStreamTest: jest.fn(), SiwcTest: jest
 jest.mock('../src/speech/sound/SoundEffectsService', () => ({SoundEffectsService: {play: jest.fn()}}));
 
 import {AppContextStore, SharedTaskSnapshot} from '../src/application/AppContext';
-import {getAppSettingValue, getSelectedTaskTopics} from '../src/db/settings';
+import {getAppSettingValue} from '../src/db/settings';
 import {openSpeechDb} from '../src/db/speechDb';
 import {registerDebugApi} from '../src/debug/registerDebugApi';
 
@@ -111,7 +110,6 @@ describe('debug task-state consumers use the current AppContext snapshot', () =>
     expect(db.executeSql).toHaveBeenLastCalledWith(
       'SELECT * FROM phrases WHERE topic IN (?,?)', ['green', 'amber'],
     );
-    expect(getSelectedTaskTopics).not.toHaveBeenCalled();
   });
 
   it('keeps debug API names and safely stops task-reading commands before snapshot publication', async () => {
@@ -124,7 +122,6 @@ describe('debug task-state consumers use the current AppContext snapshot', () =>
     expect(db.executeSql).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('No confirmed task snapshot'));
     expect(getAppSettingValue).not.toHaveBeenCalled();
-    expect(getSelectedTaskTopics).not.toHaveBeenCalled();
   });
 
   it('skips the topic query when the snapshot has no valid selected task or topic list', async () => {

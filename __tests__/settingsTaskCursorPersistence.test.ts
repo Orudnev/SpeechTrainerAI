@@ -9,9 +9,7 @@ jest.mock('../src/db/speechDb', () => {
 
 import {
   applyAppSettingsPayload,
-  commitTaskSettingsProjection,
   clearPendingTrainingCommands,
-  getConfirmedTaskSettingsSnapshot,
   getAppSettingValue,
   publishTaskSettings,
   runTaskTrainingCommand,
@@ -298,9 +296,6 @@ describe('task cursor settings persistence', () => {
     const second = getAppSettingValue<LearnTask[]>('taskList');
     expect(second).toHaveLength(1);
     expect(second[0]).toMatchObject({indf: 0, indr: 0, itemUids: ['first', 'second'], selectedTopics: []});
-    const snapshot = getConfirmedTaskSettingsSnapshot();
-    snapshot.taskList[0].itemUids.pop();
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].itemUids).toEqual(['first', 'second']);
     expect(getAppSettingValue<string[][]>('synonyms')[0]).toEqual(["he's", 'he is']);
   });
 
@@ -481,25 +476,6 @@ describe('task cursor settings persistence', () => {
     queries[queryStart + 1].success?.(tx, {});
     control.resolve();
     await nextSave;
-  });
-
-  test('TaskEditor projection waits behind an active cursor command and publishes after commit', async () => {
-    let release!: () => void;
-    const blocker = runTaskTrainingCommand('pending-cursor', async () => new Promise<void>(resolve => { release = resolve; }));
-    const committing = commitTaskSettingsProjection([{...task, indf: 1}], 'Cursor task');
-    await Promise.resolve();
-    expect(queries).toHaveLength(0);
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
-
-    release();
-    await blocker;
-    await new Promise<void>(resolve => setImmediate(resolve));
-    queries[0].success?.(tx, {});
-    queries[1].success?.(tx, {});
-    control.resolve();
-    await committing;
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
-    expect(getAppSettingValue<string>('selectedTaskName')).toBe('Cursor task');
   });
 
   test('external settings replacement is queued and published only after its snapshot commits', async () => {
