@@ -73,12 +73,8 @@ export class TaskManager {
   prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number; maxFreshItemCount: number}; items: readonly SpItem[]; now: number}): PreparedTaskProjection {
     const confirmed = this.getSnapshot();
     if (!confirmed) throw new Error('Task snapshot must be loaded before preparing a projection');
-    const errorTasks = confirmed.taskList.filter(task => task.name === ErrorItemsTask);
-    if (errorTasks.length > 1) throw new Error('ErrorItems task identity is ambiguous');
-    const errorTask = errorTasks[0];
-    const errorItemUids = [...(errorTask?.itemUids ?? [])];
     const reverseMode = confirmed.reverseMode;
-    const itemUids = buildTaskItems({items: input.items.map(item => ({...item})), selectedTopics: [...input.draft.selectedTopics], errorItemUids,
+    const itemUids = buildTaskItems({items: input.items.map(item => ({...item})), selectedTopics: [...input.draft.selectedTopics],
       plannedDayItemCount: input.draft.plannedDayItemCount, maxFreshItemCount: input.draft.maxFreshItemCount,
       isReverse: reverseMode, now: input.now}).map(item => item.uid);
     return freezeProjection({baseRevision: confirmed.revision, reverseMode, taskName: input.draft.taskName,

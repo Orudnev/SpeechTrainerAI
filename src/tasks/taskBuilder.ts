@@ -9,7 +9,6 @@ export const ErrorItemsTaskTopic = 'Err';
 export type TaskBuildInput = {
   items: SpItem[];
   selectedTopics: string[];
-  errorItemUids: string[];
   plannedDayItemCount: number;
   maxFreshItemCount: number;
   isReverse: boolean;
@@ -21,19 +20,15 @@ export function buildTaskItems(input: TaskBuildInput): SpItem[] {
   const {
     items,
     selectedTopics,
-    errorItemUids,
     plannedDayItemCount,
     maxFreshItemCount,
     isReverse,
     now,
   } = input;
 
-  const selectedItems = selectedTopics.includes(ErrorItemsTaskTopic)
-    ? items.filter(item => errorItemUids.includes(item.uid))
-    : items.filter(
-        item =>
-          selectedTopics.length === 0 || selectedTopics.includes(item.topic),
-      );
+  const selectedItems = items.filter(
+    item => selectedTopics.length === 0 || selectedTopics.includes(item.topic),
+  );
 
   return createTaskDomainItems(
     selectedItems,

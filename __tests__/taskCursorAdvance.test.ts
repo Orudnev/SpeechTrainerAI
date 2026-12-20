@@ -23,7 +23,6 @@ import {
   CursorTransitionOutcomeUnknownError,
   getItemUid,
   getNextTaskCursor,
-  getTaskItemIndex,
   LearnTask,
 } from '../src/helpers/getNextItemUid';
 
@@ -186,9 +185,8 @@ describe('task cursor advancement', () => {
     expect(taskList[0].indf).toBe(0);
   });
 
-  test('a missing next phrase is reported as absent while preserving the cursor transition', async () => {
+  test('advances the cursor after persistence succeeds', async () => {
     const activeTask = taskList[0];
-    expect(getTaskItemIndex([], activeTask, false)).toBe(-1);
 
     await advanceTaskCursorIfActive(
       activeTask,
@@ -199,7 +197,6 @@ describe('task cursor advancement', () => {
     );
 
     expect(taskList[0].indf).toBe(1);
-    expect(getTaskItemIndex([], activeTask, false)).toBe(-1);
   });
 
   test('concurrent transitions execute in FIFO order after each persisted cursor', async () => {

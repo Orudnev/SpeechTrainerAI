@@ -123,11 +123,15 @@ function calculateTaskEditorTableData(
     task => task.name === selectedTaskName,
   );
   const selectedTopics = currentTask?.selectedTopics ?? [];
-  const errorItemUids = sourceTaskList.find(task => task.name === ErrorItemsTask)?.itemUids ?? [];
+  const isErrorItemsPreview = selectedTopics.includes(ErrorItemsTaskTopic);
+  const errorItemUids =
+    sourceTaskList.find(task => task.name === ErrorItemsTask)?.itemUids ?? [];
+  const previewItems = isErrorItemsPreview
+    ? allItems.filter(item => errorItemUids.includes(item.uid))
+    : allItems;
   const nextTaskItems = buildTaskItems({
-    items: allItems,
-    selectedTopics,
-    errorItemUids,
+    items: previewItems,
+    selectedTopics: isErrorItemsPreview ? [] : selectedTopics,
     plannedDayItemCount: plannedDayItemCountInput,
     maxFreshItemCount: maxFreshItemCountInput,
     isReverse,

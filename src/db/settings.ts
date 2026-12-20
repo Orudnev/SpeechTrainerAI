@@ -339,16 +339,6 @@ export function getAppSettingValue<T = any>(name: TSettingName): T {
   return clonePlainSettingValue(result) as T;
 }
 
-export function getSelectedTask():LearnTask|undefined{
-  const selTaskName = getAppSettingValue<string>('selectedTaskName');
-  const selTaskData = getAppSettingValue<LearnTask[]>('taskList').find(t=>t.name === selTaskName);
-  if(selTaskData){
-    return selTaskData;
-  } else {
-    return undefined;
-  }    
-}
-
 export function setAppSettingValue(name: TSettingName, value: any): Promise<void> {
   if (name === 'taskList' || name === 'selectedTaskName' || name === 'reverseMode') {
     throw new Error(`${name} must be published through its queue-owned state API`);

@@ -136,14 +136,18 @@ describe('TaskManager', () => {
     expect(getTaskTrainingReconciliationDiagnostics().some(entry => entry.command === 'apply-unknown-no-recovery')).toBe(false);
   });
 
-  it('requires a loaded snapshot and rejects ambiguous ErrorItems identity', () => {
+  it('requires a loaded snapshot and prepares ordinary tasks without reading ErrorItems', () => {
     const empty = new TaskManager(new AppContextStore(), {read: jest.fn(), persist: jest.fn(), persistCursor: jest.fn(), publish: jest.fn()} as any);
     const input = {draft: {taskName: 'T', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1}, items: [], now: 0};
     expect(() => empty.prepareProjection(input)).toThrow('must be loaded');
     const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [seed, {...seed, name: 'ErrorItems'}, {...seed, name: 'ErrorItems'}],
+    store.publishTaskSnapshot({taskList: [seed, {...seed, name: 'ErrorItems', itemUids: ['legacy']}, {...seed, name: 'ErrorItems', itemUids: ['other']}],
       selectedTaskName: seed.name, revision: 1, commandGeneration: 0});
-    expect(() => new TaskManager(store, {} as any).prepareProjection(input)).toThrow('ambiguous');
+    const projection = new TaskManager(store, {} as any).prepareProjection({
+      ...input,
+      items: [{uid: 'ordinary', topic: 'a', q: '', a: ''}, {uid: 'legacy', topic: 'b', q: '', a: ''}],
+    });
+    expect(projection.itemUids).toEqual(['ordinary']);
   });
 
   it('does not activate a Save as task for either unresolved policy', async () => {

@@ -2,7 +2,6 @@ import {getAppSettingValue, publishTaskList, runTaskTrainingCommand} from '../db
 import { MSS, SpItem } from "../db/speechDb";
 import { minItemInterval } from "./buildResultUpdate";
 import type {CommandContext, PersistenceOutcome} from '../application/TrainingCommandQueue';
-import { createTaskDomainItems } from '../tasks/taskBuilder';
 
 export function getInterval(item: SpItem, isReverse: boolean) {
   return isReverse ? item.intr ?? 0 : item.intf ?? 0;
@@ -229,12 +228,6 @@ export function GetLearnTaskUid(task:LearnTask,isReverse:boolean):string{
   return uid;
 }
 
-export function getTaskItemIndex(allItems: SpItem[], task: LearnTask, isReverse: boolean): number {
-  const itemUid = GetLearnTaskUid(task, isReverse);
-  if (!itemUid) return -1;
-  return allItems.findIndex(item => item.uid === itemUid);
-}
-
 export function getItemType(item: SpItem, isReverse: boolean, now: number): TItemType {
   if (isOverdue(item, isReverse, now)) return "overdue";
   if (isFresh(item, isReverse)) return "fresh";
@@ -246,27 +239,6 @@ export function convertToTaskDisplayItem(item: SpItem, isReverse: boolean, now: 
   return result;
 }
 
-
-/** Pure task-domain selection. The caller owns the clock and passes one snapshot. */
-export function createTaskItems(
-  items: SpItem[],
-  plannedDayItemCount: number,
-  maxFreshItemCount: number,
-  isReverse: boolean,
-  now: number,
-): SpItem[] {
-  return createTaskDomainItems(items, plannedDayItemCount, maxFreshItemCount, isReverse, now);
-}
-
-/** @deprecated Compatibility wrapper for legacy callers; new code should pass now to createTaskItems. */
-export function CreateTask(
-  items: SpItem[],
-  plannedDayItemCount: number,
-  maxFreshItemCount: number,
-  isReverse = false,
-): SpItem[] {
-  return createTaskItems(items, plannedDayItemCount, maxFreshItemCount, isReverse, Date.now());
-}
 
 function wasShownToday(item: SpItem, isReverse: boolean, now: number) {
   if (getCnt(item, isReverse) === 0) return false;

@@ -1,6 +1,6 @@
 import {describe, expect, test} from '@jest/globals';
 import {SpItem} from '../src/db/speechDb';
-import {buildTaskItems, ErrorItemsTaskTopic} from '../src/tasks/taskBuilder';
+import {buildTaskItems} from '../src/tasks/taskBuilder';
 
 const now = new Date('2026-06-10T12:00:00.000Z').getTime();
 
@@ -15,7 +15,6 @@ function build(
   return buildTaskItems({
     items,
     selectedTopics: [],
-    errorItemUids: [],
     plannedDayItemCount: 20,
     maxFreshItemCount: 20,
     isReverse: false,
@@ -73,18 +72,11 @@ describe('Task Domain Builder', () => {
     ).toEqual(['a', 'b']);
   });
 
-  test('filters ErrorItems by explicit UIDs, including an empty or absent list', () => {
-    const items = [item('a'), item('b')];
-    expect(
-      build(items, {
-        selectedTopics: [ErrorItemsTaskTopic],
-        errorItemUids: ['b'],
-      }).map(row => row.uid),
-    ).toEqual(['b']);
-    expect(
-      build(items, {selectedTopics: [ErrorItemsTaskTopic], errorItemUids: []}),
-    ).toEqual([]);
-    expect(build(items, {selectedTopics: [ErrorItemsTaskTopic]})).toEqual([]);
+  test('treats every selected topic as an ordinary phrase topic', () => {
+    const items = [item('a', 'one'), item('b', 'Err')];
+    expect(build(items, {selectedTopics: ['Err']}).map(row => row.uid)).toEqual([
+      'b',
+    ]);
   });
 
   test('removes duplicate UIDs and respects both count limits', () => {
@@ -123,15 +115,12 @@ describe('Task Domain Builder', () => {
   test('does not mutate input arrays or change the original item order', () => {
     const items = [item('c', 'two'), item('a', 'one'), item('b', 'two')];
     const selectedTopics = ['two', 'one'];
-    const errorItemUids = ['b', 'c'];
     const itemsSnapshot = items.map(row => ({...row}));
     const selectedTopicsSnapshot = [...selectedTopics];
-    const errorItemUidsSnapshot = [...errorItemUids];
 
     buildTaskItems({
       items,
       selectedTopics,
-      errorItemUids,
       plannedDayItemCount: 20,
       maxFreshItemCount: 20,
       isReverse: false,
@@ -141,7 +130,6 @@ describe('Task Domain Builder', () => {
     expect(items).toEqual(itemsSnapshot);
     expect(items.map(row => row.uid)).toEqual(['c', 'a', 'b']);
     expect(selectedTopics).toEqual(selectedTopicsSnapshot);
-    expect(errorItemUids).toEqual(errorItemUidsSnapshot);
   });
 
   test('orders overdue, fresh, then other and returns an empty result when limited to zero', () => {

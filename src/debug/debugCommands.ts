@@ -26,8 +26,6 @@ import {
 import { AsrService } from "../speech/asr/AsrService";
 import { dataRows } from "./testPhraseData";
 import { get } from "react-native/Libraries/TurboModule/TurboModuleRegistry";
-import { convertToTaskDisplayItem, CreateTask, LearnTask } from "../helpers/getNextItemUid";
-import { ErrorItemsTask } from "../components/TaskEditor";
 import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
 import { TrainerActions } from "../speech/actions/TrainerActions";
 import { SoundEffectsService } from "../speech/sound/SoundEffectsService";
@@ -168,23 +166,11 @@ export async function getSelTopicItems(): Promise<SpItem[]> {
   return rows;
 }
 
-// export async function test(){
-//   const selTopicItems = await getSelTopicItems();
-//   const taskItems = CreateTask(selTopicItems, 300,10,false).map(item => convertToTaskDisplayItem(item, false, Date.now()));
-//   printObjectArray(taskItems.map((r,idx) => ({idx:idx+1, uid: r.uid,  q: r.a, mss: r.mss, itmType: r.itmType })));
-// }
-
 export async function test(){
   //let allItems = (await loadAllPhrases()).filter(itm=>itm.topic == 'IntrvAnsw');
   //let allItems = (await loadAllPhrases());
   //console.log(allItems); 
   //await SiwcTest();
-  // const tl = getAppSettingValue<LearnTask[]>('taskList');
-  // const newTaskList = tl.filter(t=>t.name !== ErrorItemsTask);
-  // setAppSettingValue('taskList',newTaskList);
-  //console.log(newTaskList);
-  // await saveAppSettingsToDb();
-  //console.log(getAppSettingValue<LearnTask[]>('taskList'));
   //await testGrammar();
   playSound();
 }

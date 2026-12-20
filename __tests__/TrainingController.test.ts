@@ -4,7 +4,6 @@ import type {TaskManager} from '../src/application/TaskManager';
 import {createTrainerActions, runNextPhraseAction} from '../src/speech/actions/TrainerActions';
 import {CommandExecutor} from '../src/speech/commands/CommandExecutor';
 import {describe, expect, it, jest} from '@jest/globals';
-import {getTaskItemIndex} from '../src/helpers/getNextItemUid';
 import {subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
 const makeTask = (indf = 0, indr = 1, itemUids = ['u1', 'u2', 'u3']) => ({
@@ -167,7 +166,8 @@ describe('TrainingController nextPhrase', () => {
     const snapshot = state.getTaskSnapshot()!;
     const selected = snapshot.taskList.find(task => task.name === snapshot.selectedTaskName)!;
     expect(snapshot.phraseUid).toBe('u2');
-    expect(getTaskItemIndex([{uid: 'u1'}, {uid: 'u3'}] as any, selected as any, false)).toBe(-1);
+    const loadedItems = [{uid: 'u1'}, {uid: 'u3'}];
+    expect(loadedItems.findIndex(item => item.uid === snapshot.phraseUid)).toBe(-1);
   });
 });
 
