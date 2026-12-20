@@ -193,9 +193,31 @@ describe('TaskEditor Apply migration', () => {
     await dirtyAndApply(tree);
     expect((useCase as any).execute).toHaveBeenCalledTimes(1);
     expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    expect(tree.root.findByProps({testID: 'chip-topic-a'}).props.accessibilityState.selected).toBe(true);
     expect(JSON.stringify(tree.toJSON())).not.toContain('could not publish the new state');
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('published to AppContext'), expect.any(Error));
     expect(store.getTaskSnapshot()?.revision).toBe(2);
+
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'chip-topic-a'}).props.accessibilityState.selected).toBe(false);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    expect((useCase as any).execute).toHaveBeenCalledTimes(1);
+
+    const current = store.getTaskSnapshot()!;
+    const secondSnapshotStore = new AppContextStore();
+    const secondSnapshot = secondSnapshotStore.publishTaskSnapshot({...current,
+      taskList: current.taskList.map(task => ({...task, selectedTopics: []})),
+      revision: current.revision + 1, commandGeneration: current.commandGeneration + 1});
+    let publishedSecondSnapshot!: ReturnType<AppContextStore['publishAppliedSnapshot']>;
+    (useCase as any).execute.mockImplementationOnce(async () => {
+      publishedSecondSnapshot = store.publishAppliedSnapshot(secondSnapshot);
+      return {status: 'applied', snapshot: publishedSecondSnapshot};
+    });
+    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect((useCase as any).execute).toHaveBeenCalledTimes(2);
+    expect(store.getTaskSnapshot()).toBe(publishedSecondSnapshot);
+    expect(tree.root.findByProps({testID: 'chip-topic-a'}).props.accessibilityState.selected).toBe(false);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
     await act(async () => { tree.unmount(); });
     warn.mockRestore();
   });
