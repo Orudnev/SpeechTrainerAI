@@ -3,6 +3,7 @@ import {TaskManager} from '../src/application/TaskManager';
 import {getTaskTrainingReconciliationDiagnostics, runTaskTrainingCommand} from '../src/db/settings';
 import * as SettingsApi from '../src/db/settings';
 import {LearnTask} from '../src/helpers/getNextItemUid';
+import {describe, expect, it, jest} from '@jest/globals';
 
 const seed: LearnTask = {name: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 4, maxFreshItemCount: 2, itemUids: ['one', 'two'], indf: 0, indr: 1};
 
@@ -97,6 +98,63 @@ describe('TaskManager', () => {
     expect(repository.persist).toHaveBeenCalledTimes(1);
     expect(repository.persistCursor).toHaveBeenCalledTimes(1);
     expect(repository.persistCursor.mock.calls[0][1]()).toBe(false);
+  });
+
+  it('publishes preserve-current Save As once after persistence and retains phrase and direction', async () => {
+    const {context, manager, repository} = setup();
+    context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, phraseUid: 'two', reverseMode: true,
+      revision: 8, commandGeneration: 12});
+    const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
+      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [{uid: 'new', topic: 'a', q: '', a: ''}], now: 100});
+    const observed: number[] = [];
+    context.subscribeTask(snapshot => observed.push(snapshot.revision));
+
+    const result = await runTaskTrainingCommand('save-as-preserve-current', command => manager.saveAs({
+      name: 'New', projection, selection: 'preserve-current',
+    }, command));
+
+    expect(repository.persist).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('committed');
+    expect(observed).toEqual([9]);
+    expect(context.getTaskSnapshot()).toMatchObject({selectedTaskName: seed.name, phraseUid: 'two', reverseMode: true});
+    expect(context.getTaskSnapshot()?.taskList[1]).toMatchObject({name: 'New', itemUids: ['new'], indf: 0, indr: 0});
+  });
+
+  it('does not publish Save As after persistence failure', async () => {
+    const {context, manager, repository} = setup();
+    const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
+      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [{uid: 'new', topic: 'a', q: '', a: ''}], now: 100});
+    const before = context.getTaskSnapshot();
+    const observed = jest.fn();
+    context.subscribeTask(observed);
+    repository.persist.mockResolvedValue({status: 'not-committed', reason: 'write failed'} as any);
+
+    const result = await runTaskTrainingCommand('save-as-failure', command => manager.saveAs({
+      name: 'New', projection, selection: 'preserve-current',
+    }, command));
+
+    expect(result.status).toBe('not-committed');
+    expect(context.getTaskSnapshot()).toBe(before);
+    expect(observed).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale and duplicate Save As projections before persistence', async () => {
+    const stale = setup();
+    const projection = stale.manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
+      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [], now: 100});
+    stale.context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, revision: 2, commandGeneration: 1});
+    await expect(runTaskTrainingCommand('save-as-stale', command => stale.manager.saveAs({
+      name: 'New', projection, selection: 'preserve-current',
+    }, command))).rejects.toThrow('stale');
+    expect(stale.repository.persist).not.toHaveBeenCalled();
+
+    const duplicate = setup();
+    const duplicateProjection = duplicate.manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
+      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [], now: 100});
+    await expect(runTaskTrainingCommand('save-as-duplicate', command => duplicate.manager.saveAs({
+      name: 'Initial', projection: duplicateProjection, selection: 'preserve-current',
+    }, command))).rejects.toThrow('already exists');
+    expect(duplicate.repository.persist).not.toHaveBeenCalled();
   });
 
   it('commits an Apply projection without publishing to AppContext or notifying subscribers', async () => {

@@ -94,9 +94,9 @@ Apply does not cancel or restart speech before persistence and publication. Afte
 
 ### 5.2 Save as
 
-Save as creates and persists a task from the prepared projection through the shared command/application path. The new task's cursors begin at `0`; confirmed state is published only after persistence succeeds. On failure, retain the prior confirmed state and the local draft.
+Save as creates and persists a task from the prepared projection through the shared command/application path. The new task's cursors begin at `0`; confirmed state is published only after persistence succeeds. On failure, retain the prior confirmed state and the local draft. The accepted selection policy is `preserve-current`: retain the active selected task and `phraseUid`, and keep the confirmed `reverseMode` unchanged. The newly created task is added to the confirmed task list but is not activated by Save as. TaskEditor may select it in its local draft; a later Apply can activate it through the ordinary Apply workflow.
 
-Whether Save as changes the selected/active task remains unresolved. Do not assume either preserve-current or select-created behavior as an accepted decision. Once that policy is explicitly decided, an active-task change must be coordinated at the application level with TrainingController; TaskManager must not manage training lifecycle. No separate persistence owner or command queue is introduced for Save as.
+TaskManager owns persistence and publishes the task-list addition once after commit. Save as does not coordinate a training transition because the active task, phrase, and direction remain unchanged. No separate persistence owner or command queue is introduced for Save as.
 
 ### 5.3 Reload
 
@@ -187,7 +187,6 @@ The ADR-resolved matched transaction scope, ErrorItems matched exclusion, repeat
 
 The following decisions remain unresolved unless separately recorded:
 
-- Save as selection/activation semantics.
 - Replacement selection when deleting the selected task or the last task.
 - Task identity and duplicate-name handling, including whether any persisted identity change is warranted.
 - Revision scope beyond the confirmed in-process state contract.
@@ -202,7 +201,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 
 - Task/AppContext ownership has one confirmed shared state; mutable snapshots cannot be changed through consumer references.
 - Apply success persists before atomic publication; Apply failure retains the prior AppContext state and does not invoke generic recovery for an uncertain Apply; post-publication errors do not roll back confirmed state.
-- Save as and deletion obey only the explicitly accepted selection policies; Reload is read-only.
+- Save as preserves the active selected task and phrase, leaves direction unchanged, and publishes the new task only after persistence succeeds; deletion follows only its explicitly accepted selection policy; Reload is read-only.
 - Cursor success, failure, cancellation, direction selection, and FIFO order obey §§5–6 and ADR §§6–7.
 - Matched persistence is one atomic SQLite transaction with exactly phrase statistics, result/history, and cursor; a failed transaction does not publish; no ErrorItems effect or receipt/`operationId`/dedup path exists.
 - Accepted matched work commits even if TaskEditor becomes active while it runs; trainer-only continuation is suppressed after leaving the trainer.

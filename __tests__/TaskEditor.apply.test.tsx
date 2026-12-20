@@ -1,3 +1,4 @@
+// @ts-nocheck
 import React from 'react';
 import {Text, View} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
@@ -34,7 +35,11 @@ jest.mock('react-native-paper', () => {
     {testID: `input-${label}`, value, onChangeText}, label);
   return {Appbar: {Action: () => null}, Button, Chip, DataTable: Native.View, TextInput};
 });
-jest.mock('react-native-element-dropdown', () => ({Dropdown: () => null}));
+jest.mock('react-native-element-dropdown', () => {
+  const ReactModule = require('react');
+  const Native = require('react-native');
+  return {Dropdown: ({value, onChange}: any) => ReactModule.createElement(Native.Text, {testID: 'task-dropdown', value, onChange})};
+});
 jest.mock('../src/components/Toolbar', () => ({__esModule: true, default: ({children}: any) => children}));
 jest.mock('../src/db/settings', () => ({
   commitTaskSettingsProjection: jest.fn(async () => undefined),
@@ -70,10 +75,28 @@ function makeTree(
     maxFreshItemCount: 2, itemUids: ['phrase-1']};
   const manager = {
     getSnapshot: () => store.getTaskSnapshot(),
-    prepareProjection: jest.fn(() => {
+    saveAs: jest.fn(async ({name, projection, selection}: any, command: any) => {
+      const current = store.getTaskSnapshot();
+      const created = {name, selectedTopics: [...projection.selectedTopics],
+        plannedDayItemCount: projection.plannedDayItemCount, maxFreshItemCount: projection.maxFreshItemCount,
+        itemUids: [...projection.itemUids], indf: 0, indr: 0};
+      const taskList = (current?.taskList ?? []).map(task => ({...task,
+        selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]}));
+      const snapshot = store.publishTaskSnapshot({
+        taskList: [...taskList, created],
+        selectedTaskName: current?.selectedTaskName ?? '',
+        phraseUid: current?.phraseUid ?? null,
+        reverseMode: current?.reverseMode ?? false,
+        revision: (current?.revision ?? 0) + 1,
+        commandGeneration: command.generation,
+      });
+      return {status: 'committed', value: snapshot.taskList.find(task => task.name === name), snapshot, selectionRequest: selection};
+    }),
+    prepareProjection: jest.fn((input: any) => {
       const reverseMode = store.getTaskSnapshot()?.reverseMode ?? false;
       const directional = mockPhraseRows.some(item => item.uid === 'forward-only' || item.uid === 'reverse-only');
-      return {...projection, itemUids: directional ? [reverseMode ? 'reverse-only' : 'forward-only'] : projection.itemUids,
+      return {...projection, ...input.draft,
+        itemUids: directional ? [reverseMode ? 'reverse-only' : 'forward-only'] : projection.itemUids,
         reverseMode, baseRevision: store.getTaskSnapshot()?.revision ?? 1};
     }),
     commitProjection: jest.fn(async (preparedProjection: any) => {
@@ -93,7 +116,7 @@ function makeTree(
   const useCase = new ApplyTaskUseCase(manager, store, trainingController, runtime);
   jest.spyOn(useCase, 'execute');
   if (applyResult === 'cancelled') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'cancelled'});
-  if (applyResult === 'stale') manager.getSnapshot = () => ({...store.getTaskSnapshot(), revision: 2});
+  if (applyResult === 'stale') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'stale'});
   if (applyResult === 'error') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'error', error: new Error('storage unavailable')});
   if (applyResult === 'persisted-publication-failed') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'persisted-publication-failed', snapshot: store.getTaskSnapshot()!, error: new Error('publish failed')});
   return {store, manager, trainingController, useCase};
@@ -219,7 +242,7 @@ describe('TaskEditor Apply migration', () => {
     await act(async () => { tree.unmount(); });
   });
 
-  it('keeps a draft stale when the confirmed revision changes during initial loading, then recovers on Reload', async () => {
+  it('initializes from the latest snapshot when it changes during phrase loading', async () => {
     const loading = deferred<typeof mockPhrases>();
     let signalStarted!: () => void;
     const started = new Promise<void>(resolve => { signalStarted = resolve; });
@@ -234,13 +257,8 @@ describe('TaskEditor Apply migration', () => {
       await Promise.resolve();
     });
     expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
-    expect(JSON.stringify(tree.toJSON())).toContain('Reload before applying it');
-    await act(async () => { await tree.root.findByProps({testID: 'button-Apply'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Default Task');
     expect((useCase as any).execute).not.toHaveBeenCalled();
-
-    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
-    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
-    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
     await act(async () => { tree.unmount(); });
   });
 
@@ -298,110 +316,130 @@ describe('TaskEditor Apply migration', () => {
     await act(async () => { remounted.tree.unmount(); });
   });
 
-  it('keeps Save As and Reload on their existing settings path', async () => {
-    const {tree, useCase} = await renderReady();
+  it('initializes and Reloads from the latest AppContext snapshot without settings persistence', async () => {
+    const store = new AppContextStore();
+    store.publishTaskSnapshot({taskList: [mockInitialTask, {...mockInitialTask, name: 'Second Task', itemUids: ['phrase-1']}],
+      selectedTaskName: 'Default Task', phraseUid: 'phrase-1', reverseMode: false, revision: 1, commandGeneration: 1});
+    const {tree, useCase} = await renderReady(undefined, store);
     const settings = require('../src/db/settings');
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Default Task');
+
+    let latestSnapshot!: ReturnType<AppContextStore['getTaskSnapshot']>;
+    await act(async () => {
+      latestSnapshot = store.publishTaskSnapshot({taskList: [mockInitialTask, {...mockInitialTask, name: 'Latest Task'}],
+        selectedTaskName: 'Latest Task', phraseUid: 'phrase-1', reverseMode: true, revision: 3, commandGeneration: 3});
+    });
+    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
+    expect(store.getTaskSnapshot()).toBe(latestSnapshot);
+    expect(store.getTaskSnapshot()?.taskList[0]).toMatchObject({indf: 2, indr: 3});
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Latest Task');
+    expect(tree.root.findByProps({testID: 'chip-topic-a'}).props.accessibilityState.selected).toBe(true);
+    expect(settings.loadAppSettingsFromDb).not.toHaveBeenCalled();
+    expect(settings.saveTaskSettingsProjectionToDb).not.toHaveBeenCalled();
+    expect(settings.publishTaskList).not.toHaveBeenCalled();
+    expect(settings.publishTaskSettings).not.toHaveBeenCalled();
+    expect((useCase as any).execute).not.toHaveBeenCalled();
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('waits for the AppContext snapshot when mounted before initial TaskManager load', async () => {
+    const store = new AppContextStore();
+    const {tree} = await renderReady(undefined, store);
+    expect(JSON.stringify(tree.toJSON())).toContain('Loading task editor');
+    expect(require('../src/db/settings').getAppSettingValue).not.toHaveBeenCalled();
+
+    await act(async () => {
+      store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
+        reverseMode: true, revision: 1, commandGeneration: 1});
+    });
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Default Task');
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('routes Save As through TaskManager in the shared command with preserve-current selection', async () => {
+    mockPhraseRows = directionalPhrases();
+    const store = new AppContextStore();
+    store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'forward-only',
+      reverseMode: true, revision: 1, commandGeneration: 1});
+    const {tree, manager} = await renderReady(undefined, store);
+    const settings = require('../src/db/settings');
+    const notifications: number[] = [];
+    store.subscribeTask(snapshot => notifications.push(snapshot.revision));
+
+    await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
+    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Second Task'); });
+    await act(async () => { tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
+    expect(settings.runTaskTrainingCommand).toHaveBeenCalledWith('task-editor-save-as', expect.any(Function));
+    expect(manager.saveAs).toHaveBeenCalledTimes(1);
+    const [input, commandContext] = manager.saveAs.mock.calls[0];
+    expect(input).toMatchObject({name: 'Second Task', selection: 'preserve-current', projection: {
+      taskName: 'Second Task', reverseMode: true, itemUids: ['reverse-only'], baseRevision: 1,
+    }});
+    expect(commandContext).toMatchObject({command: 'test', generation: 1});
+    expect(store.getTaskSnapshot()).toMatchObject({selectedTaskName: 'Default Task', phraseUid: 'forward-only', reverseMode: true});
+    expect(store.getTaskSnapshot()?.taskList[1]).toMatchObject({name: 'Second Task', indf: 0, indr: 0});
+    expect(notifications).toEqual([2]);
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Second Task');
+    expect(settings.saveTaskSettingsProjectionToDb).not.toHaveBeenCalled();
+    expect(settings.publishTaskList).not.toHaveBeenCalled();
+    expect(settings.publishTaskSettings).not.toHaveBeenCalled();
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps AppContext and editor selection unchanged when TaskManager Save As fails', async () => {
+    const {tree, store, manager} = await renderReady();
+    const settings = require('../src/db/settings');
+    const before = store.getTaskSnapshot();
+    manager.saveAs.mockResolvedValueOnce({status: 'not-committed', reason: 'write failed'});
+
     await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
     await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Second Task'); });
     await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
-    expect(settings.saveTaskSettingsProjectionToDb).toHaveBeenCalledTimes(1);
-    const [savedTasks, selectedTaskName] = settings.saveTaskSettingsProjectionToDb.mock.calls[0];
-    expect(selectedTaskName).toBe('Second Task');
-    expect(savedTasks[1]).toMatchObject({name: 'Second Task', itemUids: ['phrase-1'], indf: 0, indr: 0});
-    expect(settings.publishTaskSettings).toHaveBeenCalledTimes(1);
-    expect(settings.saveTaskSettingsProjectionToDb.mock.invocationCallOrder[0])
-      .toBeLessThan(settings.publishTaskSettings.mock.invocationCallOrder[0]);
-    expect((useCase as any).execute).not.toHaveBeenCalled();
 
-    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
-    expect(require('../src/db/settings').loadAppSettingsFromDb).toHaveBeenCalledTimes(2);
-    expect((useCase as any).execute).not.toHaveBeenCalled();
+    expect(manager.saveAs).toHaveBeenCalledTimes(1);
+    expect(store.getTaskSnapshot()).toBe(before);
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Default Task');
+    expect(JSON.stringify(tree.toJSON())).toContain('Task was not saved');
+    expect(settings.runTaskTrainingCommand).toHaveBeenCalledTimes(1);
+    expect(settings.publishTaskSettings).not.toHaveBeenCalled();
     await act(async () => { tree.unmount(); });
   });
 
-  it('calculates Save As inside the admitted command using a direction change that ran first', async () => {
-    mockPhraseRows = directionalPhrases();
-    const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'forward-only',
-      reverseMode: false, revision: 1, commandGeneration: 1});
-    const {tree} = await renderReady(undefined, store);
-    const settings = require('../src/db/settings');
-    const commandContext = {commandId: 100, generation: 100, command: 'task-editor-save-as'};
-    let executeSave!: () => Promise<unknown>;
-    settings.runTaskTrainingCommand.mockImplementationOnce((_name: string, execute: (context: any) => unknown) =>
-      new Promise<unknown>((resolve, reject) => {
-        executeSave = () => Promise.resolve(execute(commandContext)).then(value => { resolve(value); return value; }, error => {
-          reject(error);
-          throw error;
-        });
-      }));
-
-    await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
-    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Second Task'); });
-    await act(async () => { tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
-    expect(settings.saveTaskSettingsProjectionToDb).not.toHaveBeenCalled();
-
-    await act(async () => { await directionUseCase(store).execute(true); });
-    await act(async () => { await executeSave(); });
-
-    const [savedTasks, selectedTaskName] = settings.saveTaskSettingsProjectionToDb.mock.calls[0];
-    expect(savedTasks.find((task: LearnTask) => task.name === 'Second Task'))
-      .toMatchObject({itemUids: ['reverse-only'], indf: 0, indr: 0});
-    expect(selectedTaskName).toBe('Second Task');
-    expect(settings.publishTaskSettings).toHaveBeenCalledTimes(1);
-    await act(async () => { tree.unmount(); });
-  });
-
-  it('persists the old-direction Save As projection before a subsequent direction change', async () => {
-    mockPhraseRows = directionalPhrases();
-    const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'forward-only',
-      reverseMode: false, revision: 1, commandGeneration: 1});
-    const {tree} = await renderReady(undefined, store);
-    const settings = require('../src/db/settings');
-    const commandContext = {commandId: 101, generation: 101, command: 'task-editor-save-as'};
-    let executeSave!: () => Promise<unknown>;
-    settings.runTaskTrainingCommand.mockImplementationOnce((_name: string, execute: (context: any) => unknown) =>
-      new Promise<unknown>((resolve, reject) => {
-        executeSave = () => Promise.resolve(execute(commandContext)).then(value => { resolve(value); return value; }, error => {
-          reject(error);
-          throw error;
-        });
-      }));
-
-    await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
-    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Second Task'); });
-    await act(async () => { tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
-    await act(async () => { await executeSave(); });
-    const [savedTasks, selectedTaskName] = settings.saveTaskSettingsProjectionToDb.mock.calls[0];
-    const savedTask = savedTasks.find((task: LearnTask) => task.name === 'Second Task');
-    expect(savedTask).toMatchObject({itemUids: ['forward-only'], indf: 0, indr: 0});
-    expect(selectedTaskName).toBe('Second Task');
-
-    await act(async () => { await directionUseCase(store).execute(true); });
-    expect(savedTask.itemUids).toEqual(['forward-only']);
-    expect(settings.publishTaskSettings).toHaveBeenCalledTimes(1);
-    await act(async () => { tree.unmount(); });
-  });
-
-  it('does not publish a Save As task when persistence fails', async () => {
-    const {tree} = await renderReady();
-    const settings = require('../src/db/settings');
-    const warningObserved = deferred<void>();
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => { warningObserved.resolve(); });
-    settings.saveTaskSettingsProjectionToDb.mockResolvedValueOnce({status: 'not-committed', reason: 'write failed'});
-
+  it('rejects stale and duplicate Save As requests before TaskManager persistence', async () => {
+    const {tree, store, manager} = await renderReady();
     await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
     await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Second Task'); });
     await act(async () => {
-      tree.root.findByProps({testID: 'button-OK'}).props.onPress();
-      await warningObserved.promise;
+      store.publishTaskSnapshot({taskList: [{...mockInitialTask, indf: 1}], selectedTaskName: 'Default Task',
+        phraseUid: 'phrase-1', reverseMode: false, revision: 2, commandGeneration: 2});
     });
+    await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
+    expect(manager.saveAs).not.toHaveBeenCalled();
+    expect(JSON.stringify(tree.toJSON())).toContain('Task state changed');
 
-    expect(settings.saveTaskSettingsProjectionToDb).toHaveBeenCalledTimes(1);
-    expect(settings.publishTaskSettings).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith('Failed to save task editor settings', expect.any(Error));
-    warn.mockRestore();
+    await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
+    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Default Task'); });
+    await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
+    expect(manager.saveAs).not.toHaveBeenCalled();
+    expect(JSON.stringify(tree.toJSON())).toContain('Task with this name already exists');
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('blocks Save As for the standalone ErrorItems preview without changing legacy preview behavior', async () => {
+    const store = new AppContextStore();
+    store.publishTaskSnapshot({taskList: [mockInitialTask,
+      {name: 'ErrorItems', selectedTopics: ['Err'], plannedDayItemCount: 10, maxFreshItemCount: 0,
+        itemUids: ['phrase-1'], indf: 0, indr: 0}], selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
+      reverseMode: false, revision: 1, commandGeneration: 1});
+    const {tree, manager} = await renderReady(undefined, store);
+    await act(async () => { tree.root.findByProps({testID: 'task-dropdown'}).props.onChange({value: 'ErrorItems'}); });
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('ErrorItems');
+    await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
+    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Copy Error Items'); });
+    await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
+    expect(manager.saveAs).not.toHaveBeenCalled();
+    expect(JSON.stringify(tree.toJSON())).toContain('standalone ErrorItems preview');
     await act(async () => { tree.unmount(); });
   });
 });

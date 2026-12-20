@@ -11,11 +11,10 @@ import {
 import { Appbar, Button, Chip, DataTable, TextInput } from 'react-native-paper';
 import Toolbar from './Toolbar';
 import {AppContext} from '../application/AppReactContext';
+import type {SharedTaskSnapshot} from '../application/AppContext';
 import {
   getAppSettingValue,
-  loadAppSettingsFromDb,
   publishTaskList,
-  publishTaskSettings,
   runTaskTrainingCommand,
   saveTaskSettingsProjectionToDb,
   SettingsSnapshotOutcomeUnknownError,
@@ -38,13 +37,6 @@ import {
   ErrorItemsTaskTopic,
 } from '../tasks/taskBuilder';
 export { ErrorItemsTask, ErrorItemsTaskTopic } from '../tasks/taskBuilder';
-
-type LoadedTaskEditorSettings = {
-  taskList: LearnTask[];
-  selectedTaskName: string;
-  plannedDayItemCountInput: number;
-  maxFreshItemCountInput: number;
-};
 
 type CalculatedTaskState = {
   tableData: TaskDisplayItem[];
@@ -91,23 +83,6 @@ function updateTaskDraft(
       }
       : task,
   );
-}
-
-async function loadTaskEditorSettingsFromAppSettings(): Promise<LoadedTaskEditorSettings> {
-  await loadAppSettingsFromDb();
-  const loadedTaskList = getAppSettingValue<LearnTask[]>('taskList');
-  const loadedSelectedTaskName =
-    getAppSettingValue<string>('selectedTaskName') || 'Default Task';
-  const loadedCurrentTask = loadedTaskList.find(
-    task => task.name === loadedSelectedTaskName,
-  );
-
-  return {
-    taskList: loadedTaskList,
-    selectedTaskName: loadedSelectedTaskName,
-    plannedDayItemCountInput: loadedCurrentTask?.plannedDayItemCount ?? 0,
-    maxFreshItemCountInput: loadedCurrentTask?.maxFreshItemCount ?? 0,
-  };
 }
 
 function calculateTaskEditorTableData(
@@ -249,6 +224,7 @@ function TaskSlider({
   );
 }
 
+/** Legacy standalone ErrorItems compatibility path; not used by task editing or matched processing. */
 export async function addItemToErrorTask(item: SpItem) {
   await runTaskTrainingCommand('append-error-item-task', async context => {
   const taskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({
@@ -294,7 +270,11 @@ export function TaskEditor() {
     appContext && applyPublicationFailedStores.has(appContext.taskState),
   ));
   const [draftStale, setDraftStale] = useState(false);
-  const [isReverse, setIsReverse] = useState(() => appContext?.taskState.getTaskSnapshot()?.reverseMode ?? false);
+  const [confirmedSnapshot, setConfirmedSnapshot] = useState<SharedTaskSnapshot | null>(
+    () => appContext?.taskManager.getSnapshot() ?? null,
+  );
+  const [phrasesLoaded, setPhrasesLoaded] = useState(false);
+  const [isReverse, setIsReverse] = useState(false);
   const hasDataRef = useRef(hasData);
   const allItemsRef = useRef(allItems);
   const isReverseRef = useRef(isReverse);
@@ -310,8 +290,10 @@ export function TaskEditor() {
 
   useEffect(() => {
     if (!appContext) return;
-    let previousDirection = appContext.taskState.getTaskSnapshot()?.reverseMode ?? false;
-    return appContext.taskState.subscribeTask(snapshot => {
+    const taskState = appContext.taskState;
+    let previousDirection = taskState.getTaskSnapshot()?.reverseMode;
+    const acceptSnapshot = (snapshot: SharedTaskSnapshot) => {
+      setConfirmedSnapshot(snapshot);
       const baseRevision = draftBaseRevisionRef.current;
       if (baseRevision !== null && snapshot.revision !== baseRevision && !applyingRef.current) {
         setDraftStale(true);
@@ -333,7 +315,11 @@ export function TaskEditor() {
         Date.now(),
       );
       applyLocalTaskState(recalculated.taskList, recalculated.tableData);
-    });
+    };
+    const unsubscribe = taskState.subscribeTask(acceptSnapshot);
+    const latest = appContext.taskManager.getSnapshot();
+    if (latest) acceptSnapshot(latest);
+    return unsubscribe;
   }, [appContext?.taskState]);
 
   function formatScheduledTime(date: Date): string {
@@ -398,10 +384,7 @@ export function TaskEditor() {
 
   useEffect(() => {
     async function load() {
-      const baseSnapshot = appContext?.taskState.getTaskSnapshot() ?? null;
-      const baseRevision = baseSnapshot?.revision ?? null;
       await initSpeechDb();
-      const loadedSettings = await loadTaskEditorSettingsFromAppSettings();
       const db = await openSpeechDb();
       const res = await db.executeSql(
         'SELECT DISTINCT topic FROM phrases ORDER BY topic;',
@@ -419,42 +402,54 @@ export function TaskEditor() {
       setTopics(dbTopics);
       setAllItems(loadedItems);
       allItemsRef.current = loadedItems;
-      const loadedReverseMode = appContext?.taskState.getTaskSnapshot()?.reverseMode ?? false;
-      isReverseRef.current = loadedReverseMode;
-      setIsReverse(loadedReverseMode);
-      setSelectedTaskName(loadedSettings.selectedTaskName);
-      selectedTaskNameRef.current = loadedSettings.selectedTaskName;
-      syncCurrentTaskInputs(
-        loadedSettings.taskList,
-        loadedSettings.selectedTaskName,
-      );
-      const calculatedState = calculateTaskEditorTableData(
-        loadedItems,
-        loadedSettings.taskList,
-        loadedSettings.selectedTaskName,
-        loadedSettings.plannedDayItemCountInput,
-        loadedSettings.maxFreshItemCountInput,
-        loadedReverseMode,
-        Date.now(),
-      );
-      applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
-      setHasData(true);
-      setIsPreviewDirty(false);
-      const currentRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
-      if (currentRevision !== baseRevision) {
-        draftBaseRevisionRef.current = null;
-        setDraftStale(true);
-        setApplyError('Task state changed while this draft was loading. Reload before applying it.');
-      } else {
-        draftBaseRevisionRef.current = baseRevision;
-        setDraftStale(false);
-      }
+      setPhrasesLoaded(true);
     }
 
     load().catch(err => {
       console.warn('Failed to load task editor settings', err);
     });
   }, []);
+
+  useEffect(() => {
+    if (!phrasesLoaded || hasDataRef.current || !appContext) return;
+    const latest = appContext.taskManager.getSnapshot();
+    if (!latest) return;
+
+    setConfirmedSnapshot(latest);
+    const initialTask = latest.taskList.find(task => task.name === latest.selectedTaskName);
+    if (!initialTask) {
+      setApplyError('The confirmed selected task is unavailable.');
+      return;
+    }
+    const taskListSnapshot: LearnTask[] = latest.taskList.map(task => ({
+      ...task,
+      selectedTopics: [...task.selectedTopics],
+      itemUids: [...task.itemUids],
+    }));
+    const selectedName = latest.selectedTaskName;
+    const selectedTask = taskListSnapshot.find(task => task.name === selectedName)!;
+    const direction = latest.reverseMode;
+    const calculated = calculateTaskEditorTableData(
+      allItemsRef.current,
+      taskListSnapshot,
+      selectedName,
+      selectedTask.plannedDayItemCount,
+      selectedTask.maxFreshItemCount,
+      direction,
+      Date.now(),
+    );
+    isReverseRef.current = direction;
+    setIsReverse(direction);
+    setSelectedTaskName(selectedName);
+    selectedTaskNameRef.current = selectedName;
+    syncCurrentTaskInputs(calculated.taskList, selectedName);
+    applyLocalTaskState(calculated.taskList, calculated.tableData);
+    draftBaseRevisionRef.current = latest.revision;
+    setDraftStale(false);
+    setIsPreviewDirty(false);
+    hasDataRef.current = true;
+    setHasData(true);
+  }, [appContext, confirmedSnapshot, phrasesLoaded]);
 
   const selectedTopicsSet = new Set(selectedTopics);
   const currentTask = taskList.find(task => task.name === selectedTaskName);
@@ -628,40 +623,47 @@ export function TaskEditor() {
 
   async function reloadTaskPreview() {
     try {
-      const baseRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
-      setIsPreviewDirty(false);
+      const baseSnapshot = appContext?.taskManager.getSnapshot() ?? null;
+      if (!baseSnapshot) {
+        setApplyError('Task state is not loaded yet.');
+        return;
+      }
+      const baseRevision = baseSnapshot.revision;
       const loadedItems = await loadAllPhrases();
       setAllItems(loadedItems);
       allItemsRef.current = loadedItems;
-      const loadedSettings = await loadTaskEditorSettingsFromAppSettings();
-      const currentDirection = appContext?.taskState.getTaskSnapshot()?.reverseMode ?? false;
+      const taskListSnapshot: LearnTask[] = baseSnapshot.taskList.map(task => ({
+        ...task,
+        selectedTopics: [...task.selectedTopics],
+        itemUids: [...task.itemUids],
+      }));
+      const currentDirection = baseSnapshot.reverseMode;
       isReverseRef.current = currentDirection;
       setIsReverse(currentDirection);
-      setSelectedTaskName(loadedSettings.selectedTaskName);
-      selectedTaskNameRef.current = loadedSettings.selectedTaskName;
+      const selectedName = baseSnapshot.selectedTaskName;
+      setSelectedTaskName(selectedName);
+      selectedTaskNameRef.current = selectedName;
+      const selectedTask = taskListSnapshot.find(task => task.name === selectedName);
+      if (!selectedTask) throw new Error('The confirmed selected task is unavailable.');
       syncCurrentTaskInputs(
-        loadedSettings.taskList,
-        loadedSettings.selectedTaskName,
+        taskListSnapshot,
+        selectedName,
       );
       const calculatedState = calculateTaskEditorTableData(
         loadedItems,
-        loadedSettings.taskList,
-        loadedSettings.selectedTaskName,
-        loadedSettings.plannedDayItemCountInput,
-        loadedSettings.maxFreshItemCountInput,
+        taskListSnapshot,
+        selectedName,
+        selectedTask.plannedDayItemCount,
+        selectedTask.maxFreshItemCount,
         currentDirection,
         Date.now(),
       );
-      const resetTaskList = resetCurrentTaskIndices(
-        calculatedState.taskList,
-        loadedSettings.selectedTaskName,
-      );
-      applyLocalTaskState(resetTaskList, calculatedState.tableData);
-      syncCurrentTaskInputs(resetTaskList, loadedSettings.selectedTaskName);
+      applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
+      syncCurrentTaskInputs(calculatedState.taskList, selectedName);
       setIsPreviewDirty(false);
-      const currentRevision = appContext?.taskState.getTaskSnapshot()?.revision ?? null;
+      const currentRevision = appContext?.taskManager.getSnapshot()?.revision ?? null;
       if (currentRevision !== baseRevision) {
-        draftBaseRevisionRef.current = null;
+        draftBaseRevisionRef.current = baseRevision;
         setDraftStale(true);
         setApplyError('Task state changed while this draft was loading. Reload before applying it.');
       } else {
@@ -670,7 +672,7 @@ export function TaskEditor() {
         setApplyError('');
       }
     } catch (err) {
-      console.warn('Failed to refresh task editor settings', err);
+      console.warn('Failed to refresh task editor preview', err);
     }
   }
 
@@ -685,63 +687,81 @@ export function TaskEditor() {
       setSaveAsError('Task with this name already exists.');
       return;
     }
-
-    const nextTask: LearnTask = {
-      name: trimmedTaskName,
-      selectedTopics: [...selectedTopics],
-      plannedDayItemCount: plannedDayItemCountInputRef.current,
-      maxFreshItemCount: maxFreshItemCountInputRef.current,
-      indf: 0,
-      indr: 0,
-      itemUids: [...(currentTask?.itemUids ?? [])],
-    };
-    const nextTaskList = [...taskListRef.current, nextTask];
-    const recalculatedTaskList = recalculateTaskEditorState(
-      nextTaskList,
-      trimmedTaskName,
-      nextTask.plannedDayItemCount,
-      nextTask.maxFreshItemCount,
-    );
-
-    setSelectedTaskName(trimmedTaskName);
-    selectedTaskNameRef.current = trimmedTaskName;
-    syncCurrentTaskInputs(recalculatedTaskList, trimmedTaskName);
+    if (selectedTopics.includes(ErrorItemsTaskTopic)) {
+      setSaveAsError('Save As for the standalone ErrorItems preview is unavailable through TaskManager.');
+      return;
+    }
+    const baseRevision = draftBaseRevisionRef.current;
+    if (!appContext || baseRevision === null || draftStale) {
+      setSaveAsError('Task state changed or is not loaded. Reload before saving a new task.');
+      return;
+    }
 
     try {
-      const saved = await runTaskTrainingCommand('task-editor-apply-or-save-as', async context => {
-        const confirmed = appContext?.taskState.getTaskSnapshot();
-        if (!confirmed) throw new Error('Task state is not loaded');
-        const calculated = calculateTaskEditorTableData(
-          allItems,
-          nextTaskList,
-          trimmedTaskName,
-          nextTask.plannedDayItemCount,
-          nextTask.maxFreshItemCount,
-          confirmed.reverseMode,
-          Date.now(),
-        );
-        const outcome = await saveTaskSettingsProjectionToDb(
-          calculated.taskList,
-          trimmedTaskName,
-          context,
-        );
-        if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
-        if (outcome.status !== 'committed') throw new Error('Task settings projection was not committed');
-        publishTaskSettings(calculated.taskList, trimmedTaskName, context);
-        return {calculated, reverseMode: confirmed.reverseMode};
+      applyingRef.current = true;
+      const result = await runTaskTrainingCommand('task-editor-save-as', async context => {
+        const confirmed = appContext.taskManager.getSnapshot();
+        if (!confirmed || confirmed.revision !== baseRevision) {
+          throw new Error('Task state changed before Save As. Reload before saving a new task.');
+        }
+        if (confirmed.taskList.some(task => task.name === trimmedTaskName)) {
+          throw new Error('Task with this name already exists.');
+        }
+        const projection = appContext.taskManager.prepareProjection({
+          draft: {
+            taskName: trimmedTaskName,
+            selectedTopics: [...selectedTopics],
+            plannedDayItemCount: plannedDayItemCountInputRef.current,
+            maxFreshItemCount: maxFreshItemCountInputRef.current,
+          },
+          items: allItemsRef.current,
+          now: Date.now(),
+        });
+        return appContext.taskManager.saveAs({
+          name: trimmedTaskName,
+          projection,
+          selection: 'preserve-current',
+        }, context);
       });
-      isReverseRef.current = saved.reverseMode;
-      setIsReverse(saved.reverseMode);
-      applyLocalTaskState(saved.calculated.taskList, saved.calculated.tableData);
+      if (result.status !== 'committed') {
+        throw result.status === 'unknown'
+          ? result.error
+          : new Error('Task was not saved. You can retry after reviewing the draft.');
+      }
+
+      const savedSnapshot = result.snapshot;
+      const savedTaskList: LearnTask[] = savedSnapshot.taskList.map(task => ({
+        ...task,
+        selectedTopics: [...task.selectedTopics],
+        itemUids: [...task.itemUids],
+      }));
+      const createdTask = savedTaskList.find(task => task.name === trimmedTaskName);
+      if (!createdTask) throw new Error('Saved task is missing from the confirmed snapshot.');
+      const itemsByUid = new Map(allItemsRef.current.map(item => [item.uid, item]));
+      const savedTable = createdTask.itemUids.flatMap(uid => {
+        const item = itemsByUid.get(uid);
+        return item ? [convertToTaskDisplayItem(item, savedSnapshot.reverseMode, Date.now())] : [];
+      });
+      isReverseRef.current = savedSnapshot.reverseMode;
+      setIsReverse(savedSnapshot.reverseMode);
+      applyLocalTaskState(savedTaskList, savedTable);
       setSelectedTaskName(trimmedTaskName);
       selectedTaskNameRef.current = trimmedTaskName;
-      syncCurrentTaskInputs(saved.calculated.taskList, trimmedTaskName);
+      syncCurrentTaskInputs(savedTaskList, trimmedTaskName);
+      draftBaseRevisionRef.current = savedSnapshot.revision;
+      setDraftStale(false);
       setIsPreviewDirty(false);
       setShowSaveAs(false);
       setNewTaskName('');
       setSaveAsError('');
     } catch (err) {
-      console.warn('Failed to save task editor settings', err);
+      if (appContext.taskManager.getSnapshot()?.revision !== baseRevision) {
+        setDraftStale(true);
+        setApplyError('Task state changed while this draft was open. Reload before applying it.');
+      }
+      setSaveAsError(err instanceof Error ? err.message : 'Task could not be saved.');
+    } finally {
+      applyingRef.current = false;
     }
   }
 
