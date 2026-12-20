@@ -2,7 +2,7 @@
 
 ## 1. Scope and Constraints
 
-This audit records the current `master` implementation after Stage 5.6C.10 (`255b3d365b1ba6bcc3963c1b90b08dfac4ebca60`). It covers declarations, production call sites and indirect call chains for `getConfirmedTaskSettingsSnapshot()`, `getAppSettingValue()`, `setAppSettingValue()`, `publishTaskList()`, `publishTaskSettings()`, and the `AppSettings.taskList`, `selectedTaskName`, and `reverseMode` fields.
+This audit records the current `master` implementation after Stage 5.6C.10 (`255b3d365b1ba6bcc3963c1b90b08dfac4ebca60`). It covers declarations, production call sites and indirect call chains for `getConfirmedTaskSettingsSnapshot()`, `getAppSettingValue()`, `setAppSettingValue()`, `publishTaskList()`, `publishTaskSettings()`, and the `AppSettings.taskList`, `selectedTaskName`, and `reverseMode` fields. `App.tsx` was inspected to trace Settings page exit and persistence.
 
 This is an audit only. No production code, tests, schema, ADR, or `TaskManagerContract.md` was changed. Debug commands and the deferred Cloud Sync path are identified separately from ordinary application flows. Findings describe the current code, not an expansion of the normative architecture.
 
@@ -39,7 +39,9 @@ TaskEditor reads its confirmed base snapshot through AppContext/TaskManager-faci
 
 ### 4.2 Ordinary settings reads and writes
 
-`Settings.tsx` reads initial ordinary setting values from `getAppSettingValue()`. Its ASR model, API key, and cloud-source handlers call `setAppSettingValue()`, which queues an in-memory update. The inspected handlers do not call `saveAppSettingsToDb()`; persistence of those edits is therefore not established by these call chains.
+`Settings.tsx` reads initial ordinary setting values from `getAppSettingValue()`. Its ASR model, API key, and cloud-source handlers call `setAppSettingValue()`, which enters the shared `TrainingCommandQueue` through `runTaskTrainingCommand()` and updates the ordinary value in `AppSettings`. These handlers do not call `saveAppSettingsToDb()` directly. The lifecycle persistence path is `AppContext.setCurrPage` → `App.handlePageChange(nextPage)` → when the current page is `settings`, `await saveAppSettingsToDb(...)` → only then `setCurrPage(nextPage)`. `saveAppSettingsToDb()` itself enters the same shared `TrainingCommandQueue`; it reads the persisted SQLite settings snapshot and constructs its write payload with that persisted `taskList`, `selectedTaskName`, and `reverseMode`, plus the in-memory ordinary settings. Thus Settings edits have a lifecycle-triggered save path, and this full-row save does not overwrite task-owned fields with stale values from the compatibility mirror (Stage 5.6C.9 behavior).
+
+`handlePageChange()` catches a save error, logs `Failed to save app settings`, and continues to `setCurrPage(nextPage)`. Navigation therefore waits for the save attempt, but an error does not prevent leaving Settings and does not establish that the ordinary settings were durably written.
 
 `BarChart` loads persisted settings through `loadAppSettingsFromDb()`, reads grouping values from the mirror, then calls `setAppSettingValue()` followed by `saveAppSettingsToDb()` on a grouping change. `saveAppSettingsToDb()` rereads the persisted task projection and builds its write payload with that projection and the persisted direction, so a stale in-memory task mirror does not replace task fields in this ordinary-settings write (Stage 5.6C.9 behavior).
 
@@ -80,19 +82,19 @@ The reverse debug command exports rows and settings through `SendDatabaseToCloud
 1. `getConfirmedTaskSettingsSnapshot()` has no production consumer and reads the settings mirror rather than AppContext.
 2. The TaskEditor ErrorItems path is the only production consumer found that reads `taskList`/`selectedTaskName` through `getAppSettingValue()` and directly calls `publishTaskList()`.
 3. Debug commands read legacy task fields for `reverseMode` and selected topics.
-4. `setAppSettingValue()` protects the three task-owned fields, but ordinary preference updates only mutate in-memory `AppSettings` until a separate save path runs.
-5. Settings UI handlers for ASR model, API key, and cloud-source values do not call `saveAppSettingsToDb()` in the inspected handlers. Durability through another lifecycle path was not established in this audit.
+4. Ordinary preference handlers update in-memory `AppSettings`; leaving the Settings page invokes `saveAppSettingsToDb()` before the page changes. That save uses the shared TrainingCommandQueue and retains the persisted task projection rather than copying task-owned fields from the legacy mirror.
+5. The Settings-exit save is best-effort with respect to navigation: `App.handlePageChange()` catches and warns on persistence errors, then still changes pages. A failed attempt does not guarantee durable storage; the user can leave Settings despite the error. `setAppSettingValue()` also protects the three task-owned fields from direct writes.
 6. The debug Cloud-to-Local full-payload path updates the settings mirror without a TaskManager/AppContext publication in its direct call chain. It is a confirmed gap in a deferred subsystem, not a reason to change Cloud Sync in this stage.
 
 ### Not established
 
-- Whether all consumers of ordinary settings require immediate durable persistence or rely on a later save/lifecycle action.
+- Whether every ordinary preference edit is eventually saved if the user remains on Settings and does not trigger a page change; the inspected lifecycle path saves on exit.
 - Whether ErrorItems helper activity can leave an active AppContext task snapshot and the task fields in SQLite divergent in user-visible scenarios; the helper does not publish AppContext, but broader ErrorItems lifecycle behavior was not audited here.
 - Whether every exported settings helper is reachable through runtime UI paths; no public library entry point exists (`package.json` has `private: true` and no `main`/`exports`), but internal debug exports remain callable by the debug command surface.
 
 ## 7. Recommended Follow-up
 
-1. **Settings preference durability audit** — trace the ASR model, API key, and cloud-source UI edits through app lifecycle and restart behavior. If no later persistence exists, define a minimal ordinary-settings persistence change and verify it without including task fields from the compatibility mirror.
+1. **Settings save-error behavior (optional separate task)** — decide whether a failed save during Settings exit should continue to permit navigation or should surface a retry/blocking choice. The current code logs a warning and navigates; changing that behavior is a separate product/implementation task and is outside this corrective audit.
 2. **Debug task-field consumer migration** — switch debug direction/selected-topic reads to AppContext-backed application access, or explicitly retain the debug-only mirror behavior. Check debug command initialization and no-task behavior.
 3. **ErrorItems cleanup decision** — separately decide whether to retain or remove the standalone ErrorItems flow. Any removal must be scoped to its actual legacy UI/persistence behavior and must not reintroduce ErrorItems into target matched processing.
 4. **Cloud-to-Local replacement refactor** — separately route restored task state through the existing task owner and shared queue, then verify atomic AppContext publication and persisted state. Do not add another queue or owner.
@@ -100,7 +102,7 @@ The reverse debug command exports rows and settings through `SendDatabaseToCloud
 
 ## 8. Verification
 
-- Files inspected: `ArchitectureDecisionRecord.md`, `TaskManagerContract.md`, `package.json`, `src/db/settings.ts`, `src/application/AppContext.ts`, `src/application/TaskManager.ts`, `src/application/TaskSnapshotRepository.ts`, `src/application/TrainingController.ts`, `src/application/SetTrainingDirectionUseCase.ts`, `src/components/TaskEditor.tsx`, `src/components/SpeechTrainerPhrase.tsx`, `src/components/Score.tsx`, `src/components/Settings.tsx`, `src/components/BarChart.tsx`, `src/components/SpeechCompare.ts`, `src/helpers/statistics.ts`, `src/helpers/webApiWrapper.ts`, `src/debug/debugCommands.ts`, and relevant settings/task tests.
+- Files inspected: `ArchitectureDecisionRecord.md`, `TaskManagerContract.md`, `package.json`, `App.tsx`, `src/db/settings.ts`, `src/application/AppContext.ts`, `src/application/TaskManager.ts`, `src/application/TaskSnapshotRepository.ts`, `src/application/TrainingController.ts`, `src/application/SetTrainingDirectionUseCase.ts`, `src/components/TaskEditor.tsx`, `src/components/SpeechTrainerPhrase.tsx`, `src/components/Score.tsx`, `src/components/Settings.tsx`, `src/components/BarChart.tsx`, `src/components/SpeechCompare.ts`, `src/helpers/statistics.ts`, `src/helpers/webApiWrapper.ts`, `src/debug/debugCommands.ts`, and relevant settings/task tests.
 - Searches covered declarations, imports, direct calls, indirect settings export/restore paths, and reads/writes of `taskList`, `selectedTaskName`, and `reverseMode`; in particular: `getConfirmedTaskSettingsSnapshot`, `getAppSettingValue`, `setAppSettingValue`, `publishTaskList`, `publishTaskSettings`, `getSelectedTaskTopics`, `getAppSettingsSnapshot`, `applyAppSettingsPayload`, and `loadAppSettingsFromDb`.
 - Tests run: none. This stage changes documentation only; no implementation or test behavior was changed.
 - `git diff --check`: run before commit; result recorded in the completion report.
