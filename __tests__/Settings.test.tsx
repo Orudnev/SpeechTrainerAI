@@ -2,6 +2,7 @@ import React from 'react';
 import TestRenderer, {act} from 'react-test-renderer';
 import {Settings} from '../src/components/Settings';
 import {AppContext} from '../src/application/AppReactContext';
+import {AppContextStore} from '../src/application/AppContext';
 
 const mockStore: Record<string, any> = {};
 const mockWrites: Array<{
@@ -23,7 +24,19 @@ const mockSetAppSettingValue = jest.fn((name: string, value: unknown) => new Pro
   });
 }));
 const mockSetTrainingDirection = jest.fn((_value: boolean) => Promise.resolve({status: 'changed'}));
-const settingsElement = () => <AppContext.Provider value={{setTrainingDirection: {execute: mockSetTrainingDirection}} as any}>
+const mockTaskState = new AppContextStore();
+const publishSnapshot = (reverseMode: boolean) => mockTaskState.publishTaskSnapshot({
+  revision: 1,
+  commandGeneration: 1,
+  reverseMode,
+  taskList: [],
+  selectedTaskName: 'task',
+  phraseUid: null,
+});
+const settingsElement = () => <AppContext.Provider value={{
+  taskState: mockTaskState,
+  setTrainingDirection: {execute: mockSetTrainingDirection},
+} as any}>
   <Settings />
 </AppContext.Provider>;
 
@@ -80,6 +93,11 @@ describe('Settings text input drafts', () => {
       rowsCloudDataSource: 'https://initial.example/source.json',
       reverseMode: false,
     });
+    publishSnapshot(false);
+  });
+
+  afterEach(() => {
+    if (renderer) act(() => renderer.unmount());
   });
 
   async function renderAfterLoading(): Promise<void> {
@@ -177,8 +195,10 @@ describe('Settings text input drafts', () => {
 
   test('switches direction through the use case and reflects only its confirmed setting', async () => {
     await renderAfterLoading();
+    mockStore.reverseMode = true;
+    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
     mockSetTrainingDirection.mockImplementation(async (value: boolean) => {
-      mockStore.reverseMode = value;
+      publishSnapshot(value);
       return {status: 'changed'};
     });
     const directionSwitch = renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch');
@@ -205,5 +225,53 @@ describe('Settings text input drafts', () => {
     expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
     expect(warn).toHaveBeenCalledWith('Failed to persist training direction', expect.any(Error));
     warn.mockRestore();
+  });
+
+  test('does not render a direction switch before the first task snapshot, then follows its publication', async () => {
+    const emptyTaskState = new AppContextStore();
+    act(() => {
+      renderer = TestRenderer.create(<AppContext.Provider value={{
+        taskState: emptyTaskState,
+        setTrainingDirection: {execute: mockSetTrainingDirection},
+      } as any}><Settings /></AppContext.Provider>);
+    });
+    await Promise.resolve();
+    expect(renderer.root.findAll(instance => (instance.type as unknown) === 'MockSwitch')).toHaveLength(0);
+    await act(async () => {
+      mockResolveLoad?.();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAll(instance => (instance.type as unknown) === 'MockSwitch')).toHaveLength(0);
+    act(() => {
+      emptyTaskState.publishTaskSnapshot({
+        revision: 1, commandGeneration: 1, taskList: [], selectedTaskName: 'task', reverseMode: true,
+      });
+    });
+    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(true);
+  });
+
+  test('follows direction snapshots published by another component', async () => {
+    await renderAfterLoading();
+    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
+    act(() => {
+      publishSnapshot(true);
+    });
+    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(true);
+  });
+
+  test('unsubscribes from task snapshots on unmount', async () => {
+    const originalSubscribe = mockTaskState.subscribeTask.bind(mockTaskState);
+    const unsubscribe = jest.fn();
+    const subscribe = jest.spyOn(mockTaskState, 'subscribeTask').mockImplementation((listener: (snapshot: any) => void) => {
+      const actualUnsubscribe = originalSubscribe(listener);
+      return () => {
+        actualUnsubscribe();
+        unsubscribe();
+      };
+    });
+    await renderAfterLoading();
+    act(() => renderer.unmount());
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 });

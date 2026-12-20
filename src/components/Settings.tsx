@@ -15,12 +15,16 @@ import {
     setAppSettingValue,
 } from '../db/settings';
 import {AppContext} from '../application/AppReactContext';
+import type {SharedTaskSnapshot} from '../application/AppContext';
 import { initSpeechDb } from '../db/speechDb';
 import { synchCloudToLocal, synchLocalToCloud } from '../debug/debugCommands';
 
 export function Settings() {
     const app = useContext(AppContext);
     const directionChangeInFlight = useRef(false);
+    const [taskSnapshot, setTaskSnapshot] = useState<SharedTaskSnapshot | null>(
+        () => app?.taskState.getTaskSnapshot() ?? null,
+    );
     const screenSize = useWindowDimensions();
     const [hasData, setHasData] = useState(false);
     const [, setSettingsVersion] = useState(0);
@@ -28,6 +32,19 @@ export function Settings() {
     const [asrModelType, setAsrModelType] = useState(getAppSettingValue<string>('asrModelType'));
     const [openAiApiKeyDraft, setOpenAiApiKeyDraft] = useState(getAppSettingValue<string>('openAiApiKey'));
     const [rowsCloudDataSourceDraft, setRowsCloudDataSourceDraft] = useState(getAppSettingValue<string>('rowsCloudDataSource'));
+    useEffect(() => {
+        const taskState = app?.taskState;
+        if (!taskState) {
+            setTaskSnapshot(null);
+            return;
+        }
+
+        const unsubscribe = taskState.subscribeTask(setTaskSnapshot);
+        // Subscribe first so a snapshot published between render and this effect is not missed.
+        setTaskSnapshot(taskState.getTaskSnapshot());
+        return unsubscribe;
+    }, [app?.taskState]);
+
     useEffect(() => {
         async function load() {
             await initSpeechDb();
@@ -41,7 +58,6 @@ export function Settings() {
         load();
     }, []);
 
-    const reverseMode = getAppSettingValue<boolean>('reverseMode');
     const fullAccess = getAppSettingValue<boolean>('fullAccess');
 
     return (
@@ -103,30 +119,30 @@ export function Settings() {
                         )}
                         <View style={styles.rowBetween}>
                             <Text style={styles.label}>reverseMode</Text>
-                            <Switch
-                                value={reverseMode}
-                                disabled={directionChangeInFlight.current}
-                                onValueChange={value => {
-                                    if (directionChangeInFlight.current || !app) return;
-                                    directionChangeInFlight.current = true;
-                                    setSettingsVersion(prev => prev + 1);
-                                    void app.setTrainingDirection.execute(value).then(result => {
-                                        if (result.status === 'persisted-publication-failed') {
-                                            console.warn('Training direction persisted but could not be published', result.error);
-                                            return;
-                                        }
-                                        if (result.status === 'not-ready') {
-                                            console.warn('Training direction cannot change before task state is loaded');
-                                            return;
-                                        }
-                                    }).catch(error => {
-                                        console.warn('Failed to persist training direction', error);
-                                    }).finally(() => {
-                                        directionChangeInFlight.current = false;
+                            {taskSnapshot && <Switch
+                                    value={taskSnapshot.reverseMode}
+                                    disabled={directionChangeInFlight.current}
+                                    onValueChange={value => {
+                                        if (directionChangeInFlight.current || !app) return;
+                                        directionChangeInFlight.current = true;
                                         setSettingsVersion(prev => prev + 1);
-                                    });
-                                }}
-                            />
+                                        void app.setTrainingDirection.execute(value).then(result => {
+                                            if (result.status === 'persisted-publication-failed') {
+                                                console.warn('Training direction persisted but could not be published', result.error);
+                                                return;
+                                            }
+                                            if (result.status === 'not-ready') {
+                                                console.warn('Training direction cannot change before task state is loaded');
+                                                return;
+                                            }
+                                        }).catch(error => {
+                                            console.warn('Failed to persist training direction', error);
+                                        }).finally(() => {
+                                            directionChangeInFlight.current = false;
+                                            setSettingsVersion(prev => prev + 1);
+                                        });
+                                    }}
+                                />}
                         </View>
 
                         {fullAccess && (
