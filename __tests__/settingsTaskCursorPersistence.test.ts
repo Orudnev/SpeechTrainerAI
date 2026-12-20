@@ -51,6 +51,12 @@ function confirmedTaskState(taskList: readonly LearnTask[] = [task], selectedTas
   return {taskList, selectedTaskName, reverseMode};
 }
 
+function mockPersistedSettingsSnapshot(snapshot: Record<string, unknown>): void {
+  db.executeSql.mockResolvedValueOnce([{
+    rows: {length: 1, item: () => ({settings: JSON.stringify(snapshot)})},
+  }]);
+}
+
 function persistReverseModeForTest(value: boolean): Promise<void> {
   return runTaskTrainingCommand('test-set-training-reverse-mode', context =>
     persistTrainingReverseMode(value, context), undefined, 'training');
@@ -211,6 +217,7 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<string>('selectedTaskName')).toBe(taskB.name);
     expect(getAppSettingValue<LearnTask[]>('taskList').find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
 
+    mockPersistedSettingsSnapshot({...applyPayload, fullAccess: false});
     const saveStart = queries.length;
     const saving = saveAppSettingsToDb();
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -222,6 +229,63 @@ describe('task cursor settings persistence', () => {
     queries[saveStart + 1].success?.(tx, {});
     control.resolve();
     await saving;
+  });
+
+  test.each([
+    ['groupingPeriod', '5 minutes'],
+    ['groupingScope', 'Current topic'],
+  ] as const)('ordinary %s save preserves the persisted task projection when the legacy mirror is stale', async (setting, value) => {
+    const confirmedTask: LearnTask = {...task, name: 'Confirmed task', indf: 1, indr: 1};
+    const staleTask: LearnTask = {...task, name: 'Legacy stale task', indf: 0, indr: 0};
+    const appContext = new AppContextStore();
+    const confirmedSnapshot = appContext.publishTaskSnapshot({taskList: [confirmedTask],
+      selectedTaskName: confirmedTask.name, revision: 8, commandGeneration: 8, reverseMode: true, phraseUid: 'second'});
+    await runTaskTrainingCommand('seed-stale-compatibility-mirror', context => {
+      publishTaskSettings([staleTask], staleTask.name, context);
+    });
+    const notifications: number[] = [];
+    appContext.subscribeTask(snapshot => notifications.push(snapshot.revision));
+    await setAppSettingValue(setting, value);
+    mockPersistedSettingsSnapshot({
+      taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true,
+      groupingPeriod: '1 minute', groupingScope: 'Phrase',
+    });
+
+    const saving = saveAppSettingsToDb();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await flushAsyncQueueMicrotasks();
+    queries[0].success?.(tx, {});
+    const payload = JSON.parse(String(queries[1].params[0]));
+    expect(payload).toMatchObject({
+      taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true, [setting]: value,
+    });
+    expect(getAppSettingValue<LearnTask[]>('taskList')).toEqual([staleTask]);
+    expect(appContext.getTaskSnapshot()).toBe(confirmedSnapshot);
+    expect(notifications).toEqual([]);
+
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await saving;
+  });
+
+  test('ordinary settings persistence failure leaves the confirmed task snapshot and revision unchanged', async () => {
+    const appContext = new AppContextStore();
+    const confirmedSnapshot = appContext.publishTaskSnapshot({taskList: [{...task, indf: 1}],
+      selectedTaskName: task.name, revision: 12, commandGeneration: 12, reverseMode: false, phraseUid: 'second'});
+    const notifications: number[] = [];
+    appContext.subscribeTask(snapshot => notifications.push(snapshot.revision));
+    await setAppSettingValue('groupingPeriod', '5 minutes');
+    mockPersistedSettingsSnapshot({taskList: [{...task, indf: 1}], selectedTaskName: task.name, reverseMode: false});
+
+    const saving = saveAppSettingsToDb();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await flushAsyncQueueMicrotasks();
+    control.reject(new Error('ordinary settings write failed'));
+
+    await expect(saving).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
+    expect(appContext.getTaskSnapshot()).toBe(confirmedSnapshot);
+    expect(appContext.getTaskSnapshot()?.revision).toBe(12);
+    expect(notifications).toEqual([]);
   });
 
   test('persists TaskEditor cursor projection without changing in-memory settings first', async () => {
@@ -335,6 +399,7 @@ describe('task cursor settings persistence', () => {
 
   test('full settings snapshot save is ordered after a pending reverseMode update', async () => {
     const previous = getAppSettingValue<boolean>('reverseMode');
+    mockPersistedSettingsSnapshot({taskList: [{...task}], selectedTaskName: task.name, reverseMode: !previous});
     const update = persistReverseModeForTest(!previous);
     const genericSave = saveAppSettingsToDb();
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -405,6 +470,7 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(true);
     expect(getAppSettingValue<boolean>('fullAccess')).toBe(true);
 
+    mockPersistedSettingsSnapshot({taskList: [{...task}], selectedTaskName: task.name, reverseMode: true});
     const queryStart = queries.length;
     const nextSave = saveAppSettingsToDb();
     await flushAsyncQueueMicrotasks();
@@ -431,6 +497,7 @@ describe('task cursor settings persistence', () => {
     await independentUpdate;
     expect(getAppSettingValue<string>('asrModelType')).toBe('openai');
 
+    mockPersistedSettingsSnapshot({taskList: [{...task}], selectedTaskName: task.name, reverseMode: true});
     const queryStart = queries.length;
     const nextSave = saveAppSettingsToDb();
     await flushAsyncQueueMicrotasks();
@@ -465,6 +532,7 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
     expect(getAppSettingValue<string>('groupingPeriod')).toBe('5 minutes');
 
+    mockPersistedSettingsSnapshot({taskList: [{...task, indf: 1}], selectedTaskName: task.name, reverseMode: false});
     const queryStart = queries.length;
     const nextSave = saveAppSettingsToDb();
     await flushAsyncQueueMicrotasks();

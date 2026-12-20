@@ -472,7 +472,16 @@ export async function saveAppSettingsToDb(beforeCommandRelease?: () => void) {
     try {
       await initSpeechDb();
       const db = await openSpeechDb();
-      const outcome = await writeSettingsSnapshot(db, buildSettingsObjectFromMemory(), () => false, () => trainingRuntime.isActiveContext(context));
+      // Ordinary settings may use this full-row storage format, but must not
+      // write task state from the legacy compatibility mirror. Preserve the
+      // task projection already persisted by the queue-owned task APIs.
+      const persisted = await readPersistedSettingsSnapshot();
+      const payload = buildSettingsObjectFromMemory(
+        persisted.taskList,
+        persisted.selectedTaskName,
+        persisted.reverseMode,
+      );
+      const outcome = await writeSettingsSnapshot(db, payload, () => false, () => trainingRuntime.isActiveContext(context));
       if (outcome.status === 'unknown') throw new SettingsSnapshotOutcomeUnknownError(outcome.error);
       if (outcome.status === 'not-committed') throw new Error('Settings snapshot was not committed');
     } finally {
