@@ -42,8 +42,8 @@ function makeSnapshot(overrides: Partial<SharedTaskSnapshot> = {}): SharedTaskSn
     commandGeneration: 1,
     reverseMode: false,
     taskList: [{
-      name: 'Chosen', selectedTopics: ['beta'], plannedDayItemCount: 2,
-      maxFreshItemCount: 2, itemUids: ['one', 'two'], indf: 0, indr: 1,
+      name: 'Chosen', selectedTopics: ['alpha'], plannedDayItemCount: 2,
+      maxFreshItemCount: 2, itemUids: ['two', 'three'], indf: 1, indr: 0,
     }],
     selectedTaskName: 'Chosen',
     phraseUid: 'one',
@@ -89,7 +89,7 @@ describe('Score AppContext task snapshot', () => {
     act(() => { store.publishTaskSnapshot(makeSnapshot()); });
     await flush();
 
-    expect(getDataForBarDiagram).toHaveBeenCalledWith(false, expect.objectContaining({uid: 'two'}));
+    expect(getDataForBarDiagram).toHaveBeenCalledWith(false, expect.objectContaining({uid: 'three'}));
     expect(loadAppSettingsFromDb).toHaveBeenCalledTimes(1);
   });
 
@@ -97,7 +97,7 @@ describe('Score AppContext task snapshot', () => {
     store.publishTaskSnapshot(makeSnapshot());
     mount();
     await flush();
-    expect(getDataForBarDiagram).toHaveBeenLastCalledWith(false, expect.objectContaining({uid: 'two'}));
+    expect(getDataForBarDiagram).toHaveBeenLastCalledWith(false, expect.objectContaining({uid: 'three'}));
 
     act(() => {
       store.publishTaskSnapshot(makeSnapshot({
