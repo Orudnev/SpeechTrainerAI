@@ -25,6 +25,10 @@ import {
   TaskCursorPersistenceOutcomeUnknownError,
 } from '../src/db/settings';
 import {advanceTaskCursorIfActive, LearnTask} from '../src/helpers/getNextItemUid';
+import {AppContextStore} from '../src/application/AppContext';
+import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
+import {TaskManager} from '../src/application/TaskManager';
+import {TrainingController} from '../src/application/TrainingController';
 
 type Query = {
   sql: string;
@@ -42,6 +46,10 @@ const task: LearnTask = {
   name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
   itemUids: ['first', 'second'], indf: 0, indr: 0,
 };
+
+function confirmedTaskState(taskList: readonly LearnTask[] = [task], selectedTaskName = task.name, reverseMode = false) {
+  return {taskList, selectedTaskName, reverseMode};
+}
 
 function persistReverseModeForTest(value: boolean): Promise<void> {
   return runTaskTrainingCommand('test-set-training-reverse-mode', context =>
@@ -90,7 +98,7 @@ describe('task cursor settings persistence', () => {
   test('aborts the transaction before inserting a projected cursor when cancelled during DELETE', async () => {
     let cancelled = false;
     const projected = [{...task, indf: 1}];
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, () => cancelled, context));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
 
     expect(queries[0].sql).toBe('DELETE FROM appSettings;');
@@ -110,7 +118,9 @@ describe('task cursor settings persistence', () => {
       liveTask,
       false,
       () => cancelled,
-      saveTaskCursorProjectionToDb,
+      (projected, isCancelled, context) => saveTaskCursorProjectionToDb(
+        projected, confirmedTaskState([liveTask]), isCancelled, context,
+      ),
       error => { throw error; },
     );
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -130,7 +140,7 @@ describe('task cursor settings persistence', () => {
   test('aborts if cancellation arrives while the projected INSERT is pending', async () => {
     let cancelled = false;
     const projected = [{...task, indf: 1}];
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, () => cancelled, context));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
 
     queries[0].success?.(tx, {});
@@ -144,7 +154,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('commits the projected settings snapshot when the transition remains active', async () => {
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false, context));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
     const insert = queries[1];
@@ -155,6 +165,63 @@ describe('task cursor settings persistence', () => {
     control.resolve();
 
     await expect(saving).resolves.toEqual({status: 'committed'});
+  });
+
+  test('Apply publishes the committed projection then mirrors it, and a later full save preserves it', async () => {
+    const taskA: LearnTask = {...task, name: 'Task A', itemUids: ['a-old']};
+    const taskB: LearnTask = {...task, name: 'Task B', itemUids: ['b-old']};
+    await runTaskTrainingCommand('seed-apply-task-state', context => {
+      publishTaskSettings([taskA, taskB], taskA.name, context);
+    });
+    const appContext = new AppContextStore();
+    appContext.publishTaskSnapshot({taskList: [taskA, taskB], selectedTaskName: taskA.name,
+      revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'a-old'});
+    const taskManager = new TaskManager(appContext);
+    const trainingController = new TrainingController(taskManager, appContext);
+    const apply = new ApplyTaskUseCase(taskManager, appContext, trainingController);
+    let mirrorAtAppContextPublication: LearnTask[] | undefined;
+    appContext.subscribeTask(() => {
+      mirrorAtAppContextPublication = getAppSettingValue<LearnTask[]>('taskList');
+    });
+    const projection = {
+      baseRevision: 1,
+      reverseMode: false,
+      taskName: taskB.name,
+      selectedTopics: ['new-topic'],
+      plannedDayItemCount: 4,
+      maxFreshItemCount: 2,
+      itemUids: ['b-new'],
+    };
+
+    const applying = apply.execute(projection);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    queries[0].success?.(tx, {});
+    const applyInsert = queries[1];
+    const applyPayload = JSON.parse(String(applyInsert.params[0]));
+    expect(applyPayload).toMatchObject({selectedTaskName: taskB.name, taskList: [taskA, {
+      ...taskB, selectedTopics: ['new-topic'], plannedDayItemCount: 4, itemUids: ['b-new'], indf: 0, indr: 0,
+    }]});
+    applyInsert.success?.(tx, {});
+    control.resolve();
+    await expect(applying).resolves.toMatchObject({status: 'applied'});
+
+    expect(mirrorAtAppContextPublication?.find(value => value.name === taskB.name)?.itemUids).toEqual(['b-old']);
+    expect(appContext.getTaskSnapshot()).toMatchObject({selectedTaskName: taskB.name});
+    expect(appContext.getTaskSnapshot()?.taskList.find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
+    expect(getAppSettingValue<string>('selectedTaskName')).toBe(taskB.name);
+    expect(getAppSettingValue<LearnTask[]>('taskList').find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
+
+    const saveStart = queries.length;
+    const saving = saveAppSettingsToDb();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    queries[saveStart].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
+    const savedPayload = JSON.parse(String(queries[saveStart + 1].params[0]));
+    expect(savedPayload.selectedTaskName).toBe(taskB.name);
+    expect(savedPayload.taskList.find((value: LearnTask) => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
+    queries[saveStart + 1].success?.(tx, {});
+    control.resolve();
+    await saving;
   });
 
   test('persists TaskEditor cursor projection without changing in-memory settings first', async () => {
@@ -175,7 +242,7 @@ describe('task cursor settings persistence', () => {
   });
 
   test('task snapshot persistence and publication reject callers outside the shared queue', async () => {
-    await expect(saveTaskCursorProjectionToDb([{...task, indf: 1}], () => false, undefined as never))
+    await expect(saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, undefined as never))
       .rejects.toThrow('active TrainingCommandQueue context');
     expect(() => setAppSettingValue('taskList', [{...task, indf: 1}]))
       .toThrow('queue-owned state API');
@@ -207,7 +274,7 @@ describe('task cursor settings persistence', () => {
     });
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(() => setAppSettingValue('taskList', [{...task, indf: 99}])).toThrow();
-    await expect(saveTaskCursorProjectionToDb([{...task, indf: 99}], () => false, undefined as never)).rejects.toThrow();
+    await expect(saveTaskCursorProjectionToDb([{...task, indf: 99}], confirmedTaskState(), () => false, undefined as never)).rejects.toThrow();
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
     release();
     await command;
@@ -378,7 +445,13 @@ describe('task cursor settings persistence', () => {
   test('queues an independent setting change behind a full cursor snapshot', async () => {
     const liveTask = getAppSettingValue<LearnTask[]>('taskList')[0];
     const cursorAdvance = advanceTaskCursorIfActive(
-      liveTask, false, () => false, saveTaskCursorProjectionToDb, error => { throw error; },
+      liveTask,
+      false,
+      () => false,
+      (projected, isCancelled, context) => saveTaskCursorProjectionToDb(
+        projected, confirmedTaskState([liveTask]), isCancelled, context,
+      ),
+      error => { throw error; },
     );
     await new Promise<void>(resolve => setImmediate(resolve));
     const settingUpdate = setAppSettingValue('groupingPeriod', '5 minutes');
@@ -470,12 +543,20 @@ describe('task cursor settings persistence', () => {
       callback(transaction);
       rollbackQueries[0].success?.(transaction, {});
       const rollbackInsert = rollbackQueries[1];
-      expect(JSON.parse(String(rollbackInsert.params[0])).taskList[0].indf).toBe(0);
+      expect(JSON.parse(String(rollbackInsert.params[0])).taskList).toEqual([confirmedTask]);
+      expect(JSON.parse(String(rollbackInsert.params[0]))).toMatchObject({selectedTaskName: 'Confirmed task', reverseMode: true});
       rollbackInsert.success?.(transaction, {});
       return Promise.resolve();
     });
 
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled, context));
+    await runTaskTrainingCommand('seed-stale-settings-mirror', context => publishTaskSettings(
+      [{...task, name: 'Legacy stale'}], 'Legacy stale', context,
+    ));
+    const confirmedTask = {...task, name: 'Confirmed task', indf: 0, indr: 1};
+    const previous = confirmedTaskState([confirmedTask], confirmedTask.name, true);
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(
+      [{...confirmedTask, indr: 0}], previous, () => cancelled, context,
+    ));
     await new Promise<void>(resolve => setImmediate(resolve));
     firstQueries[0].success?.(firstTransaction, {});
     firstQueries[1].success?.(firstTransaction, {});
@@ -512,7 +593,7 @@ describe('task cursor settings persistence', () => {
       return Promise.reject(new Error('compensating settings write failed'));
     });
 
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], () => cancelled, context));
+    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     firstQueries[0].success?.(firstTransaction, {});
     firstQueries[1].success?.(firstTransaction, {});

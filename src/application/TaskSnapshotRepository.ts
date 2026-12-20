@@ -1,5 +1,6 @@
 import type {CommandContext, PersistenceOutcome} from './TrainingCommandQueue';
 import type {LearnTask} from '../helpers/getNextItemUid';
+import type {SharedTaskSnapshot} from './AppContext';
 import {persistMatchedTaskOperation, persistTaskSettingsSnapshot, publishConfirmedTaskSettings, readTaskSettingsSnapshot, saveTaskCursorProjectionToDb} from '../db/settings';
 import type {SpItem, SpItemResult} from '../db/speechDb';
 
@@ -9,8 +10,9 @@ export class TaskSnapshotRepository {
   persist(taskList: LearnTask[], selectedTaskName: string, context: CommandContext): Promise<PersistenceOutcome> {
     return persistTaskSettingsSnapshot(taskList, selectedTaskName, context);
   }
-  persistCursor(taskList: LearnTask[], isCancelled: () => boolean, context: CommandContext): Promise<PersistenceOutcome> {
-    return saveTaskCursorProjectionToDb(taskList, isCancelled, context);
+  persistCursor(taskList: LearnTask[], previousConfirmedState: SharedTaskSnapshot,
+    isCancelled: () => boolean, context: CommandContext): Promise<PersistenceOutcome> {
+    return saveTaskCursorProjectionToDb(taskList, previousConfirmedState, isCancelled, context);
   }
   persistMatched(input: {item: SpItem; result: SpItemResult; taskList: LearnTask[]; selectedTaskName: string}, context: CommandContext): Promise<PersistenceOutcome> {
     return persistMatchedTaskOperation(input, context);

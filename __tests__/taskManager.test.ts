@@ -13,7 +13,7 @@ function setup() {
   const repository = {
     read: jest.fn(),
     persist: jest.fn(async () => ({status: 'committed' as const})),
-    persistCursor: jest.fn(async (_tasks: unknown, _cancelled: () => boolean, _context: unknown) => ({status: 'committed' as const})),
+    persistCursor: jest.fn(async (_tasks: unknown, _previous: unknown, _cancelled: () => boolean, _context: unknown) => ({status: 'committed' as const})),
     publish: jest.fn(),
   };
   return {context, manager: new TaskManager(context, repository as any), repository};
@@ -97,7 +97,8 @@ describe('TaskManager', () => {
     expect(cursorChanges).toEqual([[0, 'one']]);
     expect(repository.persist).toHaveBeenCalledTimes(1);
     expect(repository.persistCursor).toHaveBeenCalledTimes(1);
-    expect(repository.persistCursor.mock.calls[0][1]()).toBe(false);
+    expect(repository.persistCursor.mock.calls[0][1]).toMatchObject({selectedTaskName: seed.name, reverseMode: false});
+    expect(repository.persistCursor.mock.calls[0][2]()).toBe(false);
   });
 
   it('publishes preserve-current Save As once after persistence and retains phrase and direction', async () => {

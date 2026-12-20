@@ -75,6 +75,7 @@ function makeTree(
     maxFreshItemCount: 2, itemUids: ['phrase-1']};
   const manager = {
     getSnapshot: () => store.getTaskSnapshot(),
+    publishAppliedCompatibilityProjection: jest.fn(),
     saveAs: jest.fn(async ({name, projection, selection}: any, command: any) => {
       const current = store.getTaskSnapshot();
       const created = {name, selectedTopics: [...projection.selectedTopics],
@@ -167,6 +168,7 @@ describe('TaskEditor Apply migration', () => {
     await dirtyAndApply(tree);
     expect(manager.prepareProjection).toHaveBeenCalledWith(expect.objectContaining({draft: expect.objectContaining({taskName: 'Default Task'})}));
     expect((useCase as any).execute).toHaveBeenCalledTimes(1);
+    expect(manager.publishAppliedCompatibilityProjection).toHaveBeenCalledTimes(1);
     expect(require('../src/db/settings').commitTaskSettingsProjection).not.toHaveBeenCalled();
     expect(notifications).toEqual([2]);
     expect(store.getTaskSnapshot()?.taskList[0].indf).toBe(0);

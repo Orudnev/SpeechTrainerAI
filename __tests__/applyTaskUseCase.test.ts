@@ -15,13 +15,17 @@ function setup(commit: (context: unknown) => Promise<unknown>, options: {assertA
   app.publishTaskSnapshot({taskList: [task('A', 'old', 2, 4)], selectedTaskName: 'A', phraseUid: 'old-phrase', reverseMode: options.reverse ?? false, revision: 1, commandGeneration: 1});
   const candidateStore = new AppContextStore();
   const candidate = candidateStore.publishTaskSnapshot({taskList: [options.candidateTask ?? task('B', ['new-0', 'new-1'])], selectedTaskName: 'B', phraseUid: null, reverseMode: options.reverse ?? false, revision: 2, commandGeneration: 2});
+  const publicationOrder: string[] = [];
   const commitProjection = jest.fn(async (context: unknown) => {
     const result = await commit(context) as any;
+    if (result?.status === 'committed') publicationOrder.push('persistence');
     return result?.status === 'committed' && !result.snapshot
       ? {...result, snapshot: candidate, value: candidate.taskList[0]}
       : result;
   });
-  const manager = {getSnapshot: () => app.getTaskSnapshot(), commitProjection} as unknown as TaskManager;
+  const publishAppliedCompatibilityProjection = jest.fn(() => publicationOrder.push('mirror'));
+  const manager = {getSnapshot: () => app.getTaskSnapshot(), commitProjection,
+    publishAppliedCompatibilityProjection} as unknown as TaskManager;
   const context = {commandId: 11, generation: 2, command: 'apply-task-projection'};
   const runtime = options.runtime ?? {
     run: jest.fn(async (_name: string, execute: (ctx: any) => Promise<unknown>) => execute(context)),
@@ -29,15 +33,18 @@ function setup(commit: (context: unknown) => Promise<unknown>, options: {assertA
   };
   const trainingController = new TrainingController(manager, app, runtime as any);
   const useCase = new ApplyTaskUseCase(manager, app, trainingController, runtime as any, options.after, options.onError);
-  return {app, candidate, context, runtime, manager, trainingController, useCase};
+  return {app, candidate, context, runtime, manager, trainingController, useCase, publicationOrder};
 }
 
 describe('ApplyTaskUseCase', () => {
   it('waits for persistence, then publishes the exact confirmed candidate atomically once', async () => {
     let finish!: (result: unknown) => void;
-    const {app, candidate, useCase} = setup(() => new Promise(resolve => { finish = resolve; }));
+    const {app, candidate, useCase, manager, publicationOrder} = setup(() => new Promise(resolve => { finish = resolve; }));
     const received: SharedTaskSnapshot[] = [];
-    app.subscribeTask(snapshot => received.push(snapshot));
+    app.subscribeTask(snapshot => {
+      received.push(snapshot);
+      publicationOrder.push('app-context');
+    });
     const applying = useCase.execute(projection);
     await Promise.resolve();
     expect(received).toHaveLength(0);
@@ -53,7 +60,35 @@ describe('ApplyTaskUseCase', () => {
     expect(received[0].revision).toBe(candidate.revision);
     expect(received[0].commandGeneration).toBe(candidate.commandGeneration);
     expect(received.every(snapshot => snapshot.phraseUid !== null)).toBe(true);
+    expect(publicationOrder).toEqual(['persistence', 'app-context', 'mirror']);
+    expect(manager.publishAppliedCompatibilityProjection).toHaveBeenCalledWith(received[0], expect.anything());
     expect(findTrainerPhraseRowIndex([{uid: 'new-0'}], received[0].phraseUid)).toBe(0);
+  });
+
+  it('does not update the compatibility mirror when AppContext publication fails after persistence', async () => {
+    const state = setup(async () => ({status: 'committed'}));
+    const previous = state.app.getTaskSnapshot();
+    jest.spyOn(state.app, 'publishAppliedSnapshot').mockImplementation(() => {
+      throw new Error('AppContext publication failed');
+    });
+
+    const result = await state.useCase.execute(projection);
+
+    expect(result).toMatchObject({status: 'persisted-publication-failed'});
+    expect(state.app.getTaskSnapshot()).toBe(previous);
+    expect(state.manager.publishAppliedCompatibilityProjection).not.toHaveBeenCalled();
+  });
+
+  it('does not report Apply success when compatibility mirror publication fails', async () => {
+    const state = setup(async () => ({status: 'committed'}));
+    (state.manager.publishAppliedCompatibilityProjection as jest.Mock).mockImplementation(() => {
+      throw new Error('mirror publication failed');
+    });
+
+    const result = await state.useCase.execute(projection);
+
+    expect(result).toMatchObject({status: 'persisted-publication-failed'});
+    expect(state.app.getTaskSnapshot()).toMatchObject({selectedTaskName: 'B'});
   });
 
   it('retains A for definite persistence failure and unknown Apply outcome', async () => {
@@ -63,12 +98,14 @@ describe('ApplyTaskUseCase', () => {
     expect((await definite.useCase.execute(projection)).status).toBe('failed');
     expect(definite.app.getTaskSnapshot()).toBe(originalA);
     expect(resolveSelection).not.toHaveBeenCalled();
+    expect(definite.manager.publishAppliedCompatibilityProjection).not.toHaveBeenCalled();
 
     const unknown = setup(async () => { throw new ApplyPersistenceUnknownError(new Error('lost commit response')); });
     const unknownA = unknown.app.getTaskSnapshot();
     const result = await unknown.useCase.execute(projection);
     expect(result).toMatchObject({status: 'failed', kind: 'unknown'});
     expect(unknown.app.getTaskSnapshot()).toBe(unknownA);
+    expect(unknown.manager.publishAppliedCompatibilityProjection).not.toHaveBeenCalled();
     expect(unknown.runtime.run).toHaveBeenCalledTimes(1);
   });
 
@@ -103,6 +140,7 @@ describe('ApplyTaskUseCase', () => {
 
     expect(result).toEqual({status: 'failed', kind: 'stale'});
     expect((state.manager as any).commitProjection).not.toHaveBeenCalled();
+    expect(state.manager.publishAppliedCompatibilityProjection).not.toHaveBeenCalled();
     expect(state.app.getTaskSnapshot()).toMatchObject({reverseMode: currentReverse});
   });
 
@@ -133,6 +171,7 @@ describe('ApplyTaskUseCase', () => {
     const before = setup(async () => ({status: 'committed'}));
     expect(await before.useCase.execute(projection, controller.signal)).toEqual({status: 'cancelled'});
     expect((before.useCase as any).taskManager.commitProjection).not.toHaveBeenCalled();
+    expect(before.manager.publishAppliedCompatibilityProjection).not.toHaveBeenCalled();
 
     const activeController = new AbortController();
     let finish!: (result: unknown) => void;
@@ -143,6 +182,7 @@ describe('ApplyTaskUseCase', () => {
     finish({status: 'committed', snapshot: during.candidate, value: during.candidate.taskList[0]});
     expect((await applying).status).toBe('applied');
     expect(during.app.getTaskSnapshot()?.selectedTaskName).toBe('B');
+    expect(during.manager.publishAppliedCompatibilityProjection).toHaveBeenCalledTimes(1);
   });
 
   it('does not wait for post-publication actions or roll back B when they fail', async () => {

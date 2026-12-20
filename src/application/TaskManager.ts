@@ -63,6 +63,11 @@ export class TaskManager {
       ...(phraseUid !== undefined ? {phraseUid} : {})});
   }
 
+  /** Updates the existing settings compatibility projection after the confirmed snapshot is published. */
+  publishAppliedCompatibilityProjection(snapshot: SharedTaskSnapshot, context: CommandContext): void {
+    this.repository.publish(snapshot.taskList.map(cloneTask), snapshot.selectedTaskName, context);
+  }
+
   async load(context: CommandContext): Promise<SharedTaskSnapshot> {
     const loaded = await this.repository.read(context);
     this.repository.publish(loaded.taskList, loaded.selectedTaskName, context);
@@ -140,7 +145,12 @@ export class TaskManager {
     if (task[key] !== input.expectedCursor) throw new Error('Task cursor is stale');
     const nextCursor = task.itemUids.length ? (task[key] + 1) % task.itemUids.length : 0;
     const list = current.taskList.map(value => value.name === task.name ? {...cloneTask(value), [key]: nextCursor} : cloneTask(value));
-    const outcome = await this.repository.persistCursor(list, input.isCancelled ?? (() => false), context);
+    const outcome = await this.repository.persistCursor(
+      list,
+      current,
+      input.isCancelled ?? (() => false),
+      context,
+    );
     if (outcome.status === 'unknown') return outcome;
     if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
     const snapshot = this.publish(list, current.selectedTaskName, context, input.phraseUid);

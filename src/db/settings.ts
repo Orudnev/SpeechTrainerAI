@@ -417,6 +417,7 @@ export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
 function buildSettingsObjectFromMemory(
   taskListOverride?: LearnTask[],
   selectedTaskNameOverride?: string,
+  reverseModeOverride?: boolean,
 ): Record<TSettingName, any> {
   const nextPayload = {} as Record<TSettingName, any>;
   const taskListSetting = getAppSettingOrFail('taskList');
@@ -440,7 +441,9 @@ function buildSettingsObjectFromMemory(
       continue;
     }
 
-    nextPayload[item.name] = clonePlainSettingValue(item.value ?? item.defaultValue);
+    nextPayload[item.name] = item.name === 'reverseMode' && reverseModeOverride !== undefined
+      ? reverseModeOverride
+      : clonePlainSettingValue(item.value ?? item.defaultValue);
   }
 
   return nextPayload;
@@ -592,6 +595,11 @@ async function writeSettingsSnapshot(
 /** Saves a projected task cursor without changing the in-memory settings first. */
 export async function saveTaskCursorProjectionToDb(
   projectedTaskList: LearnTask[],
+  previousConfirmedState: {
+    taskList: readonly LearnTask[];
+    selectedTaskName: string;
+    reverseMode: boolean;
+  },
   isCancelled: () => boolean,
   context: CommandContext,
 ): Promise<PersistenceOutcome> {
@@ -600,8 +608,21 @@ export async function saveTaskCursorProjectionToDb(
   const db = await openSpeechDb();
   if (isCancelled()) return {status: 'not-committed', reason: 'cancelled-before-write'};
 
-  const previousTaskList = getAppSettingValue<LearnTask[]>('taskList').map(task => ({...task}));
-  const projectedPayload = buildSettingsObjectFromMemory(projectedTaskList);
+  const previousTaskList = previousConfirmedState.taskList.map(task => ({
+    ...task,
+    selectedTopics: [...task.selectedTopics],
+    itemUids: [...task.itemUids],
+  }));
+  const previousPayload = buildSettingsObjectFromMemory(
+    previousTaskList,
+    previousConfirmedState.selectedTaskName,
+    previousConfirmedState.reverseMode,
+  );
+  const projectedPayload = buildSettingsObjectFromMemory(
+    projectedTaskList,
+    previousConfirmedState.selectedTaskName,
+    previousConfirmedState.reverseMode,
+  );
   const isOwnerActive = () => trainingRuntime.isActiveContext(context);
   if (!isOwnerActive()) return {status: 'not-committed', reason: 'command-context-expired'};
   const result = await writeSettingsSnapshot(db, projectedPayload, isCancelled, isOwnerActive);
@@ -612,7 +633,7 @@ export async function saveTaskCursorProjectionToDb(
       // in-memory cursor before returning so the cancelled transition stays old.
       try {
         const compensation = await writeSettingsSnapshot(
-          db, buildSettingsObjectFromMemory(previousTaskList), () => false, isOwnerActive,
+          db, previousPayload, () => false, isOwnerActive,
         );
         if (compensation.status === 'unknown') {
           throw new TaskCursorPersistenceOutcomeUnknownError(compensation.error);

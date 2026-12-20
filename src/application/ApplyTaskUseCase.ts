@@ -58,6 +58,7 @@ export class ApplyTaskUseCase {
           const phraseSelection = this.trainingController.resolvePhraseSelectionForCurrentDirection(candidate);
           const coordinatedCandidate = {...candidate, phraseUid: phraseSelection.phraseUid};
           const published = this.appContext.publishAppliedSnapshot(coordinatedCandidate);
+          this.taskManager.publishAppliedCompatibilityProjection(published, context);
           return {status: 'applied', snapshot: published};
         } catch (error) {
           // Persistence is confirmed. Keep this distinct; compensation would violate Apply policy.
