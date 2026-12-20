@@ -7,6 +7,7 @@ import {AppContextStore} from '../src/application/AppContext';
 import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
 import {SetTrainingDirectionUseCase} from '../src/application/SetTrainingDirectionUseCase';
 import {TrainingController} from '../src/application/TrainingController';
+import {TaskManager} from '../src/application/TaskManager';
 import {TaskEditor} from '../src/components/TaskEditor';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
@@ -58,7 +59,7 @@ jest.mock('../src/db/speechDb', () => ({
   initSpeechDb: jest.fn(async () => undefined),
   loadAllPhrases: jest.fn(async () => mockPhraseRows),
   openSpeechDb: jest.fn(async () => ({executeSql: jest.fn(async () => [{rows: {
-    length: 2, item: (index: number) => ({topic: index === 0 ? 'topic-a' : 'topic-b'}),
+    length: 3, item: (index: number) => ({topic: ['topic-a', 'topic-b', 'Err'][index]}),
   }}])})),
 }));
 
@@ -462,20 +463,45 @@ describe('TaskEditor Apply migration', () => {
     await act(async () => { tree.unmount(); });
   });
 
-  it('blocks Save As for the standalone ErrorItems preview without changing legacy preview behavior', async () => {
+  it('previews Err by phrase topic regardless of the UIDs stored in ErrorItems', async () => {
+    mockPhraseRows = [...mockPhrases, {uid: 'phrase-2', topic: 'Err', q: 'second', a: 'answer'}];
     const store = new AppContextStore();
     store.publishTaskSnapshot({taskList: [mockInitialTask,
-      {name: 'ErrorItems', selectedTopics: ['Err'], plannedDayItemCount: 10, maxFreshItemCount: 0,
-        itemUids: ['phrase-1'], indf: 0, indr: 0}], selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
+      {...mockInitialTask, name: 'ErrorItems', selectedTopics: ['Err'], indf: 0, indr: 0}],
+      selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
       reverseMode: false, revision: 1, commandGeneration: 1});
-    const {tree, manager} = await renderReady(undefined, store);
+    const {tree} = await renderReady(undefined, store);
     await act(async () => { tree.root.findByProps({testID: 'task-dropdown'}).props.onChange({value: 'ErrorItems'}); });
     expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('ErrorItems');
+    expect(tree.root.findAllByProps({children: 'phrase-2'}).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({children: 'phrase-1'})).toHaveLength(0);
+    expect(store.getTaskSnapshot()?.taskList[1].itemUids).toEqual(['phrase-1']);
+    await act(async () => { tree.unmount(); });
+  });
+
+  it('keeps Err selected when removing another topic and saves the preview through TaskManager', async () => {
+    mockPhraseRows = [...mockPhrases, {uid: 'phrase-2', topic: 'Err', q: 'second', a: 'answer'}];
+    const {tree, manager, store} = await renderReady();
+    await act(async () => { tree.root.findByProps({testID: 'chip-Err'}).props.onPress(); });
+    expect(tree.root.findAllByProps({children: 'phrase-1'}).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({children: 'phrase-2'}).length).toBeGreaterThan(0);
+    await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
+    expect(tree.root.findByProps({testID: 'chip-Err'}).props.accessibilityState.selected).toBe(true);
+    expect(tree.root.findAllByProps({children: 'phrase-1'})).toHaveLength(0);
+    expect(tree.root.findAllByProps({children: 'phrase-2'}).length).toBeGreaterThan(0);
+
+    manager.prepareProjection.mockImplementationOnce(TaskManager.prototype.prepareProjection.bind(manager));
     await act(async () => { tree.root.findByProps({testID: 'button-Save as'}).props.onPress(); });
-    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Copy Error Items'); });
+    await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Err practice'); });
     await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
-    expect(manager.saveAs).not.toHaveBeenCalled();
-    expect(JSON.stringify(tree.toJSON())).toContain('standalone ErrorItems preview');
+    expect(require('../src/db/settings').runTaskTrainingCommand).toHaveBeenCalledWith('task-editor-save-as', expect.any(Function));
+    expect(manager.prepareProjection).toHaveBeenCalledWith(expect.objectContaining({items: mockPhraseRows}));
+    expect(manager.saveAs).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Err practice', selection: 'preserve-current',
+      projection: expect.objectContaining({selectedTopics: ['Err'], itemUids: ['phrase-2']}),
+    }), expect.objectContaining({command: 'test'}));
+    expect(store.getTaskSnapshot()).toMatchObject({selectedTaskName: 'Default Task', phraseUid: 'phrase-1'});
+    expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Err practice');
     await act(async () => { tree.unmount(); });
   });
 });

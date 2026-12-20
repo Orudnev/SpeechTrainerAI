@@ -25,12 +25,7 @@ import {
   LearnTask,
   TaskDisplayItem,
 } from '../helpers/getNextItemUid';
-import {
-  buildTaskItems,
-  ErrorItemsTask,
-  ErrorItemsTaskTopic,
-} from '../tasks/taskBuilder';
-export { ErrorItemsTask, ErrorItemsTaskTopic } from '../tasks/taskBuilder';
+import { buildTaskItems } from '../tasks/taskBuilder';
 
 type CalculatedTaskState = {
   tableData: TaskDisplayItem[];
@@ -92,15 +87,9 @@ function calculateTaskEditorTableData(
     task => task.name === selectedTaskName,
   );
   const selectedTopics = currentTask?.selectedTopics ?? [];
-  const isErrorItemsPreview = selectedTopics.includes(ErrorItemsTaskTopic);
-  const errorItemUids =
-    sourceTaskList.find(task => task.name === ErrorItemsTask)?.itemUids ?? [];
-  const previewItems = isErrorItemsPreview
-    ? allItems.filter(item => errorItemUids.includes(item.uid))
-    : allItems;
   const nextTaskItems = buildTaskItems({
-    items: previewItems,
-    selectedTopics: isErrorItemsPreview ? [] : selectedTopics,
+    items: allItems,
+    selectedTopics,
     plannedDayItemCount: plannedDayItemCountInput,
     maxFreshItemCount: maxFreshItemCountInput,
     isReverse,
@@ -433,7 +422,7 @@ export function TaskEditor() {
 
   function toggleTopic(topic: string) {
     const nextSelectedTopics = selectedTopicsSet.has(topic)
-      ? selectedTopics.filter(currTopic => currTopic !== topic && currTopic !== ErrorItemsTaskTopic)
+      ? selectedTopics.filter(currTopic => currTopic !== topic)
       : [...selectedTopics, topic];
     const nextTaskList = updateTaskDraft(
       taskListRef.current,
@@ -657,10 +646,6 @@ export function TaskEditor() {
 
     if (taskList.some(task => task.name === trimmedTaskName)) {
       setSaveAsError('Task with this name already exists.');
-      return;
-    }
-    if (selectedTopics.includes(ErrorItemsTaskTopic)) {
-      setSaveAsError('Save As for the standalone ErrorItems preview is unavailable through TaskManager.');
       return;
     }
     const baseRevision = draftBaseRevisionRef.current;
