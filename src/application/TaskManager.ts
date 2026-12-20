@@ -2,7 +2,7 @@ import type {CommandContext, PersistenceOutcome} from './TrainingCommandQueue';
 import type {SpItem} from '../db/speechDb';
 import {AppContextStore, ReadonlyLearnTask, SharedTaskSnapshot} from './AppContext';
 import {LearnTask} from '../helpers/getNextItemUid';
-import {buildTaskItems, ErrorItemsTask, ErrorItemsTaskTopic} from '../tasks/taskBuilder';
+import {buildTaskItems} from '../tasks/taskBuilder';
 import {TaskSnapshotRepository} from './TaskSnapshotRepository';
 import {registerTaskRecoveryPublisher} from '../db/settings';
 import {resolvePhraseSelection} from './TrainingController';
@@ -168,17 +168,4 @@ export class TaskManager {
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 
-  async addErrorItem(uid: string, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
-    const current = this.getSnapshot();
-    if (!current) throw new Error('Task state is not loaded');
-    const existing = current.taskList.filter(task => task.name === ErrorItemsTask);
-    if (existing.length > 1) throw new Error('ErrorItems task name is ambiguous');
-    const task = existing[0] ? cloneTask(existing[0]) : {name: ErrorItemsTask, selectedTopics: [ErrorItemsTaskTopic], plannedDayItemCount: 10,
-      maxFreshItemCount: 10, itemUids: [], indf: 0, indr: 0};
-    task.itemUids.push(uid);
-    while (task.itemUids.length > task.plannedDayItemCount) task.itemUids.shift();
-    const list = existing.length ? current.taskList.map(value => value.name === ErrorItemsTask ? task : cloneTask(value)) : [...current.taskList.map(cloneTask), task];
-    const result = await this.save(list, current.selectedTaskName, context);
-    return result.status === 'committed' ? {...result, value: result.snapshot.taskList.find(value => value.name === ErrorItemsTask)!} : result;
-  }
 }
