@@ -423,19 +423,14 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
      * Clean up and close all open databases.
      */
     public void closeAllOpenDatabases() {
-        while (!dbrmap.isEmpty()) {
-            String dbname = dbrmap.keySet().iterator().next();
-
-            this.closeDatabaseNow(dbname);
-
-            DBRunner r = dbrmap.get(dbname);
-            try {
-                // stop the db runner thread:
-                r.q.put(new DBQuery());
-            } catch(Exception ex) {
-                FLog.e(TAG, "couldn't stop db thread for db: " + dbname,ex);
+        // Database handles are owned by their DBRunner threads. Queue close
+        // commands instead of disposing native connections from this caller
+        // thread, which could race an in-flight statement or atomic transaction.
+        for (String dbname : new java.util.ArrayList<String>(dbrmap.keySet())) {
+            DBRunner runner = dbrmap.get(dbname);
+            if (runner != null) {
+                runner.q.offer(new DBQuery(false, null));
             }
-            dbrmap.remove(dbname);
         }
     }
 
@@ -733,11 +728,16 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
          */
         @Override
         void closeDatabaseNow() {
+            if (mydb == null) return;
+            SQLiteConnection closing = mydb;
             try {
-                if (mydb != null)
-                    mydb.dispose();
-            } catch (Exception ex) {
-                FLog.e(TAG, "couldn't close database, ignoring", ex);
+                closing.dispose();
+                mydb = null;
+            } catch (Throwable ex) {
+                // A failed dispose is not a successful close. Keep the handle
+                // so the owning DBRunner can retry; never remove its registry
+                // entry or permit a second connection to open meanwhile.
+                throw new IllegalStateException("native SQLite connection disposal failed", ex);
             }
         }
 
@@ -956,12 +956,51 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                 return;
             }
 
-            DBQuery dbq = null;
+            while (true) {
+                final DBQuery dbq;
+                try {
+                    dbq = q.take();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    this.quarantined = true;
+                    FLog.e(TAG, "DBRunner interrupted; connection is quarantined", ex);
+                    return;
+                }
 
-            try {
-                dbq = q.take();
+                if (dbq.close) {
+                    try {
+                        closeDatabaseNow(dbname);
+                        dbrmap.remove(dbname);
 
-                while (!dbq.stop) {
+                        if (dbq.delete) {
+                            try {
+                                boolean deleteResult = deleteDatabaseNow(dbname);
+                                if (dbq.cbc != null) {
+                                    if (deleteResult) dbq.cbc.success("database deleted");
+                                    else dbq.cbc.error("couldn't delete database");
+                                }
+                            } catch (Throwable ex) {
+                                FLog.e(TAG, "couldn't delete database", ex);
+                                if (dbq.cbc != null) dbq.cbc.error("couldn't delete database: " + ex);
+                            }
+                        } else if (dbq.cbc != null) {
+                            dbq.cbc.success("database deleted");
+                        }
+                        return;
+                    } catch (Throwable ex) {
+                        // Keep this DBRunner alive and registered. The caller may
+                        // retry close; a second DBRunner must not open another
+                        // handle while disposal of this one is unconfirmed.
+                        this.quarantined = true;
+                        FLog.e(TAG, "couldn't close database; retaining quarantined DBRunner for retry", ex);
+                        if (dbq.cbc != null) dbq.cbc.error("couldn't close database: " + ex);
+                        continue;
+                    }
+                }
+
+                if (dbq.stop) return;
+
+                try {
                     if (dbq.atomicRequest != null) {
                         executeAtomicTransaction(dbq);
                     } else if (this.quarantined) {
@@ -970,43 +1009,46 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                         mydb.executeSqlBatch(dbq.queries, dbq.queryParams, dbq.queryIDs, dbq.cbc);
                     }
 
-                    // NOTE: androidLock[Bug]Workaround is not necessary and IGNORED for sqlite4java (NDK version).
                     if (this.androidLockWorkaround && dbq.atomicRequest == null &&
                             dbq.queries != null && dbq.queries.length == 1 && dbq.queries[0].equals("COMMIT"))
                         mydb.bugWorkaround();
-
-                    dbq = q.take();
+                } catch (Throwable ex) {
+                    this.quarantined = true;
+                    FLog.e(TAG, "unexpected DBRunner query failure; connection quarantined", ex);
+                    if (dbq.atomicRequest != null) {
+                        publishUnexpectedAtomicFailure(dbq, ex);
+                    } else if (dbq.cbc != null) {
+                        dbq.cbc.error("Database quarantined after unexpected native execution failure: " + ex);
+                    }
                 }
-            } catch (Exception ex) {
-                FLog.e(TAG, "unexpected error", ex);
+            }
+        }
+
+        private void publishUnexpectedAtomicFailure(DBQuery dbq, Throwable error) {
+            AtomicTransactionRequest request = dbq.atomicRequest;
+            AtomicTransactionRegistry.Status status = atomicTransactionRegistry.status(request.requestToken);
+            if (!"pending".equals(status.state)) {
+                // A terminal result is already available for polling, or the
+                // request was rejected before native queue admission.
+                return;
             }
 
-            if (dbq != null && dbq.close) {
+            SQLiteAtomicTransactionExecutor executor = new SQLiteAtomicTransactionExecutor();
+            SQLiteAtomicTransactionExecutor.NativeConnection connection = null;
+            SQLiteDatabaseNDK ndkDatabase = this.mydb instanceof SQLiteDatabaseNDK
+                    ? (SQLiteDatabaseNDK) this.mydb : null;
+            if (ndkDatabase != null && ndkDatabase.mydb != null) {
+                connection = new LiteGlueNativeConnectionAdapter(ndkDatabase.mydb);
+            }
+
+            SQLiteAtomicTransactionExecutor.Result terminal = executor.failClosed(connection, error);
+            if (ndkDatabase != null && terminal.cleanupCause == null) ndkDatabase.mydb = null;
+            boolean completed = atomicTransactionRegistry.completeIfPending(request.requestToken, terminal);
+            if (completed) {
                 try {
-                    closeDatabaseNow(dbname);
-
-                    dbrmap.remove(dbname); // (should) remove ourself
-
-                    if (!dbq.delete) {
-                        dbq.cbc.success("database deleted");
-                    } else {
-                        try {
-                            boolean deleteResult = deleteDatabaseNow(dbname);
-                            if (deleteResult) {
-                                dbq.cbc.success("database deleted");
-                            } else {
-                                dbq.cbc.error("couldn't delete database");
-                            }
-                        } catch (Exception ex) {
-                            FLog.e(TAG, "couldn't delete database", ex);
-                            dbq.cbc.error("couldn't delete database: " + ex);
-                        }
-                    }
-                } catch (Exception ex) {
-                    FLog.e(TAG, "couldn't close database", ex);
-                    if (dbq.cbc != null) {
-                        dbq.cbc.error("couldn't close database: " + ex);
-                    }
+                    dbq.cbc.success(atomicResultToMap(request.requestToken, terminal));
+                } catch (Throwable callbackError) {
+                    FLog.e(TAG, "unexpected atomic failure callback failed; terminal status remains queryable", callbackError);
                 }
             }
         }
