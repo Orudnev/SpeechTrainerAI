@@ -703,49 +703,6 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
 
     /**
      * Delete a database.
-            String filePathToAttached = dbfile.getAbsolutePath();
-            String stmt = "ATTACH DATABASE '" + filePathToAttached + "' AS " + dbAlias;
-            // TODO: remove qid it's hardcoded in js to be 1111 always anyway
-            DBQuery query = new DBQuery(new String[]{stmt}, new String[]{"1111"}, null, cbc);
-            try {
-                runner.q.put(query);
-            } catch (InterruptedException ex) {
-                cbc.error("Can't put querry into the queue");
-            }
-        } else {
-            cbc.error("Can't attach to database - it's not open yet");
-        }
-    }
-
-    private void deleteDatabase(String dbname, CallbackContext cbc) {
-        DBRunner r = dbrmap.get(dbname);
-        if (r != null) {
-            synchronized (r) {
-                if (r.closing) {
-                    if (cbc != null) cbc.error("Database close/delete is already in progress");
-                    return;
-                }
-                r.closing = true;
-                try {
-                    r.q.put(new DBQuery(true, cbc));
-                } catch(Exception ex) {
-                    r.closing = false;
-                    if (cbc != null) cbc.error("couldn't close database" + ex);
-                    FLog.e(TAG, "couldn't close database", ex);
-                }
-            }
-        } else {
-            boolean deleteResult = this.deleteDatabaseNow(dbname);
-            if (deleteResult) {
-                cbc.success("database deleted");
-            } else {
-                cbc.error("couldn't delete database");
-            }
-        }
-    }
-
-    /**
-     * Delete a database.
      *
      * @param dbname   The name of the database file
      *
