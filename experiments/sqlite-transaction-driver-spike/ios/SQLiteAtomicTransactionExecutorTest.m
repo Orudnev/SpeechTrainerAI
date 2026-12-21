@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <sqlite3.h>
+#import <stdlib.h>
 #import "SQLiteAtomicTransactionExecutor.h"
 
 static void Assert(BOOL condition, NSString *message) {
