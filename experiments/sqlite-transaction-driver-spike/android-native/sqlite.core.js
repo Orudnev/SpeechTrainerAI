@@ -326,6 +326,15 @@ SQLitePlugin.prototype.sqlBatch = function(sqlStatements, success, error) {
 SQLitePlugin.prototype.open = function(success, error) {
   var openerrorcb, opensuccesscb;
 
+  if (this.openDBs[this.dbname] === DB_STATE_CLOSING) {
+    if (error) error(newSQLError("database is closing"));
+    return;
+  }
+  if (this.openDBs[this.dbname] === DB_STATE_QUARANTINED) {
+    if (error) error(newSQLError("database is quarantined; close it before reopening"));
+    return;
+  }
+
   if (this.dbname in this.openDBs && this.openDBs[this.dbname] === DB_STATE_OPEN) {
     plugin.log("database already open: " + this.dbname);
     nextTick((function(_this) {
