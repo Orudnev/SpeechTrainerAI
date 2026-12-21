@@ -8,9 +8,14 @@ iOS implementation and iOS CI are out of scope. The earlier Objective-C draft so
 
 ## CI baseline
 
-Workflow run [50831523594](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50831523594) completed successfully:
+Baseline workflow run [50831523594](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50831523594) completed successfully:
 - Node transaction harness: 16 tests passed.
 - Java executor smoke tests: 7 passed.
+
+After the additional JS/native lifecycle tests, workflow run [50837029727](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837029727) completed its transaction-harness job successfully:
+- Node transaction harness: 22 tests passed, 0 failed.
+- Java executor/registry smoke tests: 11 passed.
+- Its Android native/app-build job was still running when this document was updated.
 - Android NDK driver build completed.
 - React Native Android debug APK assembled against the isolated fork.
 - APK inspection confirmed native driver libraries for both supported ABIs were packaged.
@@ -69,6 +74,23 @@ Change:
 
 Added completeIfPending() so an error path cannot overwrite a terminal transaction result. The native executor also handles an unavailable connection in its fail-closed path.
 
+
+### 7. Legacy transaction batch-level bridge failures could strand the JS queue
+
+The legacy SQLitePluginTransaction.run() path treated a top-level backgroundExecuteSqlBatch error as a log-only event. If the native bridge failed before per-statement callbacks arrived, the active transaction could remain finalized neither way and txLocks.inProgress could remain true indefinitely.
+
+Change:
+- A top-level batch bridge failure now finalizes the active legacy transaction.
+- The JS database handle is marked QUARANTINED because the native execution outcome is unresolved.
+- Pending transactions are rejected without attempting a ROLLBACK on a connection whose state is unknown.
+- The active transaction's error callback is invoked with the bridge failure.
+
+A dedicated JS test verifies that the active legacy transaction receives an error, queued legacy work is rejected, and the handle enters QUARANTINED.
+
+### 8. Unexpected DBRunner error callbacks are isolated
+
+The DBRunner fallback path now protects both atomic and legacy error callbacks. A consumer callback throwing cannot escape the error handler and terminate the DBRunner owner thread.
+
 ## Tests added or expanded
 
 Node tests now cover:
@@ -85,7 +107,7 @@ Java smoke tests now additionally cover:
 
 ## Remaining verification
 
-The latest workflow run for this hardening batch is [50836589119](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50836589119). Its final result must be checked before treating these changes as validated.
+The latest workflow run covering the current native DBRunner/JS bridge changes is [50837133337](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837133337). Its final result must be checked before treating the complete batch as validated. The immediately preceding run [50837029727](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837029727) passed all 22 Node tests and 11 Java smoke tests; its Android build was still in progress at the time of the update.
 
 Even after CI passes, this remains a feasibility prototype. The following still require runtime validation:
 - transaction execution and fault injection on a real Android device/emulator;
