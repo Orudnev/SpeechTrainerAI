@@ -266,3 +266,43 @@ test('CLOSING state blocks new atomic work until native close completes', async 
   finishClose(null, 'closed');
   assert.equal(db.dbname in db.openDBs, false);
 });
+
+test('reopen attempts cannot erase CLOSING or QUARANTINED JS state', async () => {
+  let finishClose;
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction(args, success) {
+      success({
+        requestToken: args.requestToken,
+        outcome: 'not-committed',
+        connection: 'quarantined',
+        cause: { message: 'rollback failed' }
+      });
+    },
+    ackAtomicTransactionStatus(_args, success) { success(true); },
+    close(_args, success) { finishClose = success; }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'reopen-state-guard-test.db' }, () => {}, () => {});
+  await tick();
+
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['x'] }], () => {});
+  await tick();
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+
+  let quarantineOpenError = null;
+  new sqlite.SQLitePlugin({ name: db.dbname }, () => {}, error => { quarantineOpenError = error; });
+  assert.match(String(quarantineOpenError), /quarantined/);
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+
+  db.close(() => {}, () => {});
+  assert.equal(db.openDBs[db.dbname], 'CLOSING');
+
+  let closingOpenError = null;
+  new sqlite.SQLitePlugin({ name: db.dbname }, () => {}, error => { closingOpenError = error; });
+  assert.match(String(closingOpenError), /closing/);
+  assert.equal(db.openDBs[db.dbname], 'CLOSING');
+
+  finishClose(null, 'closed');
+  assert.equal(db.dbname in db.openDBs, false);
+});
