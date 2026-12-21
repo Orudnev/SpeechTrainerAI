@@ -18,3 +18,14 @@ jobs:
       - name: Run isolated SQLite transaction tests
         working-directory: experiments/sqlite-transaction-driver-spike
         run: npm test
+      - name: Set up Java 17 for Android executor state-machine tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile and run isolated Java transaction executor tests
+        working-directory: experiments/sqlite-transaction-driver-spike/android-native
+        run: |
+          mkdir -p out
+          javac -d out SQLiteAtomicTransactionExecutor.java SQLiteAtomicTransactionExecutorTest.java
+          java -ea -cp out spike.sqlite.SQLiteAtomicTransactionExecutorTest
