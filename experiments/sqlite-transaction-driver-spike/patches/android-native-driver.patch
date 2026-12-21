@@ -1,0 +1,43 @@
+diff --git a/native/sqlc.h b/native/sqlc.h
+--- a/native/sqlc.h
++++ b/native/sqlc.h
+@@ -1,3 +1,3 @@
+ /* API version to check: */
+-#define SQLC_API_VERSION 1
++#define SQLC_API_VERSION 2
+@@ -62,5 +62,7 @@
+ sqlc_handle_t sqlc_db_prepare_st(sqlc_handle_t db, const char *sql);
+ 
+ sqlc_long_t sqlc_db_last_insert_rowid(sqlc_handle_t db);
+ int sqlc_db_total_changes(sqlc_handle_t db);
++int sqlc_db_get_autocommit(sqlc_handle_t db);
++int sqlc_db_changes(sqlc_handle_t db);
+ 
+ int sqlc_db_errcode(sqlc_handle_t db);
+ const char * sqlc_db_errmsg_native(sqlc_handle_t db);
+diff --git a/native/sqlc.c b/native/sqlc.c
+--- a/native/sqlc.c
++++ b/native/sqlc.c
+@@ -97,9 +97,21 @@
+ int sqlc_db_total_changes(sqlc_handle_t db)
+ {
+   sqlite3 *mydb = HANDLE_TO_VP(db);
+ 
+   return sqlite3_total_changes(mydb);
+ }
+ 
++int sqlc_db_get_autocommit(sqlc_handle_t db)
++{
++  sqlite3 *mydb = HANDLE_TO_VP(db);
++  return sqlite3_get_autocommit(mydb);
++}
++
++int sqlc_db_changes(sqlc_handle_t db)
++{
++  sqlite3 *mydb = HANDLE_TO_VP(db);
++  return sqlite3_changes(mydb);
++}
++
+ int sqlc_db_errcode(sqlc_handle_t db)
+ {
+   sqlite3 *mydb = HANDLE_TO_VP(db);
