@@ -69,7 +69,12 @@ static BOOL SQLiteValidateStatement(NSDictionary *item, NSString **error) {
     if (error) *error = @"statement params must be an array";
     return NO;
   }
-  NSString *expectation = item[@"expectation"] ?: @"any";
+  id expectationValue = item[@"expectation"] ?: @"any";
+  if (![expectationValue isKindOfClass:[NSString class]]) {
+    if (error) *error = @"row-count expectation must be a string";
+    return NO;
+  }
+  NSString *expectation = (NSString *)expectationValue;
   if (!([expectation isEqualToString:@"any"] ||
         [expectation isEqualToString:@"exactly-one-change"] ||
         [expectation isEqualToString:@"at-least-one-change"])) {
@@ -311,7 +316,7 @@ static NSDictionary *SQLiteRollbackAfterFailure(sqlite3 *db, NSString *phase,
     BOOL matches = [expectation isEqualToString:@"any"] ||
         ([expectation isEqualToString:@"exactly-one-change"] && changed == 1) ||
         ([expectation isEqualToString:@"at-least-one-change"] && changed >= 1);
-    [results addObject:@{@ "index": @(i), @"changes": @(changed)}];
+    [results addObject:@{@"index": @(i), @"changes": @(changed)}];
     if (!matches) {
       return SQLiteRollbackAfterFailure(db, @"postcondition", SQLITE_CONSTRAINT,
           [NSString stringWithFormat:@"statement[%lu] row-count expectation failed",
