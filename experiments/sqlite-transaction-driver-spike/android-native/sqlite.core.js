@@ -189,12 +189,27 @@ SQLitePlugin.prototype.atomicTransaction = function(statements, error, success) 
       if (statement.params !== undefined && !Array.isArray(statement.params)) {
         throw newSQLError("atomic statement[" + index + "] params must be an array");
       }
-      prepared.push({
-        sql: statement.sql,
-        params: statement.params || [],
-        expectation: statement.expectation || "any"
+      var params = statement.params ? statement.params.slice() : [];
+      params.forEach(function(value, parameterIndex) {
+        if (value !== null && typeof value !== "string" &&
+            typeof value !== "number" && typeof value !== "boolean") {
+          throw newSQLError("atomic statement[" + index + "] parameter[" + parameterIndex + "] must be scalar");
+        }
+        if (typeof value === "number" && !isFinite(value)) {
+          throw newSQLError("atomic statement[" + index + "] parameter[" + parameterIndex + "] must be finite");
+        }
       });
+      var expectation = statement.expectation || "any";
+      if (["any", "exactly-one-change", "at-least-one-change"].indexOf(expectation) < 0) {
+        throw newSQLError("atomic statement[" + index + "] has invalid row-count expectation");
+      }
+      prepared.push(Object.freeze({
+        sql: statement.sql,
+        params: Object.freeze(params),
+        expectation: expectation
+      }));
     });
+    Object.freeze(prepared);
   } catch (err) {
     if (error) error(newSQLError(err));
     return;
