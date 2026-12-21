@@ -114,7 +114,7 @@ The close path previously had two independent admission races:
 - A second native caller could enqueue SQL or open the same database after a close request had been queued but before DBRunner processed it. The old runner could then close while the new caller believed the database was open.
 
 Change:
-- JS close now refuses to overtake either an active or pending transaction.
+- JS close now refuses to overtake an unfinished native open, an active transaction, or a pending transaction.
 - JS enters an explicit CLOSING state before invoking native close. New work is rejected while close is pending; a failed close transitions to QUARANTINED and remains retryable.
 - JS open() refuses to overwrite CLOSING or QUARANTINED state with INIT.
 - Native DBRunner has a closing flag. SQL, attach, atomic, open, close, and delete admission checks are synchronized on the runner so accepted SQL is ordered before close and later SQL/open requests are rejected.
@@ -148,3 +148,6 @@ Even after CI passes, this remains a feasibility prototype. The following still 
 - No ADR changed.
 - No operationId, durable receipt, deduplication, or matched_operation mechanism added.
 - iOS implementation and CI are excluded.
+
+
+The subsequent workflow for the pending-open close guard is [50838185668](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50838185668). Its result is pending.
