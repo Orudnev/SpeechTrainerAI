@@ -1,0 +1,110 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+const source = await readFile(
+  new URL('./android-native/sqlite.core.js', import.meta.url),
+  'utf8'
+);
+
+function loadSqliteCore(native) {
+  const module = { exports: {} };
+  const context = {
+    module,
+    exports: module.exports,
+    require(name) {
+      if (name === 'react-native') return { NativeModules: { SQLite: native } };
+      throw new Error('Unexpected module: ' + name);
+    },
+    global: {},
+    setImmediate,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Math,
+    console
+  };
+  vm.runInNewContext(source, context, { filename: 'android-native/sqlite.core.js' });
+  return module.exports;
+}
+
+function tick() {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
+test('quarantine aborts queued transactions, releases JS owner, and allows close', async () => {
+  let closeCalls = 0;
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction(args, success) {
+      success({
+        requestToken: args.requestToken,
+        outcome: 'not-committed',
+        connection: 'quarantined',
+        cause: { message: 'rollback failed' }
+      });
+    },
+    ackAtomicTransactionStatus(_args, success) { success(true); },
+    close(_args, success) {
+      closeCalls++;
+      success(null, 'closed');
+    }
+  };
+
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'quarantine-test.db' }, () => {}, error => {
+    throw new Error(String(error));
+  });
+  await tick();
+
+  let activeError = null;
+  let queuedError = null;
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['x'] }],
+    error => { activeError = error; });
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['y'] }],
+    error => { queuedError = error; });
+  await tick();
+
+  assert.match(String(activeError), /rollback failed/);
+  assert.ok(queuedError, 'queued transaction must be rejected');
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+
+  let closeError = null;
+  db.close(() => {}, error => { closeError = error; });
+  assert.equal(closeCalls, 1, 'native close must be admitted after terminal quarantine');
+  assert.equal(closeError, null);
+});
+
+test('confirmed COMMIT is reported as success even when connection is quarantined', async () => {
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction(args, success) {
+      success({
+        requestToken: args.requestToken,
+        outcome: 'committed',
+        connection: 'quarantined',
+        cause: { message: 'post-COMMIT autocommit probe failed' }
+      });
+    },
+    ackAtomicTransactionStatus(_args, success) { success(true); },
+    close(_args, success) { success(null, 'closed'); }
+  };
+
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'committed-quarantine-test.db' }, () => {}, error => {
+    throw new Error(String(error));
+  });
+  await tick();
+
+  let successResult = null;
+  let failure = null;
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['x'] }],
+    error => { failure = error; },
+    result => { successResult = result; });
+  await tick();
+
+  assert.equal(failure, null);
+  assert.equal(successResult.outcome, 'committed');
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+});
