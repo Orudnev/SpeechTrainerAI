@@ -850,39 +850,36 @@ SQLitePluginAtomicTransaction.prototype.handleResult = function(result) {
   if (this.pollTimer) clearTimeout(this.pollTimer);
   this.acknowledgeStatus();
 
-  if (result.connection === "quarantined" || result.outcome === "unknown") {
+  var knownOutcome = result.outcome === "committed" || result.outcome === "not-committed";
+  var reusable = result.connection === "reusable" && knownOutcome && result.outcome !== "unknown";
+  if (!reusable) {
     this.db.openDBs[this.db.dbname] = DB_STATE_QUARANTINED;
     this.db.abortAllPendingTransactions();
 
-    // Transaction outcome and connection usability are independent. A COMMIT
-    // may be confirmed even if the post-COMMIT autocommit probe failed. Preserve
-    // that committed business result while keeping the connection quarantined.
+    // COMMIT can be confirmed even when a later connection-state check fails.
+    // Preserve that business outcome for the application while quarantining DB use.
     if (result.outcome === "committed") {
       if (this.success) this.success(result);
-    } else if (this.error) {
-      var cause = result.cause && result.cause.message ? result.cause.message : "atomic transaction outcome is unknown";
-      this.error(newSQLError(cause));
+      return;
     }
-    return;
-  }
 
-  if (result.connection !== "reusable") {
-    this.db.openDBs[this.db.dbname] = DB_STATE_QUARANTINED;
-    this.db.abortAllPendingTransactions();
-    if (this.error) this.error(newSQLError("invalid atomic transaction connection state"));
+    var quarantineMessage = result.cause && result.cause.message
+      ? result.cause.message : "atomic transaction outcome/connection state is unresolved";
+    var quarantineError = newSQLError(quarantineMessage);
+    quarantineError.atomicResult = result;
+    if (this.error) this.error(quarantineError);
     return;
   }
 
   this.releaseQueue();
   if (result.outcome === "committed") {
     if (this.success) this.success(result);
-  } else if (result.outcome === "not-committed") {
-    var message = result.cause && result.cause.message ? result.cause.message : "atomic transaction was not committed";
-    if (this.error) this.error(newSQLError(message));
   } else {
-    this.db.openDBs[this.db.dbname] = DB_STATE_QUARANTINED;
-    this.db.abortAllPendingTransactions();
-    if (this.error) this.error(newSQLError("unrecognized atomic transaction outcome"));
+    var message = result.cause && result.cause.message
+      ? result.cause.message : "atomic transaction was not committed";
+    var transactionError = newSQLError(message);
+    transactionError.atomicResult = result;
+    if (this.error) this.error(transactionError);
   }
 };
 
