@@ -79,9 +79,10 @@ jobs:
           npx react-native config > "$WORK/react-native-config.json"
           grep -F "platforms/android-native" "$WORK/react-native-config.json"
 
-          RUNTIME="experiments/sqlite-transaction-driver-spike/android-runtime-smoke/app/src/main"
-          mkdir -p "$RUNTIME/libs" "$RUNTIME/jniLibs/x86_64" "$RUNTIME/java/spike/sqlite"
-          cp "$CONNECTOR/sqlite-connector.jar" "$RUNTIME/libs/"
+          APP="experiments/sqlite-transaction-driver-spike/android-runtime-smoke/app"
+          RUNTIME="$APP/src/main"
+          mkdir -p "$APP/libs" "$RUNTIME/jniLibs/x86_64" "$RUNTIME/java/spike/sqlite"
+          cp "$WORK/Android-sqlite-connector/sqlite-connector.jar" "$APP/libs/"
           cp "$WORK/native-libs/libs/x86_64/libsqlc-native-driver.so" "$RUNTIME/jniLibs/x86_64/"
           cp experiments/sqlite-transaction-driver-spike/android-native/SQLiteAtomicTransactionExecutor.java "$RUNTIME/java/spike/sqlite/"
           cp experiments/sqlite-transaction-driver-spike/android-native/LiteGlueNativeConnectionAdapter.java "$RUNTIME/java/spike/sqlite/"
