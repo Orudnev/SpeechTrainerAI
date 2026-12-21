@@ -82,6 +82,45 @@ public final class SQLiteAtomicTransactionRuntimeTest extends AndroidTestCase {
         }
     }
 
+
+    public void testNativeCloseBusyRetainsHandleForRetry() throws Exception {
+        File databaseFile = getContext().getDatabasePath("sqlite-close-retry-runtime-smoke.db");
+        File parent = databaseFile.getParentFile();
+        assertNotNull(parent);
+        assertTrue(parent.exists() || parent.mkdirs());
+        if (databaseFile.exists()) assertTrue(databaseFile.delete());
+
+        SQLiteConnection connection = new SQLiteConnector().newSQLiteConnection(
+                databaseFile.getAbsolutePath(),
+                SQLiteOpenFlags.READWRITE | SQLiteOpenFlags.CREATE);
+        SQLiteStatement activeStatement = null;
+        boolean closed = false;
+        try {
+            executeControl(connection, "CREATE TABLE close_probe(value INTEGER)");
+            activeStatement = connection.prepareStatement("SELECT 1");
+            assertTrue(activeStatement.step());
+
+            try {
+                connection.dispose();
+                fail("sqlite3_close must report SQLITE_BUSY while a statement is active");
+            } catch (java.sql.SQLException expectedBusy) {
+                // The connector must retain its native handle when sqlite3_close fails.
+            }
+
+            assertTrue("connection handle must remain usable after failed close", connection.getAutoCommit());
+            activeStatement.dispose();
+            activeStatement = null;
+            connection.dispose();
+            closed = true;
+        } finally {
+            if (activeStatement != null) activeStatement.dispose();
+            if (!closed) {
+                try { connection.dispose(); } catch (java.sql.SQLException ignored) { }
+            }
+            if (databaseFile.exists()) assertTrue(databaseFile.delete());
+        }
+    }
+
     private static SQLiteAtomicTransactionExecutor.SqlStatement statement(String sql, String value) {
         return new SQLiteAtomicTransactionExecutor.SqlStatement(
                 sql, Collections.<Object>singletonList(value), null);
