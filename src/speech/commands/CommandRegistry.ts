@@ -1,5 +1,6 @@
 export const COMMAND_IDS = [
   'repeat_last_word',
+  'suggest_current_word',
   'next_word',
   'previous_word',
   'pause',
@@ -78,6 +79,8 @@ export class CommandRegistry {
 export const defaultCommandRegistry = new CommandRegistry([
   {id: 'repeat_last_word', phrases: [`${WAKE_WORD} повтор`], 
           runHandler: async ({actions, isCancelled}) => actions.repeatLastWord(isCancelled)},
+  {id: 'suggest_current_word', phrases: [`${WAKE_WORD} слово`],
+          runHandler: ({actions, isCancelled}) => actions.suggestCurrentWord(isCancelled)},
   {id: 'next_word', phrases: [
           `${WAKE_WORD} следующее слово`], 
           runHandler: async ({actions, isCancelled}) => actions.nextPhrase(isCancelled)},

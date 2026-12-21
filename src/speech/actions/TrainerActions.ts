@@ -4,6 +4,7 @@ import {SoundEffectsService} from '../sound/SoundEffectsService';
 
 export type TrainerActionsDependencies = {
   getCurrentQuestion: () => string;
+  suggestCurrentWord?: (isCancelled: () => boolean) => Promise<void>;
   getTrainingEngineId: () => AsrEngineId;
   isActive: () => boolean;
   repeatQuestion: (question: string, engineId: AsrEngineId, isCancelled: () => boolean) => Promise<unknown>;
@@ -37,6 +38,12 @@ export class TrainerActions {
     const question = this.dependencies.getCurrentQuestion();
     const engineId = this.dependencies.getTrainingEngineId();
     await this.dependencies.repeatQuestion(question, engineId, isCancelled);
+  }
+
+  async suggestCurrentWord(isExecutionCancelled: () => boolean = () => false): Promise<void> {
+    const isCancelled = () => !this.dependencies.isActive() || isExecutionCancelled();
+    if (isCancelled()) return;
+    await this.dependencies.suggestCurrentWord?.(isCancelled);
   }
 
   async nextPhrase(isExecutionCancelled: () => boolean = () => false): Promise<void> {

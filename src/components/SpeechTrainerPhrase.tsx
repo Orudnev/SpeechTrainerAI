@@ -208,6 +208,13 @@ export default function SpeechTrainerPhrase() {
   const trainerActionsRef = useRef<TrainerActions | null>(null);
   if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
     getCurrentQuestion: () => currentQuestionRef.current,
+    suggestCurrentWord: async isCancelled => {
+      if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return;
+      const word = compareEngineRef.current.getCurrentWord();
+      if (!word) return;
+      const isCurrentActivation = captureTrainerActivationGuard();
+      await speakAndListen(word, getConfirmedTrainingEngineId(), () => isCancelled() || !isCurrentActivation());
+    },
     getTrainingEngineId: getConfirmedTrainingEngineId,
     isActive: () => trainerActiveRef.current,
     nextPhrase: isCancelled => runNextPhraseAction(() => {
@@ -790,9 +797,7 @@ export default function SpeechTrainerPhrase() {
           setOpenWordCounter(prev => prev + 1); // Увеличиваем счетчик при открытии слова
         }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
-          if (!rawItem || !currentWord || !trainerActiveRef.current) return;
-          const isCurrentTrainerActivation = captureTrainerActivationGuard();
-          await speakAndListen(currentWord, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation());
+          await trainerActions.suggestCurrentWord();
         }} width={isLandscape ? 120 : 150} />
       </View>
     </View>
