@@ -105,9 +105,16 @@ Java smoke tests now additionally cover:
 - explicit UNKNOWN/QUARANTINED classification when the native connection is unavailable;
 - pending-only registry completion and refusal to overwrite a terminal result.
 
+
+## SQLite SQL compatibility spot-check
+
+Inspected the production query modules on the application branch: src/db/speechDb.ts and src/db/settings.ts. The observed production statements use ordinary CREATE TABLE, SELECT, INSERT, UPDATE, and DELETE syntax. No observed production query requires UPSERT syntax, RETURNING, JSON1, or window functions that would force a newer SQLite baseline than the pinned 3.20.1 amalgamation.
+
+The native driver's prepare patch also rejects a second non-empty SQL statement in the same SQL string. The inspected application code submits statements separately through executeSql/transaction.executeSql. This is a static compatibility spot-check, not proof that every application SQL path has been executed against the NDK driver.
+
 ## Remaining verification
 
-The latest workflow run covering the current native DBRunner/JS bridge changes is [50837133337](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837133337). Its final result must be checked before treating the complete batch as validated. The immediately preceding run [50837029727](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837029727) passed all 22 Node tests and 11 Java smoke tests; its Android build was still in progress at the time of the update.
+The latest workflow run covering the current native DBRunner/JS bridge changes is [50837133337](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837133337). Its final Android build result must be checked before treating the complete batch as validated. The transaction-harness job passed all 22 Node tests and 11 Java smoke tests. The immediately preceding run [50837029727](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837029727) also passed its transaction-harness job; its Android build had not yet completed when checked.
 
 Even after CI passes, this remains a feasibility prototype. The following still require runtime validation:
 - transaction execution and fault injection on a real Android device/emulator;
