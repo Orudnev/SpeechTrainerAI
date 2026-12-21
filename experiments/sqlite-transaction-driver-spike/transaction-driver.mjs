@@ -97,3 +97,44 @@ export class TerminalRegistry {
     return e?Object.freeze({state:e.state,deliveries:e.deliveries}):null;
   }
 }
+
+/**
+ * JS-side ownership model for the harness.
+ * It serializes requests, keeps a pending request's slot until its executor
+ * actually settles, and permanently blocks the connection after quarantine.
+ * A native adapter must enforce the equivalent rule on its DBRunner/queue.
+ */
+export class SerializedConnectionOwner {
+  #connection;
+  #execute;
+  #tail=Promise.resolve();
+  #state='available';
+
+  constructor(connection, executor=executeTransaction) {
+    this.#connection=connection;
+    this.#execute=executor;
+  }
+
+  get state() { return this.#state; }
+
+  run(rawRequest) {
+    const task=this.#tail.then(async()=>{
+      if(this.#state==='quarantined') throw new Error('connection is quarantined; request was not executed');
+      this.#state='busy';
+      try {
+        const result=await this.#execute(this.#connection,rawRequest);
+        if(result?.connection==='quarantined') this.#state='quarantined';
+        return result;
+      } catch(error) {
+        // An unexpected executor failure gives no proof that the connection is clean.
+        this.#state='quarantined';
+        throw error;
+      } finally {
+        if(this.#state==='busy') this.#state='available';
+      }
+    });
+    // Keep the queue usable after a rejected request; state controls admission.
+    this.#tail=task.then(()=>undefined,()=>undefined);
+    return task;
+  }
+}
