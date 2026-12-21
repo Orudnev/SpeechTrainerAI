@@ -45,6 +45,8 @@ The framework connection pool may recycle a released connection unless it has be
 
 Additional framework-path hazard: setTransactionSuccessful() sets the Java transaction's successful flag before closing open dependents. If that method throws after setting the flag, a subsequent endTransaction() can still commit. A generic catch-and-call-endTransaction cleanup is therefore not a safe rollback strategy.
 
+Source reference inspected: AOSP Android 35 SQLiteSession.java, especially hasTransaction(), setTransactionSuccessful(), and endTransactionUnchecked() (the transaction stack is popped before the underlying COMMIT/ROLLBACK call, and the connection is released in finally). This is a source-level reference, not proof for every Android runtime from minSdk 23 onward; exact device/API-level behavior remains a native-test requirement.
+
 **Conclusion:** the framework SQLiteDatabase path can implement a single DBRunner work item and conservative unknown + quarantine after a COMMIT error. It cannot implement the desired same-connection autocommit inspection and conditional rollback after COMMIT error using only its public API.
 
 ## 4. NDK implementation: a promising alternative
@@ -62,13 +64,13 @@ The upstream native driver source is liteglue/Android-sqlite-native-driver, comm
 
 A small native API extension can expose sqlite3_get_autocommit(db) through the existing JNI handle:
 
-- add sqlc_db_get_autocommit() to native/sqlc.h and native/sqlc.c;
+- add sqlc_db_get_autocommit() and sqlc_db_changes() to native/sqlc.h and native/sqlc.c;
 - regenerate SQLiteNative.java with the existing GlueGen make regen target;
 - bump SQLC_API_VERSION in the C header and generated Java class together, so an old .so is rejected at connector startup;
 - extend SQLDatabaseHandle, SQLGDatabaseHandle, SQLiteConnection, and SQLiteGlueConnection with checked getAutoCommit() and getChanges() methods; getChanges() wraps sqlite3_changes() so row-count postconditions exclude trigger side effects;
 - rebuild the native driver libraries and connector JAR, then replace only the copies under the isolated spike.
 
-SQLite documents sqlite3_get_autocommit() as the way to detect whether certain statement errors automatically rolled back a transaction. This is exactly the missing state query.
+SQLite documents sqlite3_get_autocommit() as the way to detect whether certain statement errors automatically rolled back a transaction. This is exactly the missing state query. sqlite3_changes() supplies the direct change count for the most recent DML statement; sqlite3_total_changes() is not a substitute for an exact one-statement postcondition because it also counts trigger effects.
 
 The connector's dispose() calls sqlite3_close(). SQLite documents that a connection closed while a transaction is open is automatically rolled back, and that sqlite3_close() returns SQLITE_BUSY if unfinalized statements remain. The executor must finalize every statement before disposal and treat a failed disposal as quarantine, not as proof that the connection was destroyed.
 
@@ -124,13 +126,19 @@ The native DBRunner must also have a quarantine state. It must reject future enq
 - ABIs must match the application's required arm64-v8a and armeabi-v7a.
 - No Android build or device test has been run in this environment.
 
-## 8. 19B.3 recommendation
+## 8. Executor implementation status
+
+An isolated Java executor and io.liteglue adapter have been added under android-native/. The executor preflights SQL and binds before BEGIN, restricts this first spike to INSERT/UPDATE/DELETE/REPLACE, stops on the first statement error, reads actual autocommit state, conditionally rolls back, and disposes/quarantines on ambiguous outcomes. It uses sqlite3_changes() for direct row-count checks. Its Java smoke tests compile and run against fake connection interfaces; they do not exercise the JNI library or real Android SQLite.
+
+The current io.liteglue prepareStatement() wrapper calls sqlite3_prepare_v2() with a null tail pointer. It therefore does not prove that a request SQL string contains exactly one statement. The native patch must add a single-statement prepare path that inspects SQLite's returned tail pointer, or the integration must constrain all statements to audited application constants and separately validate their one-statement form. The current DML keyword check is not a full SQL parser.
+
+## 9. 19B.3 recommendation
 
 **Prototype the NDK path first**, because it can expose the actual SQLite autocommit state with a small JNI API extension. Keep the framework path as a documented fallback only for conservative unknown + quarantine; do not claim that SQLiteDatabase.inTransaction() is a substitute for sqlite3_get_autocommit().
 
 The next implementation increment is 19B.3A: add the isolated autocommit JNI extension and a Java transaction executor around the existing io.liteglue connection. Do not modify production dependencies, autolinking, or application persistence code.
 
-## 9. Evidence boundary
+## 10. Evidence boundary
 
 Verified by source inspection:
 
