@@ -136,7 +136,7 @@ The current io.liteglue prepareStatement() wrapper calls sqlite3_prepare_v2() wi
 
 **Prototype the NDK path first**, because it can expose the actual SQLite autocommit state with a small JNI API extension. Keep the framework path as a documented fallback only for conservative unknown + quarantine; do not claim that SQLiteDatabase.inTransaction() is a substitute for sqlite3_get_autocommit().
 
-The Java executor and adapter are now present. The next increment is 19B.3B: apply the pinned native-driver and connector patches, regenerate the GlueGen Java/JNI interface, compile the native libraries for arm64-v8a and armeabi-v7a, rebuild sqlite-connector.jar, and compile the adapter against that real JAR. A reproducible GitHub Actions job and build script have been added. Do not modify production dependencies, autolinking, or application persistence code.
+The Java executor and adapter are now present. The 19B.3B native build has passed in GitHub Actions. The next increment, 19B.3C, extends the isolated workflow: install the application's locked npm dependencies, temporarily switch the node_modules package config to platforms/android-native, place the rebuilt JAR/.so files in that package, verify React Native autolinking, and assemble :app:assembleDebug. This modifies only the workflow runner's checkout and does not change the committed app configuration or production branch.
 
 ## 10. Evidence boundary
 
@@ -154,9 +154,8 @@ Verified by source inspection:
 
 Not verified:
 
-- successful execution of the corrected NDK build job and its patch application;
 - loading the rebuilt native libraries in an Android process;
-- installing or running the NDK variant in the application;
+- installing or running the NDK variant on an Android device;
 - behavior on Android API 23 through the current device API levels;
 - actual injected IOERR/FULL/BUSY failures on a device;
 - native library ABI coverage in the application build.
