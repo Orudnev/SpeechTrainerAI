@@ -41,9 +41,9 @@ describe('CommandAsrSessionManager', () => {
     expect(manager.activeSession).toEqual(identity);
 
     const info = jest.spyOn(console, 'info').mockImplementation(() => {});
-    manager.handleResult(event('слушай пауза', {sessionId: 'stale'}));
-    manager.handleResult(event('слушай пауза', {sessionRole: 'training'}));
-    manager.handleResult(event('слушай пауза'));
+    manager.handleResult(event('эхо пауза', {sessionId: 'stale'}));
+    manager.handleResult(event('эхо пауза', {sessionRole: 'training'}));
+    manager.handleResult(event('эхо пауза'));
     await flushPromises();
     expect(info).toHaveBeenCalledWith('[CommandAsr] No handler configured for command', 'pause');
     info.mockRestore();
@@ -129,19 +129,19 @@ describe('CommandAsrSessionManager', () => {
       new CommandExecutor({repeatLastWord: actions.repeatLastWord, nextPhrase: actions.nextWord} as unknown as TrainerActions));
     await manager.activate();
 
-    manager.handleResult(event('слушай повтори последнее слово'));
-    manager.handleResult(event('слушай повтори последнее слово', {type: 'final'}));
+    manager.handleResult(event('эхо повтор'));
+    manager.handleResult(event('эхо повтор', {type: 'final'}));
     await flushPromises();
     expect(spoken).toEqual(['Текущая фраза']);
     expect(phraseHistory).toEqual(['Текущая фраза']);
 
-    manager.handleResult(event('слушай следующее слово'));
-    manager.handleResult(event('слушай следующее слово', {type: 'final'}));
+    manager.handleResult(event('эхо следующее слово'));
+    manager.handleResult(event('эхо следующее слово', {type: 'final'}));
     await flushPromises();
     expect(phraseHistory).toEqual(['Текущая фраза', 'Следующая фраза']);
 
-    manager.handleResult(event('слушай предыдущее слово'));
-    manager.handleResult(event('слушай пауза'));
+    manager.handleResult(event('эхо предыдущее слово'));
+    manager.handleResult(event('эхо пауза'));
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
@@ -179,11 +179,11 @@ describe('CommandAsrSessionManager', () => {
     }, undefined, new CommandExecutor({repeatLastWord: actions.repeatLastWord, nextPhrase: actions.nextWord} as unknown as TrainerActions));
     await manager.activate();
 
-    manager.handleResult(event('слушай повтори последнее слово'));
+    manager.handleResult(event('эхо повтор'));
     await flushPromises();
     expect(speakAndWait).toHaveBeenCalled();
 
-    manager.handleResult(event('слушай повтори последнее слово'));
+    manager.handleResult(event('эхо повтор'));
     await actionStarted.promise;
     trainerActive = false;
     await manager.deactivate();

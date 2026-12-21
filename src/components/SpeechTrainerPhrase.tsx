@@ -23,7 +23,7 @@ import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
 import { createMatchedIntent } from '../application/MatchedOperationUseCase';
 import { SoundEffectsService } from '../speech/sound/SoundEffectsService';
-import {registerDebugCommandSessionControls} from '../debug/debugCommands';
+import {registerDebugCommandSessionControls} from '../debug/debugSpeech';
 
 import {
   initSpeechDb,
@@ -224,7 +224,7 @@ export default function SpeechTrainerPhrase() {
     );
   }
   useEffect(() => {
-    if (!__DEV__) return;
+    if (!__DEV__ || !trainerPageActive) return;
     const manager = commandSessionManagerRef.current;
     if (!manager) return;
     return registerDebugCommandSessionControls({
@@ -233,9 +233,9 @@ export default function SpeechTrainerPhrase() {
         await ensureCommandSession(trainingSession);
       },
       deactivate: () => manager.deactivate(),
-      getActiveSession: () => manager.activeSession,
+      getActiveSession: () => trainerActiveRef.current ? manager.activeSession : null,
     });
-  }, []);
+  }, [trainerPageActive]);
   const trainerActions = trainerActionsRef.current;
 
   useEffect(() => {
@@ -681,7 +681,7 @@ export default function SpeechTrainerPhrase() {
         }
         return;
       }
-      void ensureCommandSession(trainingSession, isCurrentTrainerActivation)
+      void ensureCommandSession(trainingSession, () => !isCurrentTrainerActivation())
         .catch(err => console.warn('Failed to start Command ASR', err));
       setListeningStartedAt(Date.now());
     } catch (e) {

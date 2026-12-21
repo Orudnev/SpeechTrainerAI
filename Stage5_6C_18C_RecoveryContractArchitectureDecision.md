@@ -12,7 +12,7 @@ Option C, a universal operation-level contract, is not recommended: it would imp
 
 **Correction to Stage 5.6C.18B:** the earlier audit searched for `TaskManager.load()` call sites only under `src` and concluded none was found. That scope was incomplete. `App.tsx` constructs the app services and calls `taskManager.load(context)` inside `runTaskTrainingCommand` at startup. A production call site exists in the composition root. The call is not, by itself, proof that every consumer is gated until the load completes.
 
-No production code or ADR was changed. This decision is an audit recommendation, not implementation authorization. Formal approval of the interpretation/clarification remains required because the ADR is labelled “Reconstructed draft — pending review and approval,” and its appended §8.6 text is outside the main ADR body after `End of ADR`.
+Option B is a recommendation for review under §11.6. The ADR retains its draft status. Section 8.6 explicitly records the Stage 4B decisions as reviewed and approved.
 
 ## 2. Current Architecture and Confirmed Facts
 
@@ -35,7 +35,7 @@ The generic recovery trigger/search across production code finds:
 Not in generic recovery:
 
 - **Apply:** `ApplyTaskUseCase` consumes unknown inside the admitted callback and returns an ordinary `{status:'failed', kind:'unknown'}` result, per ADR §5.2.
-- **Matched:** `persistMatchedOperationTransaction()` resolves `committed` or `not-committed`; SQL transaction error is returned as not-committed. `MatchedOperationUseCase` converts any `unknown` result to its own not-committed application result. The generic queue does not see unknown. This matches the appended §8.6 resolution but has a scope/authority caveat discussed below.
+- **Matched:** `persistMatchedOperationTransaction()` resolves `committed` or `not-committed`; SQL transaction error is returned as not-committed. `MatchedOperationUseCase` converts any `unknown` result to its own not-committed application result. The generic queue does not see unknown. This follows §8.6 for ordinary SQLite commit errors.
 - **Startup load/reload:** `TaskManager.load()` and `loadAppSettingsFromDb()` are reads, not uncertain writes. A read error rejects the command but is not marked `requiresReconciliation`.
 - **Memory-only app setting changes:** `setAppSettingValue()` does not persist in that command and does not return unknown.
 
@@ -130,7 +130,7 @@ The trainer's `SpeechTrainerPhrase` effect also calls `loadAppSettingsFromDb()` 
 
 - ADR header says `Status: Reconstructed draft — pending review and approval`. The repository document is not self-described as an approved final ADR. Architectural conclusions here are conformance to the current text, not proof of organizational approval.
 - Main §8 contains §§8.1–8.4. No §8.5 heading exists.
-- A section labelled `§8.6 Discussion Resolution — Matched Operation Semantics` appears after `**End of ADR**`. Its content is detailed and relevant to matched behavior, but its position means its formal incorporation/authority is not established by document structure alone.
+- §8.6 follows §11.6 and precedes the only `**End of ADR**` marker. It explicitly records the Stage 4B approval of the matched-operation decisions.
 - The text in §10.3–10.4 is broad, but does not define per-operation verification inputs or outcome categories. §5.2 expressly excludes Apply outcome determination; matched §8.6 says no matched-specific unknown-outcome reconciliation. These differences require formal clarification if the ADR is to state one generic recovery guarantee.
 - Under §11.6, an audit cannot silently redefine decisions. Option B should be reviewed and recorded by the ADR owner before the wording is treated as authoritative clarification.
 
@@ -140,7 +140,7 @@ The trainer's `SpeechTrainerPhrase` effect also calls `loadAppSettingsFromDb()` 
 |---|---|---|
 | Does generic recovery promise latest state restoration or exact command attribution? | State-level latest persisted snapshot restoration for named eligible operations. | Current recovery contract and implementation; §10.4 does not specify attribution algorithm. |
 | Must Apply outcome be determined by generic recovery? | No. | Explicit §5.2 exception. |
-| Must matched outcome use generic recovery? | No, under the appended matched transaction resolution. | Atomic transaction policy; formal authority caveat because §8.6 is after End of ADR. |
+| Does an ordinary SQLite COMMIT error for matched require generic recovery? | No. | §8.6 treats the operation as uncommitted and calls for a rollback attempt if the transaction remains active. |
 | Does recovery repeat business effects? | No; it reads and publishes state only. | Current coordinator/settings path. |
 | Does same-queue barrier protect from later queue commands? | Yes, until successful publication/release. | `TrainingCommandQueue` pump/barrier implementation. |
 | Does barrier protect from external DB writers? | No. | No shared DB lock/CAS; barrier scope is runtime queue. |
@@ -155,7 +155,7 @@ Adopt Option B as the architecture interpretation for the next ADR review:
 2. It applies to uncertain operations whose confirmed state is fully represented in the persisted settings/task snapshot and whose recovery can safely adopt that state without replaying business effects: cursor/settings snapshot writes, direction writes, and Save As/task snapshot writes routed through the generic queue.
 3. The queue barrier prevents same-runtime later commands from racing until state publication succeeds; it does not claim to serialize external database writers.
 4. Apply retains §5.2's separate “application failure, keep old AppContext state” policy, even if SQLite physically holds B.
-5. Matched retains its transaction-specific policy. The transaction boundary and §8.6 text need formal confirmation; this audit does not expand generic recovery to matched operations.
+5. Matched retains its transaction-specific policy under §§8.2 and 8.6.
 6. Startup uses the existing `App.tsx` → queue context → `TaskManager.load()` path and remains separate from live recovery.
 
 This recommendation does not authorize changes. If formal review instead chooses operation-level verification, that decision must define covered operations and required evidence, then explicitly revise ADR contracts before implementation. No particular mechanism is designed here.
@@ -170,19 +170,19 @@ For formal review, clarify §§10.2–10.4 to state:
 - that the barrier covers only operations routed through the same TrainingCommandQueue, not external DB writers;
 - whether recovery is allowed to complete state restoration without determining the caller's exact committed/not-committed result.
 
-Separately decide whether the post-End §8.6 text is to be formally incorporated into the ADR, and reconcile the missing §8.5 reference. Do not edit or relocate those sections in this stage.
+The numbering gap at §8.5 does not change the scope of §8.6.
 
 ## 14. Open Questions
 
 1. Does the ADR owner accept state-level interpretation for all generic triggers listed in §3, especially Save As and `applyAppSettingsPayload`?
-2. Is the appended §8.6 approved and authoritative despite its placement after `End of ADR`?
+2. Was the numbering gap at §8.5 intentional?
 3. Does application deployment support any `appSettings` writer outside `TrainingCommandQueue`? If yes, should that remain an explicitly accepted limitation?
 4. Is operation-level outcome information needed by UI/callers, beyond safe restoration of shared current state? Current retry/reconciliation API returns only completion/failure and diagnostics, not the originating command's commit classification.
 5. Should the failure/cancellation behavior of the native SQLite APIs for matched transactions be characterized with existing tests, given that the helper maps transaction error callback to `not-committed`?
 
 ## 15. Recommended Next Stage
 
-Conduct a short ADR review focused on §§10.2–10.4 and formal authority of the appended §8.6. Record the decision on state-level versus operation-level semantics and list the operations in scope. If Option B is approved, update the ADR in a separately authorized stage; no production changes are indicated by this audit. If Option C is selected, first define a new operation-level contract and assess its effect on §5.2 and matched transaction policy before implementation planning.
+Conduct a short ADR review focused on §§10.2–10.4 and their interaction with §8.6. Record the decision on state-level versus operation-level semantics and list the operations in scope. If Option B is approved, update the ADR in a separately authorized stage; no production changes are indicated by this audit. If Option C is selected, first define a new operation-level contract and assess its effect on §5.2 and matched transaction policy before implementation planning.
 
 ### Investigated files
 

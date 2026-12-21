@@ -1,9 +1,9 @@
 import { executeSql } from "../db/speechDb";
 import { getDataForBarDiagram } from "../helpers/statistics";
 import type {AppContextStore} from '../application/AppContext';
-import {startCommandSession, stopCommandSession} from './debugCommands';
+import {fireSpeechResultEvent, startCommandSession, stopCommandSession} from './debugSpeech';
 import { clearDb, reseedDb, list,listc, asrinit, asrshutdown,
-grantFullAccess, fireSpeechResultEvent,getSelTopicItems,printObjectArray,test,testSiwcRefresh,testSiwcStream } from "./debugCommands";
+grantFullAccess, getSelTopicItems,printObjectArray,test,testSiwcRefresh,testSiwcStream } from "./debugCommands";
 export const testReg = ()=>{
     console.log("blablabla");
 };

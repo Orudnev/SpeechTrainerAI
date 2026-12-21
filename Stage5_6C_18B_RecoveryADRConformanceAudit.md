@@ -30,10 +30,10 @@ The architectural gap is bounded: the generic recovery mechanism can restore lat
 | §10.2 | Coordinator is sole owner of pending reconciliation/recovery and does not become another queue. | Recovery. | `TrainingReconciliationCoordinator` owns in-flight recovery/retry/cancel and releases via a private runtime closure. | COMPLIANT. |
 | §10.3 | Recovery “must establish which state is actually committed”; no conflicting command executes while unresolved. | Covered uncertain operations. | Barrier blocks admitted commands; coordinator reads latest normalized settings state and publishes it. It has no operation candidate/previous state input. | NOT PROVEN for which operation/state outcome; barrier serialization is COMPLIANT for same-queue commands. |
 | §10.4 | “Reconciliation must not repeat business effects”; “must not restore stale state over a newer confirmed state”; “Recovery must establish the actual persisted result for operations covered by this protocol.” | Covered uncertain operations. | Recovery only reads and publishes; uses `commandGeneration`, `recoveryGeneration`, and stale checks. No operation-specific comparison or durable identity. | NOT PROVEN for operation result; partial evidence for stale in-memory generation protection. |
-| §5.5 | Startup loads and normalizes persisted state and publishes to AppContext before training consumes it. | Startup only. | `TaskManager.load()` implements read then settings/AppContext publish but no call site appears in `src`. | NOT PROVEN for application startup wiring; method semantics exist. |
+| §5.5 | Publish normalized persisted state before training consumes it. | Startup | `App.tsx` awaits `taskManager.load(context)` before ASR initialization. | NOT PROVEN for ordering across all consumers. |
 | §11.6 | ADR is authoritative; audits may add detail but not silently redefine decisions. | This audit. | No ADR edits. | COMPLIANT. |
 
-Requested §§8.5 and 8.6 are not headings inside the ADR's main numbered §8 in the current file. The main §8 has §8.1–8.4 only. A “§8.6 Discussion Resolution — Matched Operation Semantics” appears after `**End of ADR**` near the end of the file. It is relevant contextual text for matched behavior but its placement and authority relative to the marked draft should be confirmed. No §8.5 heading was found. This audit does not silently renumber or relocate ADR text.
+The ADR has no §8.5 heading. §8.6 follows §11.6 and precedes the sole `**End of ADR**` marker. It explicitly records the approval of the matched-operation decisions during Stage 4B. The document as a whole remains labelled a draft.
 
 ## 3. Current Recovery Execution Path
 
@@ -164,14 +164,7 @@ The recovery token contains `barrierId`, `commandGeneration`, and `recoveryGener
 
 The method does not write SQLite. It is consistent with an initialization/read contract, not with the literal idea that every publication must be preceded by a fresh write. ADR §5.5 says startup must load and normalize persisted confirmed state, then publish to AppContext before training commands consume it. That makes startup initialization a separate semantic scenario from a live reconciliation barrier.
 
-The repository search found no production `.load(...)` call, TaskManager construction site, or startup composition in `src`. Consequently:
-
-- the startup owner and actual wiring are not established by this source tree;
-- method existence does not prove §5.5 is implemented end-to-end;
-- routing live recovery through `load()` is not proven semantically equivalent;
-- startup load uses an active queue context, while recovery runs when the barrier blocks command admission and has no active context.
-
-Under ADR §3.8, `App.tsx` is the composition root and should own dependency construction. Whether it (or another bootstrap layer) is expected to own startup task initialization is unresolved because corresponding source wiring was not found.
+The initial search covered `src` only. As confirmed in Stage 18C, the composition root `App.tsx` creates TaskManager and awaits the `load-task-manager-snapshot` command before ASR initialization. This does not prove that every training consumer waits for publication. Startup has an active queue context. Live recovery runs while the barrier blocks admission, so the two paths have different execution contracts.
 
 ## 10. ADR Conformance Matrix
 
@@ -187,7 +180,7 @@ Under ADR §3.8, `App.tsx` is the composition root and should own dependency con
 | Recovery establishes which state is actually committed (§10.3) | Generic recovery | NOT PROVEN | Current read yields latest state, but operation outcome is not checked against expected states. |
 | Recovery establishes actual persisted result for covered operation (§10.4) | Generic recovery | NOT PROVEN | Token/callback lack operation candidate/previous projection; single latest-row read cannot generally prove attribution. |
 | Recovery does not restore stale state over newer confirmed state (§10.4) | Recovery | COMPLIANT for queue-confirmed generations; NOT PROVEN for out-of-band DB writes | Command/recovery generation checks exist; no external DB version/CAS. |
-| Startup loads state before training consumes it (§5.5) | Startup | NOT PROVEN | Load method exists, but no production invocation/composition was found in `src`. |
+| Startup loads state before training consumes it (§5.5) | Startup | NOT PROVEN | The root awaits the load before initializing ASR. Ordering for all consumers remains unverified. |
 | Apply unknown does not enter generic recovery (§5.2) | Apply | COMPLIANT | `ApplyTaskUseCase` consumes unknown as application failure inside admitted command. |
 
 ## 11. Confirmed Architectural Gaps
@@ -195,7 +188,7 @@ Under ADR §3.8, `App.tsx` is the composition root and should own dependency con
 1. **Outcome attribution gap:** the recovery API carries barrier and generation metadata, not the uncertain operation's old/new state or side-effect scope. Recovery can publish latest state but cannot generically prove the outcome of the triggering operation.
 2. **Durable scope gap:** recovery reads `appSettings`. It does not verify auxiliary durable effects (for example matched statistics/result rows). The matched path does not currently use generic recovery for a returned unknown result, consistent with its special transaction policy, but the system-wide recovery guarantee should be scoped accordingly.
 3. **External writer gap:** same-queue serialization does not cover DB writes outside the runtime; no CAS/revision is persisted in DB for recovery to validate.
-4. **Startup wiring gap:** `TaskManager.load()` has no discovered production call site in `src`, so ADR §5.5's end-to-end startup ordering is not proven.
+4. **Startup ordering:** The startup call is wired in `App.tsx`. End-to-end ordering across consumers remains unverified.
 5. **Signal gap:** recovery cancellation cannot stop the SQLite read because the settings callback ignores the passed signal.
 
 These are audit findings, not authorization to change the architecture. In particular, adding operation IDs, durable receipts, a second writer, or queue changes is outside this stage and conflicts with stated constraints.
@@ -204,8 +197,8 @@ These are audit findings, not authorization to change the architecture. In parti
 
 1. For generic §10.4 recovery, does “actual persisted result” mean adopting the latest current persisted application state, or proving the specific triggering operation's outcome? The wording “for operations covered by this protocol” suggests operation-level scope, but code exposes only state-level recovery.
 2. Which concrete operations are covered by generic reconciliation? The queue is generic, but persistence implementations differ (single settings row, cursor compensation, matched multi-table transaction, Apply exception).
-3. Is the appended §8.6 discussion resolution after `**End of ADR**` authoritative despite its placement? The ADR is itself marked pending review. Also no §8.5 heading exists.
-4. Where is TaskManager constructed and `load()` called in the real application bootstrap, if outside `src` or through indirect naming?
+3. Was the numbering gap at §8.5 intentional?
+4. Which guarantees ensure every training consumer waits for startup publication?
 5. Are there supported writers of `appSettings` outside `TrainingCommandQueue`? If yes, barrier and generation checks cannot detect them.
 6. Does the product require cancellable DB reads, or is publication suppression after read completion sufficient?
 
@@ -215,7 +208,7 @@ Current recovery is a valid **latest persisted state restoration** mechanism wit
 
 Reading SQLite does not inherently require a fresh write before publication. The read gives evidence of a persisted current state; it does not necessarily prove operation attribution. A redundant write would not repair that distinction and may cause a stale overwrite.
 
-Recommended next stage is a decision-only clarification of ADR §10.3–10.4: define the scope of “actual persisted result,” specify which operations are covered, and state whether state-level restoration is sufficient. Separately establish the actual startup owner/call site for §5.5. Do not implement a recovery write or alter the queue/coordinator based on this audit alone. If operation-level proof is required, record the needed architectural change in an explicitly reviewed ADR before implementation; this audit grants no implementation authorization.
+Recommended next stage is a decision-only clarification of ADR §10.3–10.4: define the scope of “actual persisted result,” specify which operations are covered, and state whether state-level restoration is sufficient. Separately verify startup ordering for all consumers under §5.5. Do not implement a recovery write or alter the queue/coordinator based on this audit alone. If operation-level proof is required, record the needed architectural change in an explicitly reviewed ADR before implementation; this audit grants no implementation authorization.
 
 ### Investigated files
 
