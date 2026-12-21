@@ -306,3 +306,27 @@ test('reopen attempts cannot erase CLOSING or QUARANTINED JS state', async () =>
   finishClose(null, 'closed');
   assert.equal(db.dbname in db.openDBs, false);
 });
+
+test('close does not overtake an open request that has not completed', async () => {
+  let finishOpen;
+  let closeCalls = 0;
+  const native = {
+    open(_args, success) { finishOpen = success; },
+    close(_args, success) { closeCalls++; success(null, 'closed'); }
+  };
+  const sqlite = loadSqliteCore(native);
+  let openError = null;
+  const db = new sqlite.SQLitePlugin({ name: 'open-close-race-test.db' }, () => {}, error => {
+    openError = error;
+  });
+
+  let closeError = null;
+  db.close(() => {}, error => { closeError = error; });
+  assert.match(String(closeError), /open is still in progress/);
+  assert.equal(closeCalls, 0);
+
+  finishOpen('opened');
+  await tick();
+  assert.equal(openError, null);
+  assert.equal(db.openDBs[db.dbname], 'OPEN');
+});
