@@ -41,6 +41,9 @@ public final class LiteGlueNativeConnectionAdapter implements SQLiteAtomicTransa
             @Override public void bindText(int position, String value) throws Exception {
                 statement.bindTextNativeString(position, value);
             }
+            @Override public int getParameterCount() throws Exception {
+                return statement.getBindParameterCount();
+            }
             @Override public boolean step() throws Exception {
                 return statement.step();
             }
