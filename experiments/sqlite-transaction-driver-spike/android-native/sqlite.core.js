@@ -232,16 +232,20 @@ SQLitePlugin.prototype.startNextTransaction = function() {
 };
 
 SQLitePlugin.prototype.abortAllPendingTransactions = function() {
-  var j, len1, ref, tx, txLock;
+  var j, len1, pending, tx, txLock;
   txLock = txLocks[this.dbname];
-  if (!!txLock && txLock.queue.length > 0) {
-    ref = txLock.queue;
-    for (j = 0, len1 = ref.length; j < len1; j++) {
-      tx = ref[j];
-      tx.abortFromQ(newSQLError("Invalid database handle"));
-    }
+  if (!!txLock) {
+    // Release the JS queue owner before invoking callbacks. A callback may
+    // synchronously request close(); the quarantined DB state prevents any
+    // queued SQL from starting, while native DBRunner has already returned a
+    // terminal result for the active request.
+    pending = txLock.queue.slice();
     txLock.queue = [];
     txLock.inProgress = false;
+    for (j = 0, len1 = pending.length; j < len1; j++) {
+      tx = pending[j];
+      tx.abortFromQ(newSQLError("Invalid database handle"));
+    }
   }
 };
 
@@ -849,7 +853,13 @@ SQLitePluginAtomicTransaction.prototype.handleResult = function(result) {
   if (result.connection === "quarantined" || result.outcome === "unknown") {
     this.db.openDBs[this.db.dbname] = DB_STATE_QUARANTINED;
     this.db.abortAllPendingTransactions();
-    if (this.error) {
+
+    // Transaction outcome and connection usability are independent. A COMMIT
+    // may be confirmed even if the post-COMMIT autocommit probe failed. Preserve
+    // that committed business result while keeping the connection quarantined.
+    if (result.outcome === "committed") {
+      if (this.success) this.success(result);
+    } else if (this.error) {
       var cause = result.cause && result.cause.message ? result.cause.message : "atomic transaction outcome is unknown";
       this.error(newSQLError(cause));
     }
@@ -857,7 +867,6 @@ SQLitePluginAtomicTransaction.prototype.handleResult = function(result) {
   }
 
   if (result.connection !== "reusable") {
-    // Unknown connection disposition must never release the queue owner.
     this.db.openDBs[this.db.dbname] = DB_STATE_QUARANTINED;
     this.db.abortAllPendingTransactions();
     if (this.error) this.error(newSQLError("invalid atomic transaction connection state"));
