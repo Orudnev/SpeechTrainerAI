@@ -1,11 +1,11 @@
 diff --git a/native/sqlc.h b/native/sqlc.h
 --- a/native/sqlc.h
 +++ b/native/sqlc.h
-@@ -1,3 +1,3 @@
+@@ -1,2 +1,2 @@
  /* API version to check: */
 -#define SQLC_API_VERSION 1
 +#define SQLC_API_VERSION 2
-@@ -62,5 +62,7 @@
+@@ -62,4 +62,6 @@
  sqlc_handle_t sqlc_db_prepare_st(sqlc_handle_t db, const char *sql);
  
  sqlc_long_t sqlc_db_last_insert_rowid(sqlc_handle_t db);
@@ -18,7 +18,7 @@ diff --git a/native/sqlc.h b/native/sqlc.h
 diff --git a/native/sqlc.c b/native/sqlc.c
 --- a/native/sqlc.c
 +++ b/native/sqlc.c
-@@ -97,9 +97,21 @@
+@@ -97,6 +97,18 @@
  int sqlc_db_total_changes(sqlc_handle_t db)
  {
    sqlite3 *mydb = HANDLE_TO_VP(db);
