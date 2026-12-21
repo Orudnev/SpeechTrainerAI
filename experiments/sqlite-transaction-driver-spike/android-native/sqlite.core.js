@@ -259,7 +259,11 @@ SQLitePlugin.prototype.abortAllPendingTransactions = function() {
     txLock.inProgress = false;
     for (j = 0, len1 = pending.length; j < len1; j++) {
       tx = pending[j];
-      tx.abortFromQ(newSQLError("Invalid database handle"));
+      try {
+        tx.abortFromQ(newSQLError("Invalid database handle"));
+      } catch (callbackError) {
+        plugin.log("queued transaction rejection callback failed: ", callbackError);
+      }
     }
   }
 };
@@ -366,24 +370,27 @@ SQLitePlugin.prototype.close = function(success, error) {
       return;
     }
     plugin.log("CLOSE database: " + this.dbname);
-    delete this.openDBs[this.dbname];
     if (txLocks[this.dbname]) {
       plugin.log("closing db with transaction queue length: " + txLocks[this.dbname].queue.length);
     } else {
       plugin.log("closing db with no transaction lock state");
     }
     let mysuccess = function(t, r) {
+      delete this.openDBs[this.dbname];
       if (!!success) {
         return success(r);
       }
-    };
+    }.bind(this);
     let myerror = function(t, e) {
+      // Native close failure leaves connection ownership unresolved. Keep the
+      // handle addressable and require another close attempt before reopening.
+      this.openDBs[this.dbname] = DB_STATE_QUARANTINED;
       if (!!error) {
         return error(e);
       } else {
         plugin.log("Error handler not provided: ",e);
       }
-    };
+    }.bind(this);
     plugin.exec("close",{path: this.dbname}, mysuccess, myerror);
   } else {
     var err = "cannot close: database is not open";
@@ -910,7 +917,13 @@ SQLitePluginAtomicTransaction.prototype.abortFromQ = function(sqlerror) {
   if (this.finalized) return;
   this.finalized = true;
   if (this.pollTimer) clearTimeout(this.pollTimer);
-  if (this.error) this.error(sqlerror);
+  if (this.error) {
+    try {
+      this.error(sqlerror);
+    } catch (callbackError) {
+      plugin.log("queued atomic transaction rejection callback failed: ", callbackError);
+    }
+  }
 };
 
 dblocations = {
