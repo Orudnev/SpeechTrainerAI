@@ -106,6 +106,23 @@ Java smoke tests now additionally cover:
 - pending-only registry completion and refusal to overwrite a terminal result.
 
 
+
+### 9. Close/reopen admission race across JS and DBRunner
+
+The close path previously had two independent admission races:
+- JS could call close while a transaction was still queued for its next-tick start, because close checked only inProgress and not the pending queue length.
+- A second native caller could enqueue SQL or open the same database after a close request had been queued but before DBRunner processed it. The old runner could then close while the new caller believed the database was open.
+
+Change:
+- JS close now refuses to overtake either an active or pending transaction.
+- JS enters an explicit CLOSING state before invoking native close. New work is rejected while close is pending; a failed close transitions to QUARANTINED and remains retryable.
+- JS open() refuses to overwrite CLOSING or QUARANTINED state with INIT.
+- Native DBRunner has a closing flag. SQL, attach, atomic, open, close, and delete admission checks are synchronized on the runner so accepted SQL is ordered before close and later SQL/open requests are rejected.
+- Concurrent open attempts use ConcurrentHashMap.putIfAbsent so they cannot create two DBRunner instances for the same database.
+- closeAllOpenDatabases queues close on each owning runner under the same admission lock.
+
+Dedicated JS tests verify pending-transaction close refusal, CLOSING admission blocking, and preservation of CLOSING/QUARANTINED state across reopen attempts.
+
 ## SQLite SQL compatibility spot-check
 
 Inspected the production query modules on the application branch: src/db/speechDb.ts and src/db/settings.ts. The observed production statements use ordinary CREATE TABLE, SELECT, INSERT, UPDATE, and DELETE syntax. No observed production query requires UPSERT syntax, RETURNING, JSON1, or window functions that would force a newer SQLite baseline than the pinned 3.20.1 amalgamation.
@@ -114,7 +131,7 @@ The native driver's prepare patch also rejects a second non-empty SQL statement 
 
 ## Remaining verification
 
-The latest workflow run covering the current native DBRunner/JS bridge changes is [50837133337](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837133337). Its final Android build result must be checked before treating the complete batch as validated. The transaction-harness job passed all 22 Node tests and 11 Java smoke tests. The immediately preceding run [50837029727](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837029727) also passed its transaction-harness job; its Android build had not yet completed when checked.
+The latest workflow run covering the close/reopen admission changes is [50837933862](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837933862). Its transaction-harness job passed all 24 Node tests and 11 Java smoke tests. The Android native/app-build job was still running when this document was updated; its final result must be checked before treating the complete batch as validated.
 
 Even after CI passes, this remains a feasibility prototype. The following still require runtime validation:
 - transaction execution and fault injection on a real Android device/emulator;
