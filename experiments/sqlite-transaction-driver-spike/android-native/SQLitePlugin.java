@@ -153,6 +153,10 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
             cbc.error("Database is not open");
             return;
         }
+        if (runner.closing) {
+            cbc.error("Database is closing");
+            return;
+        }
         if (runner.quarantined) {
             cbc.error("Database is quarantined; close it before reuse");
             return;
@@ -403,15 +407,19 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                 // put db query in the queue to be executed in the db thread:
                 DBQuery q = new DBQuery(queries, queryIDs, queryParams, cbc);
                 DBRunner r = dbrmap.get(dbname);
-                if (r != null) {
+                if (r == null) {
+                    cbc.error("database not open");
+                } else if (r.closing) {
+                    cbc.error("Database is closing");
+                } else if (r.quarantined) {
+                    cbc.error("Database is quarantined; close it before reuse");
+                } else {
                     try {
                         r.q.put(q);
                     } catch(Exception ex) {
                         FLog.e(TAG, "couldn't add to queue", ex);
                         cbc.error("couldn't add to queue");
                     }
-                } else {
-                    cbc.error("database not open");
                 }
                 break;
         }
@@ -428,7 +436,8 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
         // thread, which could race an in-flight statement or atomic transaction.
         for (String dbname : new java.util.ArrayList<String>(dbrmap.keySet())) {
             DBRunner runner = dbrmap.get(dbname);
-            if (runner != null) {
+            if (runner != null && !runner.closing) {
+                runner.closing = true;
                 runner.q.offer(new DBQuery(false, null));
             }
         }
@@ -449,6 +458,10 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
         if (r != null) {
             if (r.quarantined) {
                 cbc.error("Database is quarantined; close it before reopening");
+                return;
+            }
+            if (r.closing) {
+                cbc.error("Database is closing; retry open after close completes");
                 return;
             }
             // don't orphan the existing thread; just re-open the existing database.
@@ -592,12 +605,16 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
     private void closeDatabase(String dbname, CallbackContext cbc) {
         DBRunner r = dbrmap.get(dbname);
         if (r != null) {
+            if (r.closing) {
+                if (cbc != null) cbc.error("Database close is already in progress");
+                return;
+            }
+            r.closing = true;
             try {
                 r.q.put(new DBQuery(false, cbc));
             } catch(Exception ex) {
-                if (cbc != null) {
-                    cbc.error("couldn't close database" + ex);
-                }
+                r.closing = false;
+                if (cbc != null) cbc.error("couldn't close database" + ex);
                 FLog.e(TAG, "couldn't close database", ex);
             }
         } else {
@@ -634,6 +651,10 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
     private void attachDatabase(String dbName, String dbNameToAttach, String dbAlias, CallbackContext cbc) {
         DBRunner runner = dbrmap.get(dbName);
         if (runner != null) {
+            if (runner.closing || runner.quarantined) {
+                cbc.error(runner.closing ? "Database is closing" : "Database is quarantined");
+                return;
+            }
             File dbfile = this.getContext().getDatabasePath(dbNameToAttach);
             String filePathToAttached = dbfile.getAbsolutePath();
             String stmt = "ATTACH DATABASE '" + filePathToAttached + "' AS " + dbAlias;
@@ -652,12 +673,16 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
     private void deleteDatabase(String dbname, CallbackContext cbc) {
         DBRunner r = dbrmap.get(dbname);
         if (r != null) {
+            if (r.closing) {
+                if (cbc != null) cbc.error("Database close/delete is already in progress");
+                return;
+            }
+            r.closing = true;
             try {
                 r.q.put(new DBQuery(true, cbc));
             } catch(Exception ex) {
-                if (cbc != null) {
-                    cbc.error("couldn't close database" + ex);
-                }
+                r.closing = false;
+                if (cbc != null) cbc.error("couldn't close database" + ex);
                 FLog.e(TAG, "couldn't close database", ex);
             }
         } else {
@@ -920,6 +945,7 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
 
         SQLiteAndroidDatabase mydb;
         volatile boolean quarantined;
+        volatile boolean closing;
 
         DBRunner(final String dbname, ReadableMap options, CallbackContext cbc) {
             this.dbname = dbname;
@@ -975,6 +1001,7 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                         // retry close; a second DBRunner must not open another
                         // handle while disposal of this one is unconfirmed.
                         this.quarantined = true;
+                        this.closing = false;
                         FLog.e(TAG, "couldn't close database; retaining quarantined DBRunner for retry", ex);
                         if (dbq.cbc != null) {
                             try { dbq.cbc.error("couldn't close database: " + ex); }
