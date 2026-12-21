@@ -65,7 +65,7 @@ A small native API extension can expose sqlite3_get_autocommit(db) through the e
 - add sqlc_db_get_autocommit() to native/sqlc.h and native/sqlc.c;
 - regenerate SQLiteNative.java with the existing GlueGen make regen target;
 - bump SQLC_API_VERSION in the C header and generated Java class together, so an old .so is rejected at connector startup;
-- extend SQLDatabaseHandle, SQLGDatabaseHandle, SQLiteConnection, and SQLiteGlueConnection with a checked getAutoCommit() method;
+- extend SQLDatabaseHandle, SQLGDatabaseHandle, SQLiteConnection, and SQLiteGlueConnection with checked getAutoCommit() and getChanges() methods; getChanges() wraps sqlite3_changes() so row-count postconditions exclude trigger side effects;
 - rebuild the native driver libraries and connector JAR, then replace only the copies under the isolated spike.
 
 SQLite documents sqlite3_get_autocommit() as the way to detect whether certain statement errors automatically rolled back a transaction. This is exactly the missing state query.
