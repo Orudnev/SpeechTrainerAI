@@ -714,7 +714,18 @@ SQLitePluginTransaction.prototype.run = function() {
   };
 
   var myerror = function(error) {
-    plugin.log("batch execution error: ",error);
+    plugin.log("batch execution error; transaction and connection state are unresolved: ",error);
+    if (tx.finalized) return;
+    tx.finalized = true;
+    tx.db.openDBs[tx.db.dbname] = DB_STATE_QUARANTINED;
+    tx.db.abortAllPendingTransactions();
+    if (tx.error) {
+      try {
+        tx.error(newSQLError(error));
+      } catch (callbackError) {
+        plugin.log("transaction-level bridge error callback failed: ", callbackError);
+      }
+    }
   };
 
   plugin.exec("backgroundExecuteSqlBatch",{
