@@ -970,32 +970,45 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                 if (dbq.close) {
                     try {
                         closeDatabaseNow(dbname);
-                        dbrmap.remove(dbname);
-
-                        if (dbq.delete) {
-                            try {
-                                boolean deleteResult = deleteDatabaseNow(dbname);
-                                if (dbq.cbc != null) {
-                                    if (deleteResult) dbq.cbc.success("database deleted");
-                                    else dbq.cbc.error("couldn't delete database");
-                                }
-                            } catch (Throwable ex) {
-                                FLog.e(TAG, "couldn't delete database", ex);
-                                if (dbq.cbc != null) dbq.cbc.error("couldn't delete database: " + ex);
-                            }
-                        } else if (dbq.cbc != null) {
-                            dbq.cbc.success("database deleted");
-                        }
-                        return;
                     } catch (Throwable ex) {
                         // Keep this DBRunner alive and registered. The caller may
                         // retry close; a second DBRunner must not open another
                         // handle while disposal of this one is unconfirmed.
                         this.quarantined = true;
                         FLog.e(TAG, "couldn't close database; retaining quarantined DBRunner for retry", ex);
-                        if (dbq.cbc != null) dbq.cbc.error("couldn't close database: " + ex);
+                        if (dbq.cbc != null) {
+                            try { dbq.cbc.error("couldn't close database: " + ex); }
+                            catch (Throwable callbackError) {
+                                FLog.e(TAG, "close failure callback threw", callbackError);
+                            }
+                        }
                         continue;
                     }
+
+                    dbrmap.remove(dbname);
+                    if (dbq.delete) {
+                        try {
+                            boolean deleteResult = deleteDatabaseNow(dbname);
+                            if (dbq.cbc != null) {
+                                if (deleteResult) dbq.cbc.success("database deleted");
+                                else dbq.cbc.error("couldn't delete database");
+                            }
+                        } catch (Throwable ex) {
+                            FLog.e(TAG, "couldn't delete database", ex);
+                            if (dbq.cbc != null) {
+                                try { dbq.cbc.error("couldn't delete database: " + ex); }
+                                catch (Throwable callbackError) {
+                                    FLog.e(TAG, "delete failure callback threw", callbackError);
+                                }
+                            }
+                        }
+                    } else if (dbq.cbc != null) {
+                        try { dbq.cbc.success("database deleted"); }
+                        catch (Throwable callbackError) {
+                            FLog.e(TAG, "close success callback threw", callbackError);
+                        }
+                    }
+                    return;
                 }
 
                 if (dbq.stop) return;
