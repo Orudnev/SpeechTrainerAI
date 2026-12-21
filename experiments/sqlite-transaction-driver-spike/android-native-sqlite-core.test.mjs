@@ -108,3 +108,65 @@ test('confirmed COMMIT is reported as success even when connection is quarantine
   assert.equal(successResult.outcome, 'committed');
   assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
 });
+
+test('failed native close preserves the quarantined handle for retry', async () => {
+  let closeAttempts = 0;
+  const native = {
+    open(_args, success) { success('opened'); },
+    close(_args, success, error) {
+      closeAttempts++;
+      if (closeAttempts === 1) error(null, 'native dispose failed');
+      else success(null, 'closed');
+    }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'close-retry-test.db' }, () => {}, error => {
+    throw new Error(String(error));
+  });
+  await tick();
+
+  let firstError = null;
+  db.close(() => {}, error => { firstError = error; });
+  await tick();
+  assert.match(String(firstError), /native dispose failed/);
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+  assert.ok(db.dbname in db.openDBs, 'failed close must retain the handle for retry');
+
+  let secondError = null;
+  db.close(() => {}, error => { secondError = error; });
+  await tick();
+  assert.equal(secondError, null);
+  assert.equal(closeAttempts, 2);
+  assert.equal(db.dbname in db.openDBs, false, 'successful retry removes the handle');
+});
+
+test('one throwing queued rejection callback does not prevent rejecting later entries', async () => {
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction(args, success) {
+      success({
+        requestToken: args.requestToken,
+        outcome: 'not-committed',
+        connection: 'quarantined',
+        cause: { message: 'rollback failed' }
+      });
+    },
+    ackAtomicTransactionStatus(_args, success) { success(true); }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'callback-isolation-test.db' }, () => {}, () => {});
+  await tick();
+
+  let laterCallbackCalled = false;
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['active'] }], () => {});
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['throws'] }], () => {
+    throw new Error('consumer callback failed');
+  });
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['later'] }], () => {
+    laterCallbackCalled = true;
+  });
+  await tick();
+
+  assert.equal(laterCallbackCalled, true);
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+});
