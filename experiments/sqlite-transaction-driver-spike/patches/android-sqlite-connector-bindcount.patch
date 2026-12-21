@@ -1,0 +1,51 @@
+diff --git a/src/io/liteglue/SQLStatementHandle.java b/src/io/liteglue/SQLStatementHandle.java
+--- a/src/io/liteglue/SQLStatementHandle.java
++++ b/src/io/liteglue/SQLStatementHandle.java
+@@ -9,3 +9,4 @@
+   public int bindTextNativeString(int col, String val);
+   public int step();
++  public int getBindParameterCount();
+   public int getColumnCount();
+diff --git a/src/io/liteglue/SQLiteStatement.java b/src/io/liteglue/SQLiteStatement.java
+--- a/src/io/liteglue/SQLiteStatement.java
++++ b/src/io/liteglue/SQLiteStatement.java
+@@ -9,3 +9,4 @@
+   public void bindTextNativeString(int pos, String val) throws java.sql.SQLException;
+   public boolean step() throws java.sql.SQLException;
++  public int getBindParameterCount() throws java.sql.SQLException;
+   public int getColumnCount() throws java.sql.SQLException;
+diff --git a/src/io/liteglue/SQLGDatabaseHandle.java b/src/io/liteglue/SQLGDatabaseHandle.java
+--- a/src/io/liteglue/SQLGDatabaseHandle.java
++++ b/src/io/liteglue/SQLGDatabaseHandle.java
+@@ -137,6 +137,14 @@
+     }
+ 
++    @Override
++    public int getBindParameterCount() {
++      /* check state (should be checked by caller): */
++      if (sthandle == 0) return -1;
++
++      return SQLiteNative.sqlc_st_bind_parameter_count(this.sthandle);
++    }
++
+     @Override
+     public int getColumnCount() {
+       /* check state (should be checked by caller): */
+diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteGlueConnection.java
+--- a/src/io/liteglue/SQLiteGlueConnection.java
++++ b/src/io/liteglue/SQLiteGlueConnection.java
+@@ -144,6 +144,16 @@
+     }
+ 
++    @Override
++    public int getBindParameterCount() throws java.sql.SQLException {
++      /* check state: */
++      if (sthandle == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
++      int count = sthandle.getBindParameterCount();
++      if (count < 0) throw new java.sql.SQLException("bind parameter count unavailable", "failed", SQLCode.MISUSE);
++      return count;
++    }
++
+     @Override
+     public int getColumnCount() throws java.sql.SQLException {
+       /* check state: */
