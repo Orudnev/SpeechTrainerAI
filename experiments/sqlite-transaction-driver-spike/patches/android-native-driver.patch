@@ -20,7 +20,7 @@ diff --git a/native/sqlc.h b/native/sqlc.h
 diff --git a/native/sqlc.c b/native/sqlc.c
 --- a/native/sqlc.c
 +++ b/native/sqlc.c
-@@ -47,12 +47,24 @@
+@@ -47,12 +47,23 @@
  sqlc_handle_t sqlc_db_prepare_st(sqlc_handle_t db, const char *sql)
  {
    sqlite3 *mydb = HANDLE_TO_VP(db);
@@ -46,7 +46,7 @@ diff --git a/native/sqlc.c b/native/sqlc.c
 -  return (rv == 0) ? HANDLE_FROM_VP(s) : -rv;
 +  return HANDLE_FROM_VP(s);
  }
-@@ -97,10 +109,28 @@
+@@ -97,10 +108,28 @@
  int sqlc_db_total_changes(sqlc_handle_t db)
  {
    sqlite3 *mydb = HANDLE_TO_VP(db);
