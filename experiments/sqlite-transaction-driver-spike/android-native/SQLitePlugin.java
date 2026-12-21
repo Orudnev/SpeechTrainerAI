@@ -153,28 +153,30 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
             cbc.error("Database is not open");
             return;
         }
-        if (runner.closing) {
-            cbc.error("Database is closing");
-            return;
-        }
-        if (runner.quarantined) {
-            cbc.error("Database is quarantined; close it before reuse");
-            return;
-        }
-        if (runner.oldImpl) {
-            cbc.error("Atomic transactions require the NDK SQLite implementation");
-            return;
-        }
-        if (!atomicTransactionRegistry.register(request.requestToken)) {
-            cbc.error("Atomic request token is already active or the status registry is full");
-            return;
-        }
-        try {
-            runner.q.put(new DBQuery(request, cbc));
-        } catch (InterruptedException ex) {
-            atomicTransactionRegistry.reject(request.requestToken);
-            Thread.currentThread().interrupt();
-            cbc.error("Interrupted while queueing atomic transaction");
+        synchronized (runner) {
+            if (runner.closing) {
+                cbc.error("Database is closing");
+                return;
+            }
+            if (runner.quarantined) {
+                cbc.error("Database is quarantined; close it before reuse");
+                return;
+            }
+            if (runner.oldImpl) {
+                cbc.error("Atomic transactions require the NDK SQLite implementation");
+                return;
+            }
+            if (!atomicTransactionRegistry.register(request.requestToken)) {
+                cbc.error("Atomic request token is already active or the status registry is full");
+                return;
+            }
+            try {
+                runner.q.put(new DBQuery(request, cbc));
+            } catch (InterruptedException ex) {
+                atomicTransactionRegistry.reject(request.requestToken);
+                Thread.currentThread().interrupt();
+                cbc.error("Interrupted while queueing atomic transaction");
+            }
         }
     }
 
@@ -440,9 +442,13 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
         // thread, which could race an in-flight statement or atomic transaction.
         for (String dbname : new java.util.ArrayList<String>(dbrmap.keySet())) {
             DBRunner runner = dbrmap.get(dbname);
-            if (runner != null && !runner.closing) {
-                runner.closing = true;
-                runner.q.offer(new DBQuery(false, null));
+            if (runner != null) {
+                synchronized (runner) {
+                    if (!runner.closing) {
+                        runner.closing = true;
+                        runner.q.offer(new DBQuery(false, null));
+                    }
+                }
             }
         }
     }
@@ -457,9 +463,21 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
         // TODO: is it an issue that we can orphan an existing thread?  What should we do here?
         // If we re-use the existing DBRunner it might be in the process of closing...
         DBRunner r = dbrmap.get(dbname);
+        if (r == null) {
+            DBRunner candidate = new DBRunner(dbname, options, cbc);
+            DBRunner existing = dbrmap.putIfAbsent(dbname, candidate);
+            if (existing == null) {
+                this.getThreadPool().execute(candidate);
+                return;
+            }
+            r = existing;
+        }
 
-        // Brody TODO: It may be better to terminate the existing db thread here & start a new one, instead.
-        if (r != null) {
+        synchronized (r) {
+            if (dbrmap.get(dbname) != r) {
+                cbc.error("Database state changed while opening");
+                return;
+            }
             if (r.quarantined) {
                 cbc.error("Database is quarantined; close it before reopening");
                 return;
@@ -468,14 +486,8 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                 cbc.error("Database is closing; retry open after close completes");
                 return;
             }
-            // don't orphan the existing thread; just re-open the existing database.
-            // In the worst case it might be in the process of closing, but even that's less serious
-            // than orphaning the old DBRunner.
+            // Existing runner owns this database; never create a second handle.
             cbc.success("database started");
-        } else {
-            r = new DBRunner(dbname, options, cbc);
-            dbrmap.put(dbname, r);
-            this.getThreadPool().execute(r);
         }
     }
 
