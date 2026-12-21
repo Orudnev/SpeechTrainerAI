@@ -146,6 +146,20 @@ Even after CI passes, this remains a feasibility prototype. The following still 
 - lifecycle behavior during React Native module invalidation/process shutdown;
 - full end-to-end integration with the application's persistence call sites.
 
+
+## Android emulator runtime validation added
+
+A separate standalone Android instrumentation project now lives under android-runtime-smoke. The NDK build also emits x86_64 solely for this test; the SpeechTrainerAI APK continues to package only arm64-v8a and armeabi-v7a.
+
+The API 34 emulator test loads the rebuilt JNI library through SQLiteConnector and exercises the actual NDK connection and transaction executor:
+- atomic multi-statement commit;
+- SQL constraint failure, stop-on-first-error, and confirmed rollback;
+- row-count postcondition failure using sqlite3_changes();
+- native single-statement preflight rejection;
+- sqlite3_close returning SQLITE_BUSY with an outstanding statement, followed by successful retry after statement finalization.
+
+The emulator step is part of the Android-only GitHub Actions workflow. Workflow run [50839428832](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50839428832) includes this runtime test and is pending completion. Earlier runs establish NDK build and APK assembly, but not yet emulator execution.
+
 ## Boundaries preserved
 
 - No production application code changed.
