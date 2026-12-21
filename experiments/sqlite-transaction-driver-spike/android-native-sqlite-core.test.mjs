@@ -192,3 +192,30 @@ test('native quarantine admission error quarantines JS state and aborts queued w
   assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
   assert.equal(queuedRejected, true);
 });
+
+test('legacy batch bridge failure quarantines connection and releases the active queue', async () => {
+  const native = {
+    open(_args, success) { success('opened'); },
+    backgroundExecuteSqlBatch(_args, _success, error) {
+      setImmediate(() => error('native batch bridge failure'));
+    }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'legacy-batch-failure-test.db' }, () => {}, () => {});
+  await tick();
+
+  let activeError = null;
+  let queuedError = null;
+  db.transaction(tx => {
+    tx.executeSql('INSERT INTO records(value) VALUES (?)', ['active']);
+  }, error => { activeError = error; });
+  db.transaction(tx => {
+    tx.executeSql('INSERT INTO records(value) VALUES (?)', ['queued']);
+  }, error => { queuedError = error; });
+
+  await tick();
+  await tick();
+  assert.match(String(activeError), /native batch bridge failure/);
+  assert.ok(queuedError, 'queued legacy transaction must be rejected');
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+});
