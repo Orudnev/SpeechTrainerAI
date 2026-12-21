@@ -114,7 +114,7 @@ The close path previously had two independent admission races:
 - A second native caller could enqueue SQL or open the same database after a close request had been queued but before DBRunner processed it. The old runner could then close while the new caller believed the database was open.
 
 Change:
-- JS close now refuses to overtake an unfinished native open, an active transaction, or a pending transaction.
+- JS close now refuses to overtake an unfinished native open, an active transaction, or a pending transaction. A close request made while the handle is still INIT is rejected without changing the open state.
 - JS enters an explicit CLOSING state before invoking native close. New work is rejected while close is pending; a failed close transitions to QUARANTINED and remains retryable.
 - JS open() refuses to overwrite CLOSING or QUARANTINED state with INIT.
 - Native DBRunner has a closing flag. SQL, attach, atomic, open, close, and delete admission checks are synchronized on the runner so accepted SQL is ordered before close and later SQL/open requests are rejected.
@@ -131,7 +131,7 @@ The native driver's prepare patch also rejects a second non-empty SQL statement 
 
 ## Remaining verification
 
-The latest workflow run covering the close/reopen admission changes is [50837933862](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837933862). Its transaction-harness job passed all 24 Node tests and 11 Java smoke tests. The Android native/app-build job was still running when this document was updated; its final result must be checked before treating the complete batch as validated.
+The latest workflow run covering the pending-open close guard is [50838185668](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50838185668). Its transaction-harness job passed all 26 Node tests and 11 Java smoke tests. The Android native/app-build job was still running when this document was updated; its final result must be checked before treating the complete batch as validated.
 
 Even after CI passes, this remains a feasibility prototype. The following still require runtime validation:
 - transaction execution and fault injection on a real Android device/emulator;
