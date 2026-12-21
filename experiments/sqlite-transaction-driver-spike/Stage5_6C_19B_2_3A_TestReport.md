@@ -46,3 +46,15 @@ The workflow now includes the Java 17 compile/smoke-test step so the Java state 
 ## Current conclusion
 
 The JavaScript/SQLite state-machine harness is passing. The Android source audit found that the framework SQLiteDatabase path cannot provide the required physical autocommit inspection after an endTransaction COMMIT error. The NDK connector is the more promising path, but its public wrapper must first expose sqlite3_get_autocommit() and sqlite3_changes(), and its native binaries must be rebuilt and tested.
+
+
+## Android native build workflow attempt
+
+Workflow run 50825745625 completed with:
+
+- transaction-harness job: success;
+- android-native-driver-build job: failed during Android SDK setup, before NDK installation or patch application.
+
+The failure was environmental/configuration-only: android-actions/setup-android@v3 attempted to install the obsolete SDK package named tools, which Google no longer serves. The build script itself did not run in that attempt.
+
+The workflow now uses android-actions/setup-android@v4 and explicitly requests platform-tools. The action's current documentation identifies platform-tools as the default and explains that the deprecated tools package is no longer available. A new run is required to validate the corrected setup and continue into patch application and native compilation.
