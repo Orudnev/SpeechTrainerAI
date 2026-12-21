@@ -98,7 +98,7 @@ public final class SQLiteAtomicTransactionRuntimeTest extends AndroidTestCase {
         }
     }
 
-    private static long countRows(SQLiteConnection connection) throws Exception {
+    private long countRows(SQLiteConnection connection) throws Exception {
         SQLiteStatement statement = connection.prepareStatement("SELECT COUNT(*) FROM records");
         try {
             assertTrue(statement.step());
