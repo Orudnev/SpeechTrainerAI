@@ -78,12 +78,30 @@ jobs:
           sed -i "s#sourceDir: './platforms/android'#sourceDir: './platforms/android-native'#" "$PKG/react-native.config.js"
           npx react-native config > "$WORK/react-native-config.json"
           grep -F "platforms/android-native" "$WORK/react-native-config.json"
+
+          RUNTIME="experiments/sqlite-transaction-driver-spike/android-runtime-smoke/app/src/main"
+          mkdir -p "$RUNTIME/libs" "$RUNTIME/jniLibs/x86_64" "$RUNTIME/java/spike/sqlite"
+          cp "$CONNECTOR/sqlite-connector.jar" "$RUNTIME/libs/"
+          cp "$WORK/native-libs/libs/x86_64/libsqlc-native-driver.so" "$RUNTIME/jniLibs/x86_64/"
+          cp experiments/sqlite-transaction-driver-spike/android-native/SQLiteAtomicTransactionExecutor.java "$RUNTIME/java/spike/sqlite/"
+          cp experiments/sqlite-transaction-driver-spike/android-native/LiteGlueNativeConnectionAdapter.java "$RUNTIME/java/spike/sqlite/"
       - name: Assemble app against the NDK SQLite implementation
         working-directory: android
         run: bash ./gradlew :app:assembleDebug --no-daemon
       - name: Verify native libraries are packaged in the debug APK
         run: |
           unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a)/libsqlc-native-driver.so'
+      - name: Run native transaction tests on an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: |
+            bash ./android/gradlew -p experiments/sqlite-transaction-driver-spike/android-runtime-smoke :app:connectedDebugAndroidTest --no-daemon
+
       - name: Upload isolated NDK-backed debug APK
         uses: actions/upload-artifact@v4
         with:
