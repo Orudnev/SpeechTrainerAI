@@ -60,6 +60,7 @@ sed -i 's/-source 1.6 -target 1.6/-source 8 -target 8/' "$CONNECTOR/Makefile"
 javac -cp "$CONNECTOR/sqlite-connector.jar" -d "$WORK/java-out" \
   "$ROOT/experiments/sqlite-transaction-driver-spike/android-native/SQLiteAtomicTransactionExecutor.java" \
   "$ROOT/experiments/sqlite-transaction-driver-spike/android-native/LiteGlueNativeConnectionAdapter.java" \
+  "$ROOT/experiments/sqlite-transaction-driver-spike/android-native/AtomicTransactionRegistry.java" \
   "$ROOT/experiments/sqlite-transaction-driver-spike/android-native/SQLiteAtomicTransactionExecutorTest.java"
 java -ea -cp "$WORK/java-out:$CONNECTOR/sqlite-connector.jar" spike.sqlite.SQLiteAtomicTransactionExecutorTest
 
