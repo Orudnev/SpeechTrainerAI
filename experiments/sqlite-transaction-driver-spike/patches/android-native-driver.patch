@@ -11,10 +11,42 @@ diff --git a/native/sqlc.h b/native/sqlc.h
  
  int sqlc_db_errcode(sqlc_handle_t db);
  const char * sqlc_db_errmsg_native(sqlc_handle_t db);
+@@ -82,3 +84,5 @@
+ int sqlc_st_step(sqlc_handle_t st);
+ 
++int sqlc_st_bind_parameter_count(sqlc_handle_t st);
++
+ int sqlc_st_column_count(sqlc_handle_t st);
 diff --git a/native/sqlc.c b/native/sqlc.c
 --- a/native/sqlc.c
 +++ b/native/sqlc.c
-@@ -97,10 +97,22 @@
+@@ -47,12 +47,22 @@
+ sqlc_handle_t sqlc_db_prepare_st(sqlc_handle_t db, const char *sql)
+ {
+   sqlite3 *mydb = HANDLE_TO_VP(db);
+   sqlite3_stmt *s;
++  sqlite3_stmt *extra = NULL;
++  const char *tail = NULL;
+   int rv;
++  int tailrv;
+ 
+   MYLOG("prepare db %p sql %s", mydb, sql);
+ 
+-  rv = sqlite3_prepare_v2(mydb, sql, -1, &s, NULL);
++  rv = sqlite3_prepare_v2(mydb, sql, -1, &s, &tail);
++  if (rv != SQLITE_OK) return -rv;
++  if (s == NULL) return -SQLITE_MISUSE;
++  tailrv = sqlite3_prepare_v2(mydb, tail, -1, &extra, NULL);
++  if (tailrv != SQLITE_OK || extra != NULL) {
++    if (extra != NULL) sqlite3_finalize(extra);
++    sqlite3_finalize(s);
++    return -(tailrv != SQLITE_OK ? tailrv : SQLITE_MISUSE);
++  }
+ 
+-  return (rv == 0) ? HANDLE_FROM_VP(s) : -rv;
++  return HANDLE_FROM_VP(s);
+ }
+@@ -97,10 +97,28 @@
  int sqlc_db_total_changes(sqlc_handle_t db)
  {
    sqlite3 *mydb = HANDLE_TO_VP(db);
@@ -32,6 +64,12 @@ diff --git a/native/sqlc.c b/native/sqlc.c
 +{
 +  sqlite3 *mydb = HANDLE_TO_VP(db);
 +  return sqlite3_changes(mydb);
++}
++
++int sqlc_st_bind_parameter_count(sqlc_handle_t st)
++{
++  sqlite3_stmt *statement = HANDLE_TO_VP(st);
++  return sqlite3_bind_parameter_count(statement);
 +}
 +
  int sqlc_db_errcode(sqlc_handle_t db)
