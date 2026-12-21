@@ -1029,9 +1029,24 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                     this.quarantined = true;
                     FLog.e(TAG, "unexpected DBRunner query failure; connection quarantined", ex);
                     if (dbq.atomicRequest != null) {
-                        publishUnexpectedAtomicFailure(dbq, ex);
+                        try {
+                            publishUnexpectedAtomicFailure(dbq, ex);
+                        } catch (Throwable terminalError) {
+                            FLog.e(TAG, "unable to publish unexpected atomic terminal result", terminalError);
+                            if (dbq.cbc != null) {
+                                try {
+                                    dbq.cbc.error("Database is quarantined: atomic terminal result could not be published");
+                                } catch (Throwable callbackError) {
+                                    FLog.e(TAG, "atomic terminal fallback callback threw", callbackError);
+                                }
+                            }
+                        }
                     } else if (dbq.cbc != null) {
-                        dbq.cbc.error("Database quarantined after unexpected native execution failure: " + ex);
+                        try {
+                            dbq.cbc.error("Database quarantined after unexpected native execution failure: " + ex);
+                        } catch (Throwable callbackError) {
+                            FLog.e(TAG, "native execution failure callback threw", callbackError);
+                        }
                     }
                 }
             }
