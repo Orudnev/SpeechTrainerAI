@@ -102,6 +102,19 @@ public final class SQLiteAtomicTransactionExecutorTest {
         assert quarantinedRollback.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED;
         assert rollbackError.disposed;
 
+        FakeConnection unexpected = new FakeConnection();
+        SQLiteAtomicTransactionExecutor.Result failClosed = executor.failClosed(
+                unexpected, new IllegalStateException("unexpected executor failure"));
+        assert failClosed.outcome == SQLiteAtomicTransactionExecutor.Outcome.UNKNOWN;
+        assert failClosed.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED;
+        assert unexpected.disposed;
+
+        SQLiteAtomicTransactionExecutor.Result unavailable = executor.failClosed(
+                null, new IllegalStateException("native connection unavailable"));
+        assert unavailable.outcome == SQLiteAtomicTransactionExecutor.Outcome.UNKNOWN;
+        assert unavailable.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED;
+        assert unavailable.cleanupCause != null;
+
         FakeConnection invalid = new FakeConnection();
         SQLiteAtomicTransactionExecutor.Result validation = executor.execute(invalid, Collections.singletonList(
                 new SQLiteAtomicTransactionExecutor.SqlStatement("COMMIT", null, null)));
@@ -127,6 +140,13 @@ public final class SQLiteAtomicTransactionExecutorTest {
         registry.acknowledge("registry-test");
         assert "unknown-request".equals(registry.status("registry-test").state);
 
-        System.out.println("9 Java executor/registry smoke tests passed");
+        assert registry.register("complete-if-pending");
+        SQLiteAtomicTransactionExecutor.Result pendingResult =
+                executor.execute(new FakeConnection(), Collections.singletonList(insert()));
+        assert registry.completeIfPending("complete-if-pending", pendingResult);
+        assert !registry.completeIfPending("complete-if-pending", pendingResult);
+        assert "terminal".equals(registry.status("complete-if-pending").state);
+
+        System.out.println("11 Java executor/registry smoke tests passed");
     }
 }
