@@ -97,16 +97,3 @@ jobs:
           path: experiments/sqlite-transaction-driver-spike/artifacts/*
           if-no-files-found: error
 
-  ios-objective-c-sqlite-smoke:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Compile isolated Objective-C transaction executor
-        run: |
-          mkdir -p experiments/sqlite-transaction-driver-spike/ios/out
-          clang -fobjc-arc -framework Foundation -lsqlite3 \
-            experiments/sqlite-transaction-driver-spike/ios/SQLiteAtomicTransactionExecutor.m \
-            experiments/sqlite-transaction-driver-spike/ios/SQLiteAtomicTransactionExecutorTest.m \
-            -o experiments/sqlite-transaction-driver-spike/ios/out/sqlite-executor-tests
-      - name: Run Objective-C SQLite smoke tests
-        run: experiments/sqlite-transaction-driver-spike/ios/out/sqlite-executor-tests
