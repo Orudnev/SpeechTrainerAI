@@ -2,6 +2,7 @@ import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, SpItem, 
 import {SQLiteDatabase, SQLiteTransaction} from 'react-native-sqlite-storage';
 import type {TDiagramPeriodName} from '../helpers/statistics';
 import type {LearnTask} from '../helpers/getNextItemUid';
+import type {SharedTaskSnapshot} from '../application/AppContext';
 import { dataRows } from '../debug/testPhraseData';
 import {
   CommandContext,
@@ -197,7 +198,7 @@ function normalizeTaskList(
     }));
 }
 
-function normalizeSelectedTask(value: any, taskList: LearnTask[], defaultValue: string): string {
+function normalizeSelectedTask(value: any, taskList: SharedTaskSnapshot['taskList'], defaultValue: string): string {
   if (typeof value !== 'string' || !value.trim()) {
     return defaultValue;
   }
@@ -273,8 +274,18 @@ export function publishTaskSettings(
     isolatedTaskList,
     getAppSettingOrFail('selectedTaskName').defaultValue,
   );
-  getAppSettingOrFail('taskList').value = isolatedTaskList;
-  getAppSettingOrFail('selectedTaskName').value = normalizedSelectedTask;
+  updateTaskMirror(isolatedTaskList, normalizedSelectedTask, context);
+}
+
+/** Apply's list is already isolated and deeply frozen. Settings readers return defensive copies. */
+export function publishAppliedTaskSettings(snapshot: SharedTaskSnapshot, context: CommandContext): void {
+  trainingRuntime.assertActiveContext(context);
+  updateTaskMirror(snapshot.taskList, snapshot.selectedTaskName, context);
+}
+
+function updateTaskMirror(taskList: SharedTaskSnapshot['taskList'], selectedTaskName: string, context: CommandContext): void {
+  getAppSettingOrFail('taskList').value = taskList;
+  getAppSettingOrFail('selectedTaskName').value = selectedTaskName;
   recordConfirmedTaskSettings(context.generation);
 }
 
@@ -388,17 +399,25 @@ export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
 }
 
 function buildSettingsObjectFromMemory(
-  taskListOverride?: LearnTask[],
+  taskListOverride?: SharedTaskSnapshot['taskList'],
   selectedTaskNameOverride?: string,
   reverseModeOverride?: boolean,
 ): Record<TSettingName, any> {
-  const nextPayload = {} as Record<TSettingName, any>;
   const taskListSetting = getAppSettingOrFail('taskList');
   const normalizedTaskList = normalizeTaskList(
     taskListOverride ?? taskListSetting.value,
     taskListSetting.defaultValue as LearnTask[],
   );
 
+  return buildSettingsPayload(normalizedTaskList, selectedTaskNameOverride, reverseModeOverride);
+}
+
+function buildSettingsPayload(
+  normalizedTaskList: SharedTaskSnapshot['taskList'],
+  selectedTaskNameOverride?: string,
+  reverseModeOverride?: boolean,
+): Record<TSettingName, any> {
+  const nextPayload = {} as Record<TSettingName, any>;
   for (const item of AppSettings) {
     if (item.name === 'taskList') {
       nextPayload[item.name] = normalizedTaskList;
@@ -634,16 +653,20 @@ export async function saveTaskCursorProjectionToDb(
 
 /** Persists a task/settings projection before exposing it through the in-memory settings store. */
 export async function saveTaskSettingsProjectionToDb(
-  taskList: LearnTask[],
+  taskList: SharedTaskSnapshot['taskList'],
   selectedTaskName: string,
   context: CommandContext,
+  reverseMode?: boolean,
 ): Promise<PersistenceOutcome> {
   assertTrainingCommandOwnership('Task settings persistence', context);
   await initSpeechDb();
   const db = await openSpeechDb();
   const isOwnerActive = () => trainingRuntime.isActiveContext(context);
   if (!isOwnerActive()) return {status: 'not-committed', reason: 'command-context-expired'};
-  const payload = buildSettingsObjectFromMemory(taskList, selectedTaskName);
+  // Apply supplies the complete prepared projection, including direction. Do not rebuild its list.
+  const payload = reverseMode === undefined
+    ? buildSettingsObjectFromMemory(taskList, selectedTaskName)
+    : buildSettingsPayload(taskList, selectedTaskName, reverseMode);
   return writeSettingsSnapshot(db, payload, () => false, isOwnerActive);
 }
 
@@ -679,9 +702,9 @@ export async function readTaskSettingsSnapshot(context: CommandContext) {
 
 /** Task persistence seam; callers must pass their current queue context. */
 export async function persistTaskSettingsSnapshot(
-  taskList: LearnTask[], selectedTaskName: string, context: CommandContext,
+  taskList: SharedTaskSnapshot['taskList'], selectedTaskName: string, context: CommandContext, reverseMode?: boolean,
 ): Promise<PersistenceOutcome> {
-  return saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context);
+  return saveTaskSettingsProjectionToDb(taskList, selectedTaskName, context, reverseMode);
 }
 
 export function publishConfirmedTaskSettings(taskList: LearnTask[], selectedTaskName: string, context: CommandContext): void {

@@ -40,9 +40,11 @@ export class ApplyTaskUseCase {
           return {status: 'failed', kind: 'stale'};
         }
 
+        this.runtime.assertActiveContext(context);
         let commit;
         try {
-          commit = await this.taskManager.commitProjection(projection, context);
+          commit = await this.taskManager.commitProjection(projection, context, candidate =>
+            this.trainingController.resolvePhraseSelectionForCurrentDirection(candidate).phraseUid);
         } catch (error) {
           if (error instanceof ApplyPersistenceUnknownError) return {status: 'failed', kind: 'unknown', error};
           throw error;
@@ -55,20 +57,17 @@ export class ApplyTaskUseCase {
         // Cancellation after confirmed persistence cannot suppress publication of B.
         const candidate = commit.snapshot;
         try {
-          this.runtime.assertActiveContext(context);
-          const phraseSelection = this.trainingController.resolvePhraseSelectionForCurrentDirection(candidate);
-          const coordinatedCandidate = {...candidate, phraseUid: phraseSelection.phraseUid};
-          const published = this.appContext.publishAppliedSnapshot(coordinatedCandidate);
-          try {
-            this.taskManager.publishAppliedCompatibilityProjection(published, context);
-          } catch (error) {
-            return {status: 'applied-mirror-publication-failed', snapshot: published, error};
-          }
-          return {status: 'applied', snapshot: published};
+          this.appContext.publishPreparedSnapshot(candidate);
         } catch (error) {
           // Persistence is confirmed. Keep this distinct; compensation would violate Apply policy.
           return {status: 'persisted-publication-failed', snapshot: candidate, error};
         }
+        try {
+          this.taskManager.publishAppliedCompatibilityProjection(candidate, context);
+        } catch (error) {
+          return {status: 'applied-mirror-publication-failed', snapshot: candidate, error};
+        }
+        return {status: 'applied', snapshot: candidate};
       }, signal);
     } catch (error) {
       if (signal?.aborted) return {status: 'cancelled'};

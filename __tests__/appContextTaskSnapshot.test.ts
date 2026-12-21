@@ -1,9 +1,30 @@
+import {describe, expect, it, jest} from '@jest/globals';
 import {AppContextStore} from '../src/application/AppContext';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
 const task: LearnTask = {name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 5, maxFreshItemCount: 2, itemUids: ['u1'], indf: 0, indr: 0};
 
 describe('AppContextStore task snapshot', () => {
+  it('assigns the prepared object before notifying the original set of listeners', () => {
+    const store = new AppContextStore();
+    const prepared = new AppContextStore().publishTaskSnapshot({
+      taskList: [task], selectedTaskName: 'A', revision: 2, commandGeneration: 3, phraseUid: 'u1',
+    });
+    const seen: unknown[] = [];
+    const late = jest.fn();
+    store.subscribeTask(() => {
+      seen.push(store.getTaskSnapshot());
+      unsubscribe();
+      store.subscribeTask(late);
+    });
+    const unsubscribe = store.subscribeTask(snapshot => seen.push(snapshot));
+    expect(store.publishPreparedSnapshot(prepared)).toBe(prepared);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toBe(prepared);
+    expect(seen[1]).toBe(prepared);
+    expect(late).not.toHaveBeenCalled();
+  });
+
   it('starts unloaded and publishes one isolated snapshot to current subscribers', () => {
     const store = new AppContextStore();
     expect(store.getTaskSnapshot()).toBeNull();

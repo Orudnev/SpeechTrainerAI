@@ -32,15 +32,7 @@ function cloneTask(task: ReadonlyLearnTask | LearnTask): LearnTask {
 function freezeProjection(value: PreparedTaskProjection): PreparedTaskProjection {
   return Object.freeze({...value, selectedTopics: Object.freeze([...value.selectedTopics]), itemUids: Object.freeze([...value.itemUids])});
 }
-function makeSnapshot(taskList: readonly (LearnTask | ReadonlyLearnTask)[], selectedTaskName: string,
-  revision: number, commandGeneration: number, reverseMode: boolean): SharedTaskSnapshot {
-  return Object.freeze({revision, commandGeneration, selectedTaskName, reverseMode,
-    taskList: Object.freeze(taskList.map(task => Object.freeze({...cloneTask(task),
-      selectedTopics: Object.freeze([...task.selectedTopics]), itemUids: Object.freeze([...task.itemUids]),
-    }))),
-    phraseUid: null,
-  });
-}
+type ResolveAppliedPhrase = (snapshot: SharedTaskSnapshot) => string | null;
 
 /** Owns task operations; confirmed values live only in AppContextStore. */
 export class TaskManager {
@@ -65,7 +57,7 @@ export class TaskManager {
 
   /** Updates the existing settings compatibility projection after the confirmed snapshot is published. */
   publishAppliedCompatibilityProjection(snapshot: SharedTaskSnapshot, context: CommandContext): void {
-    this.repository.publish(snapshot.taskList.map(cloneTask), snapshot.selectedTaskName, context);
+    this.repository.publishApplied(snapshot, context);
   }
 
   async load(context: CommandContext): Promise<SharedTaskSnapshot> {
@@ -94,20 +86,39 @@ export class TaskManager {
     return {status: 'committed', value: snapshot.taskList, snapshot};
   }
 
-  async commitProjection(projection: PreparedTaskProjection, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
+  prepareAppliedSnapshot(projection: PreparedTaskProjection, context: CommandContext,
+    resolvePhrase: ResolveAppliedPhrase): SharedTaskSnapshot {
     const current = this.getSnapshot();
     if (!current || current.revision !== projection.baseRevision) throw new Error('Prepared task projection is stale');
     if (current.reverseMode !== projection.reverseMode) throw new Error('Prepared task projection direction is stale');
-    const old = current.taskList.find(task => task.name === projection.taskName);
-    if (!old || current.taskList.filter(task => task.name === projection.taskName).length !== 1) throw new Error('Task name is missing or ambiguous');
-    const next = current.taskList.map(task => task.name === projection.taskName ? {...cloneTask(task), selectedTopics: [...projection.selectedTopics],
-      plannedDayItemCount: projection.plannedDayItemCount, maxFreshItemCount: projection.maxFreshItemCount,
-      itemUids: [...projection.itemUids], indf: 0, indr: 0} : cloneTask(task));
-    const outcome = await this.repository.persist(next, projection.taskName, context);
+    const selectedTaskName = projection.taskName;
+    if (!selectedTaskName.trim() || current.taskList.filter(task => task.name === selectedTaskName).length !== 1) {
+      throw new Error('Task name is missing or ambiguous');
+    }
+    const taskList = Object.freeze(current.taskList.map(task => {
+      const applied = task.name === selectedTaskName;
+      const source = applied ? projection : task;
+      return Object.freeze({...task,
+        selectedTopics: Object.freeze([...source.selectedTopics]),
+        plannedDayItemCount: source.plannedDayItemCount, maxFreshItemCount: source.maxFreshItemCount,
+        itemUids: Object.freeze([...source.itemUids]),
+        indf: applied ? 0 : task.indf, indr: applied ? 0 : task.indr,
+      });
+    }));
+    const candidate = {taskList, selectedTaskName, revision: current.revision + 1,
+      commandGeneration: context.generation, reverseMode: current.reverseMode, phraseUid: null as string | null};
+    candidate.phraseUid = resolvePhrase(candidate);
+    return Object.freeze(candidate);
+  }
+
+  async commitProjection(projection: PreparedTaskProjection, context: CommandContext,
+    resolvePhrase: ResolveAppliedPhrase = () => null): Promise<TaskResult<ReadonlyLearnTask>> {
+    const snapshot = this.prepareAppliedSnapshot(projection, context, resolvePhrase);
+    const value = snapshot.taskList.find(task => task.name === snapshot.selectedTaskName)!;
+    const outcome = await this.repository.persist(snapshot.taskList, snapshot.selectedTaskName, context, snapshot.reverseMode);
     if (outcome.status === 'unknown') throw new ApplyPersistenceUnknownError(outcome.error);
     if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
-    const snapshot = makeSnapshot(next, projection.taskName, current.revision + 1, context.generation, current.reverseMode);
-    return {status: 'committed', value: snapshot.taskList.find(task => task.name === projection.taskName)!, snapshot};
+    return {status: 'committed', value, snapshot};
   }
 
   async saveAs(input: {name: string; projection: PreparedTaskProjection; selection: 'preserve-current' | 'select-created'}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {

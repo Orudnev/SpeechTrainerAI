@@ -21,13 +21,14 @@ function isolate(tasks: readonly LearnTask[]): LearnTask[] {
 /** Atomic shared read view for the currently confirmed task projection. */
 export class AppContextStore {
   private snapshot: SharedTaskSnapshot | null = null;
-  private readonly listeners = new Set<(snapshot: SharedTaskSnapshot) => void>();
+  // Copy on subscription changes so notification can iterate a stable list without copying it.
+  private listeners: readonly ((snapshot: SharedTaskSnapshot) => void)[] = [];
 
   getTaskSnapshot(): SharedTaskSnapshot | null { return this.snapshot; }
 
   subscribeTask(listener: (snapshot: SharedTaskSnapshot) => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    if (!this.listeners.includes(listener)) this.listeners = [...this.listeners, listener];
+    return () => { this.listeners = this.listeners.filter(item => item !== listener); };
   }
 
   /** Publishes only the active phrase when the confirmed task revision is unchanged. */
@@ -69,15 +70,26 @@ export class AppContextStore {
       selectedTaskName: input.selectedTaskName,
       phraseUid: input.phraseUid !== undefined ? input.phraseUid : this.snapshot?.phraseUid ?? null,
     });
-    this.snapshot = next;
-    for (const listener of [...this.listeners]) {
+    return this.publishPreparedSnapshot(next);
+  }
+
+  /** Only for deeply frozen snapshots. Assignment completes publication before notifications. */
+  publishPreparedSnapshot(preparedSnapshot: SharedTaskSnapshot): SharedTaskSnapshot {
+    this.snapshot = preparedSnapshot;
+    const listeners = this.listeners;
+    for (let index = 0; index < listeners.length; index++) {
       try {
-        listener(next);
+        const listener = listeners[index];
+        listener(preparedSnapshot);
       } catch (error) {
-        console.error('AppContext task snapshot subscriber failed', error);
+        try {
+          console.error('AppContext task snapshot subscriber failed', error);
+        } catch {
+          // A failing diagnostic sink must not interrupt notification either.
+        }
       }
     }
-    return next;
+    return preparedSnapshot;
   }
 
   /** Applies one already-persisted candidate as a complete task/runtime state transition. */

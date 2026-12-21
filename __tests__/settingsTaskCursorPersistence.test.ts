@@ -1,3 +1,5 @@
+import {beforeEach, describe, expect, jest, test} from '@jest/globals';
+
 jest.mock('../src/db/speechDb', () => {
   const mockDb = {executeSql: jest.fn(), transaction: jest.fn()};
   return {
@@ -145,6 +147,42 @@ describe('task cursor settings persistence', () => {
     await expect(saving).resolves.toEqual({status: 'committed'});
   });
 
+  test('Apply persists B with its own direction and never rewrites it after a mirror error', async () => {
+    const store = new AppContextStore();
+    const reverseMode = !getAppSettingValue<boolean>('reverseMode');
+    const original = store.publishTaskSnapshot({taskList: [{...task, indf: 1, indr: 1}], selectedTaskName: task.name,
+      phraseUid: 'second', revision: 8, commandGeneration: 4, reverseMode});
+    const manager = new TaskManager(store);
+    const training = new TrainingController(manager, store, {run: runTaskTrainingCommand});
+    const apply = new ApplyTaskUseCase(manager, store, training);
+    const prepared = jest.spyOn(manager, 'prepareAppliedSnapshot');
+    jest.spyOn(manager, 'publishAppliedCompatibilityProjection').mockImplementation(() => {
+      throw new Error('mirror unavailable');
+    });
+    const applying = apply.execute({baseRevision: 8, reverseMode, taskName: task.name, selectedTopics: ['topic'],
+      plannedDayItemCount: 3, maxFreshItemCount: 1, itemUids: ['replacement', 'other']});
+    await flushAsyncQueueMicrotasks();
+    const preparation = prepared.mock.results[0];
+    if (preparation.type !== 'return') throw new Error('Expected a prepared snapshot');
+    const candidate = preparation.value;
+    expect(store.getTaskSnapshot()).toBe(original);
+    queries[0].success?.(tx, {});
+    const payload = JSON.parse(String(queries[1].params[0]));
+    expect(payload.taskList).toEqual(candidate.taskList);
+    expect(payload.selectedTaskName).toBe(candidate.selectedTaskName);
+    expect(payload.reverseMode).toBe(reverseMode);
+    expect(candidate).toMatchObject({revision: 9, reverseMode, phraseUid: 'replacement'});
+    queries[1].success?.(tx, {});
+    control.resolve();
+    await expect(applying).resolves.toMatchObject({status: 'applied-mirror-publication-failed'});
+    expect(store.getTaskSnapshot()).toBe(candidate);
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(queries.map(query => query.sql)).toEqual([
+      'DELETE FROM appSettings;', 'INSERT INTO appSettings(settings) VALUES(?);',
+    ]);
+    expect(db.executeSql).not.toHaveBeenCalled();
+  });
+
   test('Apply publishes the committed projection then mirrors it, and a later full save preserves it', async () => {
     const taskA: LearnTask = {...task, name: 'Task A', itemUids: ['a-old']};
     const taskB: LearnTask = {...task, name: 'Task B', itemUids: ['b-old']};
@@ -155,7 +193,7 @@ describe('task cursor settings persistence', () => {
     appContext.publishTaskSnapshot({taskList: [taskA, taskB], selectedTaskName: taskA.name,
       revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'a-old'});
     const taskManager = new TaskManager(appContext);
-    const trainingController = new TrainingController(taskManager, appContext);
+    const trainingController = new TrainingController(taskManager, appContext, {run: runTaskTrainingCommand});
     const apply = new ApplyTaskUseCase(taskManager, appContext, trainingController);
     let mirrorAtAppContextPublication: LearnTask[] | undefined;
     appContext.subscribeTask(() => {
@@ -203,10 +241,10 @@ describe('task cursor settings persistence', () => {
     await saving;
   });
 
-  test.each([
+  test.each<['groupingPeriod', '5 minutes'] | ['groupingScope', 'Current topic']>([
     ['groupingPeriod', '5 minutes'],
     ['groupingScope', 'Current topic'],
-  ] as const)('ordinary %s save preserves the persisted task projection when the legacy mirror is stale', async (setting, value) => {
+  ])('ordinary %s save preserves the persisted task projection when the legacy mirror is stale', async (setting, value) => {
     const confirmedTask: LearnTask = {...task, name: 'Confirmed task', indf: 1, indr: 1};
     const staleTask: LearnTask = {...task, name: 'Legacy stale task', indf: 0, indr: 0};
     const appContext = new AppContextStore();
