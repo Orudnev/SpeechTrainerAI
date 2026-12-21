@@ -219,3 +219,50 @@ test('legacy batch bridge failure quarantines connection and releases the active
   assert.ok(queuedError, 'queued legacy transaction must be rejected');
   assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
 });
+
+test('close refuses to overtake a transaction queued before its next-tick start', async () => {
+  let closeCalls = 0;
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction(args, success) {
+      success({ requestToken: args.requestToken, outcome: 'committed', connection: 'reusable' });
+    },
+    ackAtomicTransactionStatus(_args, success) { success(true); },
+    close(_args, success) { closeCalls++; success(null, 'closed'); }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'close-pending-transaction-test.db' }, () => {}, () => {});
+  await tick();
+
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['queued'] }], () => {});
+  let closeError = null;
+  db.close(() => {}, error => { closeError = error; });
+  assert.match(String(closeError), /active or pending/);
+  assert.equal(closeCalls, 0);
+  await tick();
+});
+
+test('CLOSING state blocks new atomic work until native close completes', async () => {
+  let finishClose;
+  let atomicCalls = 0;
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction() { atomicCalls++; },
+    close(_args, success) { finishClose = success; }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'close-admission-test.db' }, () => {}, () => {});
+  await tick();
+
+  db.close(() => {}, () => {});
+  assert.equal(db.openDBs[db.dbname], 'CLOSING');
+
+  let transactionError = null;
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['must-not-run'] }],
+    error => { transactionError = error; });
+  assert.match(String(transactionError), /not open/);
+  assert.equal(atomicCalls, 0);
+
+  finishClose(null, 'closed');
+  assert.equal(db.dbname in db.openDBs, false);
+});
