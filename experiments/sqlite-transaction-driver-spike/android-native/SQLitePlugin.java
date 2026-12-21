@@ -919,7 +919,7 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
         final CallbackContext openCbc;
 
         SQLiteAndroidDatabase mydb;
-        boolean quarantined;
+        volatile boolean quarantined;
 
         DBRunner(final String dbname, ReadableMap options, CallbackContext cbc) {
             this.dbname = dbname;
