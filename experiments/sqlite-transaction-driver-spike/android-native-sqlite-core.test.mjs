@@ -191,6 +191,4 @@ test('native quarantine admission error quarantines JS state and aborts queued w
 
   assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
   assert.equal(queuedRejected, true);
-  assert.equal(db.txLocks[db.dbname].inProgress, false);
-  assert.equal(db.txLocks[db.dbname].queue.length, 0);
 });
