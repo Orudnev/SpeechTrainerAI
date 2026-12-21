@@ -59,9 +59,16 @@ int main(void) {
     Assert([rejected[@"failedPhase"] isEqualToString:@"validation"], @"multiple statements rejected during preflight");
     Assert(CountRows(db) == 0, @"invalid request did not execute DML");
 
+    NSArray *missingBind = @[
+      @{@"sql": @"INSERT INTO records(value) VALUES (?)"}
+    ];
+    NSDictionary *bindRejected = [SQLiteAtomicTransactionExecutor executeStatements:missingBind onDatabase:db];
+    Assert([bindRejected[@"failedPhase"] isEqualToString:@"validation"], @"missing bind value rejected before BEGIN");
+    Assert(CountRows(db) == 0, @"bind mismatch did not execute DML");
+
     Assert(sqlite3_get_autocommit(db) != 0, @"connection left in autocommit mode");
     sqlite3_close(db);
-    NSLog(@"4 Objective-C SQLite transaction smoke tests passed");
+    NSLog(@"5 Objective-C SQLite transaction smoke tests passed");
   }
   return 0;
 }
