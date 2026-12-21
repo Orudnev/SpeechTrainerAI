@@ -170,3 +170,27 @@ test('one throwing queued rejection callback does not prevent rejecting later en
   assert.equal(laterCallbackCalled, true);
   assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
 });
+
+test('native quarantine admission error quarantines JS state and aborts queued work', async () => {
+  const native = {
+    open(_args, success) { success('opened'); },
+    executeAtomicTransaction(_args, _success, error) {
+      error(null, 'Database is quarantined; close it before reuse');
+    }
+  };
+  const sqlite = loadSqliteCore(native);
+  const db = new sqlite.SQLitePlugin({ name: 'native-quarantine-admission-test.db' }, () => {}, () => {});
+  await tick();
+
+  let queuedRejected = false;
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['active'] }], () => {});
+  db.atomicTransaction([{ sql: 'INSERT INTO records(value) VALUES (?)', params: ['queued'] }], () => {
+    queuedRejected = true;
+  });
+  await tick();
+
+  assert.equal(db.openDBs[db.dbname], 'QUARANTINED');
+  assert.equal(queuedRejected, true);
+  assert.equal(db.txLocks[db.dbname].inProgress, false);
+  assert.equal(db.txLocks[db.dbname].queue.length, 0);
+});
