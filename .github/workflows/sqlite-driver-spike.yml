@@ -29,3 +29,28 @@ jobs:
           mkdir -p out
           javac -d out SQLiteAtomicTransactionExecutor.java SQLiteAtomicTransactionExecutorTest.java
           java -ea -cp out spike.sqlite.SQLiteAtomicTransactionExecutorTest
+
+  android-native-driver-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android NDK r25.2
+        run: |
+          sdkmanager --install "ndk;25.2.9519653"
+          echo "$ANDROID_HOME/ndk/25.2.9519653" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> "$GITHUB_ENV"
+      - name: Build pinned NDK driver and connector fork
+        run: bash experiments/sqlite-transaction-driver-spike/scripts/build-android-native-driver.sh
+      - name: Upload rebuilt native driver artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-native-driver-android
+          path: experiments/sqlite-transaction-driver-spike/artifacts/*
+          if-no-files-found: error
