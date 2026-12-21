@@ -379,6 +379,10 @@ SQLitePlugin.prototype.open = function(success, error) {
 
 SQLitePlugin.prototype.close = function(success, error) {
   if (this.dbname in this.openDBs) {
+    if (this.openDBs[this.dbname] === DB_STATE_INIT) {
+      if (error) error(newSQLError("database open is still in progress"));
+      return;
+    }
     if (this.openDBs[this.dbname] === DB_STATE_CLOSING) {
       if (error) error(newSQLError("database close is already in progress"));
       return;
