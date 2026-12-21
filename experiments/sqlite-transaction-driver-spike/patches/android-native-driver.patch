@@ -1,3 +1,6 @@
+diff --git a/native/sqlc.h b/native/sqlc.h
+--- a/native/sqlc.h
++++ b/native/sqlc.h
 @@ -62,7 +62,9 @@
  sqlc_handle_t sqlc_db_prepare_st(sqlc_handle_t db, const char *sql);
  
