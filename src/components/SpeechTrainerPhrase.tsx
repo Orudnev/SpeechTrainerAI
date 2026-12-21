@@ -23,6 +23,7 @@ import { routeAsrResultByRole } from '../speech/asr/AsrEventRouter';
 import { handleTrainingAsrResult } from './trainingAsrResultHandler';
 import { createMatchedIntent } from '../application/MatchedOperationUseCase';
 import { SoundEffectsService } from '../speech/sound/SoundEffectsService';
+import {registerDebugCommandSessionControls} from '../debug/debugCommands';
 
 import {
   initSpeechDb,
@@ -222,6 +223,19 @@ export default function SpeechTrainerPhrase() {
       new CommandExecutor(trainerActionsRef.current),
     );
   }
+  useEffect(() => {
+    if (!__DEV__) return;
+    const manager = commandSessionManagerRef.current;
+    if (!manager) return;
+    return registerDebugCommandSessionControls({
+      activate: async () => {
+        const trainingSession = AsrService.getActiveSessionIdentity('training');
+        await ensureCommandSession(trainingSession);
+      },
+      deactivate: () => manager.deactivate(),
+      getActiveSession: () => manager.activeSession,
+    });
+  }, []);
   const trainerActions = trainerActionsRef.current;
 
   useEffect(() => {

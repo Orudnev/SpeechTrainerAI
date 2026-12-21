@@ -1,6 +1,7 @@
 import { executeSql } from "../db/speechDb";
 import { getDataForBarDiagram } from "../helpers/statistics";
 import type {AppContextStore} from '../application/AppContext';
+import {startCommandSession, stopCommandSession} from './debugCommands';
 import { clearDb, reseedDb, list,listc, asrinit, asrshutdown,
 grantFullAccess, fireSpeechResultEvent,getSelTopicItems,printObjectArray,test,testSiwcRefresh,testSiwcStream } from "./debugCommands";
 export const testReg = ()=>{
@@ -21,6 +22,8 @@ export function registerDebugApi(taskState: AppContextStore) {
     asrshutdown,
     grantFullAccess,
     fireSpeechResultEvent,
+    startCommandSession,
+    stopCommandSession,
     executeSql,
     getSelTopicItems: () => getSelTopicItems(taskState.getTaskSnapshot()),
     printObjectArray,

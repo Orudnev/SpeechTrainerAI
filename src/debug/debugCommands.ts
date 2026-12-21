@@ -6,6 +6,7 @@ import {
 } from "../db/settings";
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import type {SessionRole} from '../speech/asr/types';
+import type {AsrSessionIdentity} from '../speech/asr/AsrService';
 import {
   initSpeechDb,
   seedSpeechDbIfEmpty,
@@ -29,6 +30,45 @@ import { get } from "react-native/Libraries/TurboModule/TurboModuleRegistry";
 import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
 import { TrainerActions } from "../speech/actions/TrainerActions";
 import { SoundEffectsService } from "../speech/sound/SoundEffectsService";
+
+type DebugCommandSessionControls = {
+  activate: () => Promise<void>;
+  deactivate: () => Promise<void>;
+  getActiveSession: () => AsrSessionIdentity | null;
+};
+
+let debugCommandSessionControls: DebugCommandSessionControls | null = null;
+
+/** Connect the dev console to the command-session manager owned by the trainer. */
+export function registerDebugCommandSessionControls(controls: DebugCommandSessionControls): () => void {
+  debugCommandSessionControls = controls;
+  return () => {
+    if (debugCommandSessionControls === controls) debugCommandSessionControls = null;
+  };
+}
+
+export async function startCommandSession() {
+  const controls = debugCommandSessionControls;
+  if (!controls) {
+    console.warn('Cannot start command session: SpeechTrainerPhrase is not mounted');
+    return null;
+  }
+  await controls.activate();
+  const identity = controls.getActiveSession();
+  if (!identity) console.warn('Command session did not become active');
+  else console.info('Command session active', identity);
+  return identity;
+}
+
+export async function stopCommandSession() {
+  const controls = debugCommandSessionControls;
+  if (!controls) {
+    console.warn('Cannot stop command session: SpeechTrainerPhrase is not mounted');
+    return;
+  }
+  await controls.deactivate();
+  console.info('Command session stopped');
+}
 
 export async function dropPhrasesTable() {
   const db = await openSpeechDb();
@@ -132,8 +172,13 @@ export async function listc(predicate?:()=>boolean,snapshot: SharedTaskSnapshot 
   listimpl(predicate,false,snapshot);
 }
 
-export function fireSpeechResultEvent(recognizedText: string, sessionRole: SessionRole = "training") {
-  const activeSession = AsrService.getActiveSessionIdentity(sessionRole);
+export async function fireSpeechResultEvent(recognizedText: string, sessionRole: SessionRole = "training") {
+  let activeSession = AsrService.getActiveSessionIdentity(sessionRole);
+  if (!activeSession && sessionRole === "command") {
+    const started = await startCommandSession();
+    if (!started) return;
+    activeSession = AsrService.getActiveSessionIdentity(sessionRole);
+  }
   if (!activeSession) {
     console.warn(`Cannot fire synthetic SpeechResult: no active ${sessionRole} session`);
     return;
@@ -159,7 +204,7 @@ export async function getSelTopicItems(snapshot: SharedTaskSnapshot | null = nul
     !selectedTasks[0].selectedTopics.every(topic => typeof topic === 'string')) {
     console.warn('Confirmed task snapshot has no valid selected task topics; query was skipped');
     return [];
-  }
+  } 
   const selectedTopics = selectedTasks[0].selectedTopics;
   if (selectedTopics.length === 0) return [];
   
