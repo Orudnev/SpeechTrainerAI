@@ -53,7 +53,7 @@ jobs:
       - name: Set up Node.js for the application integration build
         uses: actions/setup-node@v4
         with:
-          node-version: '18.18.2'
+          node-version: '22.16.0'
       - name: Install application dependencies
         run: npm ci
       - name: Select the isolated android-native package and install rebuilt binaries
@@ -72,7 +72,16 @@ jobs:
           grep -F "platforms/android-native" "$WORK/react-native-config.json"
       - name: Assemble app against the NDK SQLite implementation
         working-directory: android
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: bash ./gradlew :app:assembleDebug --no-daemon
+      - name: Verify native libraries are packaged in the debug APK
+        run: |
+          unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a)/libsqlc-native-driver.so'
+      - name: Upload isolated NDK-backed debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: speechtrainerai-ndk-sqlite-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
       - name: Upload rebuilt native driver artifacts
         uses: actions/upload-artifact@v4
         with:
