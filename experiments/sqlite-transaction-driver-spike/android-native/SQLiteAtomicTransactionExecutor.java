@@ -28,6 +28,7 @@ public final class SQLiteAtomicTransactionExecutor {
         void bindLong(int position, long value) throws Exception;
         void bindDouble(int position, double value) throws Exception;
         void bindText(int position, String value) throws Exception;
+        int getParameterCount() throws Exception;
         boolean step() throws Exception;
         void close() throws Exception;
     }
@@ -270,6 +271,10 @@ public final class SQLiteAtomicTransactionExecutor {
     }
 
     private static void bind(NativeStatement statement, List<Object> values) throws Exception {
+        int expected = statement.getParameterCount();
+        if (expected != values.size()) {
+            throw new IllegalArgumentException("expected " + expected + " bind values, received " + values.size());
+        }
         for (int i = 0; i < values.size(); i++) {
             Object value = values.get(i);
             int position = i + 1;
