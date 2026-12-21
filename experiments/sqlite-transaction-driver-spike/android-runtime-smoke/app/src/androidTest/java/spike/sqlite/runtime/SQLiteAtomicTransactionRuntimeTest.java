@@ -1,6 +1,12 @@
 package spike.sqlite.runtime;
 
-import android.test.AndroidTestCase;
+import android.content.Context;
+
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
 
 import java.io.File;
 import java.util.Arrays;
@@ -14,10 +20,18 @@ import io.liteglue.SQLiteStatement;
 import spike.sqlite.LiteGlueNativeConnectionAdapter;
 import spike.sqlite.SQLiteAtomicTransactionExecutor;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
 /** Executes the actual NDK driver and transaction executor on an Android runtime. */
-public final class SQLiteAtomicTransactionRuntimeTest extends AndroidTestCase {
-    public void testNativeDriverCommitRollbackPostconditionsAndSingleStatementPreflight() throws Exception {
-        File databaseFile = getContext().getDatabasePath("sqlite-transaction-runtime-smoke.db");
+@RunWith(AndroidJUnit4.class)
+public final class SQLiteAtomicTransactionRuntimeTest {
+    @Test
+    public void nativeDriverCommitRollbackPostconditionsAndSingleStatementPreflight() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        File databaseFile = context.getDatabasePath("sqlite-transaction-runtime-smoke.db");
         File parent = databaseFile.getParentFile();
         assertNotNull(parent);
         assertTrue(parent.exists() || parent.mkdirs());
@@ -82,9 +96,10 @@ public final class SQLiteAtomicTransactionRuntimeTest extends AndroidTestCase {
         }
     }
 
-
-    public void testNativeCloseBusyRetainsHandleForRetry() throws Exception {
-        File databaseFile = getContext().getDatabasePath("sqlite-close-retry-runtime-smoke.db");
+    @Test
+    public void nativeCloseBusyRetainsHandleForRetry() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        File databaseFile = context.getDatabasePath("sqlite-close-retry-runtime-smoke.db");
         File parent = databaseFile.getParentFile();
         assertNotNull(parent);
         assertTrue(parent.exists() || parent.mkdirs());
