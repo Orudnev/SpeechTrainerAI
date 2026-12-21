@@ -18,3 +18,46 @@ test('ROLLBACK failure after statement error preserves no-commit but quarantines
 test('invalid request is rejected before BEGIN',()=>{ const {sqlite,connection}=setup(); try { assert.throws(()=>validateRequest({requestToken:'x',statements:[{sql:''}]}),/sql is required/); assert.deepEqual(connection.trace,[]); } finally {sqlite.close();} });
 test('terminal registry ignores duplicate callback and exposes terminal status',async()=>{ const registry=new TerminalRegistry(),promise=registry.register('r1'); assert.deepEqual(registry.status('r1'),{state:'pending'}); const first={requestToken:'r1',outcome:'committed',connection:'reusable'}; assert.equal(registry.deliver(first),true); assert.equal(registry.deliver({requestToken:'r1',outcome:'unknown'}),false); assert.deepEqual(await promise,first); assert.deepEqual(registry.status('r1'),{state:'terminal',result:first}); assert.deepEqual(registry.diagnostics('r1'),{state:'terminal',deliveries:2}); });
 test('missing callback stays pending and status lookup does not retry',()=>{ const registry=new TerminalRegistry(); registry.register('lost-response'); assert.deepEqual(registry.status('lost-response'),{state:'pending'}); assert.deepEqual(registry.diagnostics('lost-response'),{state:'pending',deliveries:0}); });
+
+test('serialized owner retains its slot while native execution is pending',async()=>{
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const calls=[];
+  const owner=new (await import('./transaction-driver.mjs')).SerializedConnectionOwner(null,async(_connection,request)=>{
+    calls.push(request.requestToken);
+    if(request.requestToken==='slow') await gate;
+    return {requestToken:request.requestToken,outcome:'committed',connection:'reusable'};
+  });
+  const first=owner.run({requestToken:'slow',statements:[{sql:'SELECT 1'}]});
+  await Promise.resolve();
+  assert.equal(owner.state,'busy');
+  const second=owner.run({requestToken:'next',statements:[{sql:'SELECT 1'}]});
+  await Promise.resolve();
+  assert.deepEqual(calls,['slow']);
+  assert.equal(owner.state,'busy'); // observing a timeout does not release the owner
+  release();
+  assert.equal((await first).outcome,'committed');
+  assert.equal((await second).outcome,'committed');
+  assert.deepEqual(calls,['slow','next']);
+  assert.equal(owner.state,'available');
+});
+
+test('serialized owner blocks all queued requests after connection quarantine',async()=>{
+  const calls=[];
+  const owner=new (await import('./transaction-driver.mjs')).SerializedConnectionOwner(null,async(_connection,request)=>{
+    calls.push(request.requestToken);
+    return {requestToken:request.requestToken,outcome:'not-committed',connection:'quarantined'};
+  });
+  const first=await owner.run({requestToken:'bad-rollback',statements:[{sql:'SELECT 1'}]});
+  assert.equal(first.connection,'quarantined');
+  assert.equal(owner.state,'quarantined');
+  await assert.rejects(owner.run({requestToken:'must-not-run',statements:[{sql:'SELECT 2'}]}),/quarantined/);
+  assert.deepEqual(calls,['bad-rollback']);
+  assert.equal(owner.state,'quarantined');
+});
+
+test('unexpected executor exception quarantines connection conservatively',async()=>{
+  const owner=new (await import('./transaction-driver.mjs')).SerializedConnectionOwner(null,async()=>{throw new Error('native state unavailable');});
+  await assert.rejects(owner.run({requestToken:'native-error',statements:[{sql:'SELECT 1'}]}),/native state unavailable/);
+  assert.equal(owner.state,'quarantined');
+});
