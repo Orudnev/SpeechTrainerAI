@@ -73,6 +73,11 @@ public final class SQLiteAtomicTransactionExecutor {
 
     /** Fail closed if an unexpected Java-side exception escapes the state machine. */
     public Result failClosed(NativeConnection connection, Throwable error) {
+        if (connection == null) {
+            return result(Outcome.UNKNOWN, ConnectionState.QUARANTINED, Phase.UNEXPECTED,
+                    error, new IllegalStateException("native connection unavailable for cleanup"),
+                    "not-confirmed", Collections.<Long>emptyList());
+        }
         return quarantine(connection, Outcome.UNKNOWN, Phase.UNEXPECTED, error,
                 null, "not-confirmed", Collections.<Long>emptyList());
     }
