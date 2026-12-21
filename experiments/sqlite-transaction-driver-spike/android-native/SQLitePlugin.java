@@ -1084,9 +1084,10 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
             }
 
             SQLiteAtomicTransactionExecutor executor = new SQLiteAtomicTransactionExecutor();
-            LiteGlueNativeConnectionAdapter adapter = new LiteGlueNativeConnectionAdapter(ndkDatabase.mydb);
+            LiteGlueNativeConnectionAdapter adapter = null;
             SQLiteAtomicTransactionExecutor.Result result;
             try {
+                adapter = new LiteGlueNativeConnectionAdapter(ndkDatabase.mydb);
                 result = executor.execute(adapter, request.statements);
             } catch (Throwable unexpected) {
                 // Never let an unexpected Java exception escape with the DBRunner
@@ -1107,7 +1108,23 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                 if (result.cleanupCause == null) ndkDatabase.mydb = null;
             }
 
-            atomicTransactionRegistry.complete(request.requestToken, result);
+            boolean terminalStored = atomicTransactionRegistry.completeIfPending(request.requestToken, result);
+            if (!terminalStored) {
+                AtomicTransactionRegistry.Status existing = atomicTransactionRegistry.status(request.requestToken);
+                if ("terminal".equals(existing.state) && existing.result != null) {
+                    result = existing.result;
+                } else {
+                    // SQL may already have run, but its terminal result cannot be
+                    // correlated anymore. Quarantine and never claim admission failure.
+                    this.quarantined = true;
+                    FLog.e(TAG, "atomic transaction result could not be stored in status registry");
+                    try { dbq.cbc.error("atomic transaction terminal result could not be recorded; connection quarantined"); }
+                    catch (Throwable callbackError) {
+                        FLog.e(TAG, "atomic transaction registry failure callback threw", callbackError);
+                    }
+                    return;
+                }
+            }
             try {
                 dbq.cbc.success(atomicResultToMap(request.requestToken, result));
             } catch (Throwable callbackError) {
