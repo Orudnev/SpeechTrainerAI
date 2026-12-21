@@ -131,7 +131,13 @@ The native driver's prepare patch also rejects a second non-empty SQL statement 
 
 ## Remaining verification
 
-The latest workflow run covering the pending-open close guard is [50838185668](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50838185668). Its transaction-harness job passed all 26 Node tests and 11 Java smoke tests. The Android native/app-build job was still running when this document was updated; its final result must be checked before treating the complete batch as validated.
+The latest workflow run covering the pending-open close guard is [50838185668](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50838185668). Its transaction-harness job passed all 26 Node tests and 11 Java smoke tests. The Android native/app-build job was still running when this document was updated.
+
+The immediately preceding run [50837933862](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837933862) completed successfully end-to-end. It built the NDK driver, compiled the modified SQLitePlugin.java through the app's Gradle build, assembled the SpeechTrainerAI debug APK, and verified both packaged native libraries. The Gradle app build completed successfully in 2m 48s. Artifacts:
+- [NDK-backed SpeechTrainerAI debug APK](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837933862/artifacts/17453836601)
+- [Android native driver artifacts](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50837933862/artifacts/17453188681)
+
+The latest run is needed to validate the final pending-open JS guard and corresponding test; the native Java changes are identical to the successfully built run 50837933862.
 
 Even after CI passes, this remains a feasibility prototype. The following still require runtime validation:
 - transaction execution and fault injection on a real Android device/emulator;
