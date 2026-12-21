@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 jobs:
   transaction-harness:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,7 +31,7 @@ jobs:
           java -ea -cp out spike.sqlite.SQLiteAtomicTransactionExecutorTest
 
   android-native-driver-build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Set up Java 17
@@ -100,6 +100,8 @@ jobs:
           arch: x86_64
           profile: pixel_2
           disable-animations: true
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -no-metrics -verbose -show-kernel
           script: |
             bash ./android/gradlew -p experiments/sqlite-transaction-driver-spike/android-runtime-smoke :app:connectedDebugAndroidTest --no-daemon
 
