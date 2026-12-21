@@ -121,6 +121,13 @@ static BOOL SQLiteBindValue(sqlite3_stmt *statement, int index, id value, int *c
 
 static BOOL SQLiteBindParameters(sqlite3 *db, sqlite3_stmt *statement,
                                  NSArray *params, int *code, NSString **message) {
+  int expected = sqlite3_bind_parameter_count(statement);
+  if (expected != (int)params.count) {
+    if (code) *code = SQLITE_RANGE;
+    if (message) *message = [NSString stringWithFormat:@"expected %d bind values, received %lu",
+                             expected, (unsigned long)params.count];
+    return NO;
+  }
   for (NSUInteger i = 0; i < params.count; i++) {
     if (!SQLiteBindValue(statement, (int)i + 1, params[i], code, message)) return NO;
   }
