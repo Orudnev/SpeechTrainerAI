@@ -299,10 +299,17 @@ public final class SQLiteAtomicTransactionExecutor {
     private static Result rollbackAfterFailure(NativeConnection connection, Phase phase,
                                                Throwable cause, List<Long> changes) {
         try {
-            if (!connection.getAutoCommit()) executeControl(connection, "ROLLBACK");
+            if (connection.getAutoCommit()) {
+                // SQLite may have auto-rolled back after an engine error. The
+                // operation is not committed, but discard the connection
+                // conservatively because the failure may have affected its health.
+                return quarantine(connection, Outcome.NOT_COMMITTED, phase,
+                        cause, null, "already-in-autocommit", changes);
+            }
+            executeControl(connection, "ROLLBACK");
             if (connection.getAutoCommit()) {
                 return result(Outcome.NOT_COMMITTED, ConnectionState.REUSABLE, phase,
-                        cause, null, "confirmed-or-already-rolled-back", changes);
+                        cause, null, "confirmed", changes);
             }
             return quarantine(connection, Outcome.NOT_COMMITTED, phase,
                     cause, null, "not-confirmed", changes);
