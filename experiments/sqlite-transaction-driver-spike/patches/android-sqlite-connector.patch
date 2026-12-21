@@ -1,0 +1,84 @@
+diff --git a/src/io/liteglue/SQLDatabaseHandle.java b/src/io/liteglue/SQLDatabaseHandle.java
+--- a/src/io/liteglue/SQLDatabaseHandle.java
++++ b/src/io/liteglue/SQLDatabaseHandle.java
+@@ -8,5 +8,7 @@
+   public SQLStatementHandle newStatementHandle(String sql);
+   public long getLastInsertRowid();
+   public int getTotalChanges();
++  public int getAutoCommit();
++  public int getChanges();
+   public String getLastErrorMessage();
+ }
+diff --git a/src/io/liteglue/SQLGDatabaseHandle.java b/src/io/liteglue/SQLGDatabaseHandle.java
+--- a/src/io/liteglue/SQLGDatabaseHandle.java
++++ b/src/io/liteglue/SQLGDatabaseHandle.java
+@@ -58,9 +58,21 @@
+   @Override
+   public int getTotalChanges() {
+     /* check state (should be checked by caller): */
+     if (dbhandle == 0) return -1; /* illegit value */
+ 
+     return SQLiteNative.sqlc_db_total_changes(dbhandle);
+   }
+ 
++  @Override
++  public int getAutoCommit() {
++    if (dbhandle == 0) return -1;
++    return SQLiteNative.sqlc_db_get_autocommit(dbhandle);
++  }
++
++  @Override
++  public int getChanges() {
++    if (dbhandle == 0) return -1;
++    return SQLiteNative.sqlc_db_changes(dbhandle);
++  }
++
+   @Override
+   public String getLastErrorMessage() {
+diff --git a/src/io/liteglue/SQLiteConnection.java b/src/io/liteglue/SQLiteConnection.java
+--- a/src/io/liteglue/SQLiteConnection.java
++++ b/src/io/liteglue/SQLiteConnection.java
+@@ -5,5 +5,7 @@
+   public void keyNativeString(String key) throws java.sql.SQLException;
+   public SQLiteStatement prepareStatement(String sql) throws java.sql.SQLException;
+   public long getLastInsertRowid() throws java.sql.SQLException;
+   public int getTotalChanges() throws java.sql.SQLException;
++  public boolean getAutoCommit() throws java.sql.SQLException;
++  public int getChanges() throws java.sql.SQLException;
+ }
+diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteGlueConnection.java
+--- a/src/io/liteglue/SQLiteGlueConnection.java
++++ b/src/io/liteglue/SQLiteGlueConnection.java
+@@ -60,9 +60,31 @@
+   @Override
+   public int getTotalChanges() throws java.sql.SQLException {
+     /* check state: */
+     if (db == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
+ 
+     return db.getTotalChanges();
+   }
+ 
++  @Override
++  public boolean getAutoCommit() throws java.sql.SQLException {
++    if (db == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
++    int value = db.getAutoCommit();
++    if (value < 0) {
++      throw new java.sql.SQLException("sqlite3_get_autocommit failure: " + db.getLastErrorMessage(),
++          "failure", SQLCode.MISUSE);
++    }
++    return value != 0;
++  }
++
++  @Override
++  public int getChanges() throws java.sql.SQLException {
++    if (db == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
++    int value = db.getChanges();
++    if (value < 0) {
++      throw new java.sql.SQLException("sqlite3_changes failure: " + db.getLastErrorMessage(),
++          "failure", SQLCode.MISUSE);
++    }
++    return value;
++  }
++
+   // XXX TODO make this reusable:
+   private class SQLGStatement implements SQLiteStatement {
