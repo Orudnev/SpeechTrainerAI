@@ -25,6 +25,7 @@ public final class SQLiteAtomicTransactionExecutorTest {
                 @Override public void bindLong(int p, long v) {}
                 @Override public void bindDouble(int p, double v) {}
                 @Override public void bindText(int p, String v) {}
+                @Override public int getParameterCount() { return sql.contains("?") ? 1 : 0; }
                 @Override public boolean step() {
                     if ("BEGIN IMMEDIATE".equals(sql)) { autoCommit = false; return false; }
                     if ("ROLLBACK".equals(sql)) {
@@ -108,6 +109,24 @@ public final class SQLiteAtomicTransactionExecutorTest {
         assert validation.failedPhase == SQLiteAtomicTransactionExecutor.Phase.VALIDATION;
         assert invalid.businessStatements == 0;
 
-        System.out.println("7 Java executor smoke tests passed");
+        FakeConnection missingBind = new FakeConnection();
+        SQLiteAtomicTransactionExecutor.Result bindValidation = executor.execute(missingBind,
+                Collections.singletonList(new SQLiteAtomicTransactionExecutor.SqlStatement(
+                        "INSERT INTO t(v) VALUES (?)", Collections.<Object>emptyList(),
+                        SQLiteAtomicTransactionExecutor.Expectation.ANY)));
+        assert bindValidation.outcome == SQLiteAtomicTransactionExecutor.Outcome.NOT_COMMITTED;
+        assert bindValidation.failedPhase == SQLiteAtomicTransactionExecutor.Phase.VALIDATION;
+        assert missingBind.businessStatements == 0;
+
+        AtomicTransactionRegistry registry = new AtomicTransactionRegistry();
+        assert registry.register("registry-test");
+        assert "pending".equals(registry.status("registry-test").state);
+        assert !registry.register("registry-test");
+        registry.complete("registry-test", executor.execute(new FakeConnection(), Collections.singletonList(insert())));
+        assert "terminal".equals(registry.status("registry-test").state);
+        registry.acknowledge("registry-test");
+        assert "unknown-request".equals(registry.status("registry-test").state);
+
+        System.out.println("9 Java executor/registry smoke tests passed");
     }
 }
