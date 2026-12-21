@@ -27,7 +27,7 @@ jobs:
         working-directory: experiments/sqlite-transaction-driver-spike/android-native
         run: |
           mkdir -p out
-          javac -d out SQLiteAtomicTransactionExecutor.java SQLiteAtomicTransactionExecutorTest.java
+          javac -d out SQLiteAtomicTransactionExecutor.java AtomicTransactionRegistry.java SQLiteAtomicTransactionExecutorTest.java
           java -ea -cp out spike.sqlite.SQLiteAtomicTransactionExecutorTest
 
   android-native-driver-build:
