@@ -1,84 +1,125 @@
-# Isolated patch proposal for Stage 5.6C.19B.3A
+# Patch sketch for Stage 5.6C.19B.3A. Apply to the two upstream source repositories
+# identified in Stage5_6C_19B_3_AndroidNativeAudit.md, then regenerate/build both artifacts.
 #
-# This patch spans two upstream projects:
-#   liteglue/Android-sqlite-native-driver
-#   liteglue/Android-sqlite-connector
-# It is intentionally not applied to production or to the upstream projects here.
-#
-# --- Android-sqlite-native-driver ---
+# --- liteglue/Android-sqlite-native-driver ---
 diff --git a/native/sqlc.h b/native/sqlc.h
 --- a/native/sqlc.h
 +++ b/native/sqlc.h
-@@
+@@ -2 +2 @@
 -#define SQLC_API_VERSION 1
 +#define SQLC_API_VERSION 2
-@@
+@@ -64,2 +64,4 @@
  sqlc_long_t sqlc_db_last_insert_rowid(sqlc_handle_t db);
  int sqlc_db_total_changes(sqlc_handle_t db);
 +int sqlc_db_get_autocommit(sqlc_handle_t db);
-int sqlc_db_changes(sqlc_handle_t db);
++int sqlc_db_changes(sqlc_handle_t db);
 diff --git a/native/sqlc.c b/native/sqlc.c
 --- a/native/sqlc.c
 +++ b/native/sqlc.c
-@@
+@@ -97,6 +97,18 @@
  int sqlc_db_total_changes(sqlc_handle_t db)
  {
    sqlite3 *mydb = HANDLE_TO_VP(db);
  
    return sqlite3_total_changes(mydb);
  }
-+
+ 
 +int sqlc_db_get_autocommit(sqlc_handle_t db)
 +{
 +  sqlite3 *mydb = HANDLE_TO_VP(db);
-+
 +  return sqlite3_get_autocommit(mydb);
 +}
++
++int sqlc_db_changes(sqlc_handle_t db)
++{
++  sqlite3 *mydb = HANDLE_TO_VP(db);
++  return sqlite3_changes(mydb);
++}
++
+ int sqlc_db_errcode(sqlc_handle_t db)
+ {
+   sqlite3 *mydb = HANDLE_TO_VP(db);
+diff --git a/java/io/liteglue/SQLiteNative.java b/java/io/liteglue/SQLiteNative.java
+--- a/java/io/liteglue/SQLiteNative.java
++++ b/java/io/liteglue/SQLiteNative.java
+@@ -12 +12 @@
+-  public static final int SQLC_API_VERSION = 1;
++  public static final int SQLC_API_VERSION = 2;
+@@ -66,2 +66,6 @@
+   public static native int sqlc_db_total_changes(long db);
++  public static native int sqlc_db_get_autocommit(long db);
++  public static native int sqlc_db_changes(long db);
+ 
+   /** Interface to C language function: <br> <code> const char *  sqlc_errstr_native(int errcode); </code>    */
+   public static native String sqlc_errstr_native(int errcode);
 #
-# Run the upstream Makefile's make regen target to regenerate
-# java/io/liteglue/SQLiteNative.java from native/sqlc.h. Confirm:
-#   SQLC_API_VERSION == 2
-#   native int sqlc_db_get_autocommit(long db)
-# Then run make ndkbuild to rebuild all .so libraries.
+# The native driver's Makefile has a GlueGen regen target. Prefer regenerating
+# SQLiteNative.java from the changed C header, then verify the generated diff.
 #
-# --- Android-sqlite-connector ---
+# --- liteglue/Android-sqlite-connector ---
+diff --git a/src/io/liteglue/SQLiteNative.java b/src/io/liteglue/SQLiteNative.java
+--- a/src/io/liteglue/SQLiteNative.java
++++ b/src/io/liteglue/SQLiteNative.java
+@@ -12 +12 @@
+-  public static final int SQLC_API_VERSION = 1;
++  public static final int SQLC_API_VERSION = 2;
+@@ -66,2 +66,6 @@
+   public static native int sqlc_db_total_changes(long db);
++  public static native int sqlc_db_get_autocommit(long db);
++  public static native int sqlc_db_changes(long db);
+ 
+   /** Interface to C language function: <br> <code> const char *  sqlc_errstr_native(int errcode); </code>    */
+   public static native String sqlc_errstr_native(int errcode);
 diff --git a/src/io/liteglue/SQLDatabaseHandle.java b/src/io/liteglue/SQLDatabaseHandle.java
 --- a/src/io/liteglue/SQLDatabaseHandle.java
 +++ b/src/io/liteglue/SQLDatabaseHandle.java
-@@
+@@ -10,1 +10,3 @@
    public int getTotalChanges();
 +  public int getAutoCommit();
-  public int getChanges();
++  public int getChanges();
 diff --git a/src/io/liteglue/SQLGDatabaseHandle.java b/src/io/liteglue/SQLGDatabaseHandle.java
 --- a/src/io/liteglue/SQLGDatabaseHandle.java
 +++ b/src/io/liteglue/SQLGDatabaseHandle.java
-@@
+@@ -59,6 +59,18 @@
    public int getTotalChanges() {
-@@
+     /* check state (should be checked by caller): */
+     if (dbhandle == 0) return -1; /* illegit value */
+ 
      return SQLiteNative.sqlc_db_total_changes(dbhandle);
    }
-+
+ 
 +  @Override
 +  public int getAutoCommit() {
 +    if (dbhandle == 0) return -1;
 +    return SQLiteNative.sqlc_db_get_autocommit(dbhandle);
 +  }
++
++  @Override
++  public int getChanges() {
++    if (dbhandle == 0) return -1;
++    return SQLiteNative.sqlc_db_changes(dbhandle);
++  }
++
+   @Override
+   public String getLastErrorMessage() {
 diff --git a/src/io/liteglue/SQLiteConnection.java b/src/io/liteglue/SQLiteConnection.java
 --- a/src/io/liteglue/SQLiteConnection.java
 +++ b/src/io/liteglue/SQLiteConnection.java
-@@
+@@ -8,1 +8,3 @@
    public int getTotalChanges() throws java.sql.SQLException;
 +  public boolean getAutoCommit() throws java.sql.SQLException;
-  public int getChanges() throws java.sql.SQLException;
++  public int getChanges() throws java.sql.SQLException;
 diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteGlueConnection.java
 --- a/src/io/liteglue/SQLiteGlueConnection.java
 +++ b/src/io/liteglue/SQLiteGlueConnection.java
-@@
+@@ -61,6 +61,26 @@
    public int getTotalChanges() throws java.sql.SQLException {
-@@
+     /* check state: */
+     if (db == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
+ 
      return db.getTotalChanges();
    }
-+
+ 
 +  @Override
 +  public boolean getAutoCommit() throws java.sql.SQLException {
 +    if (db == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
@@ -89,11 +130,17 @@ diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteG
 +    }
 +    return value != 0;
 +  }
-#
-# Rebuild sqlite-connector.jar after the native driver Java interface has been
-# regenerated. The package's platforms/android-native/libs copies must contain
-# the matching connector JAR and sqlc-native-driver .so files.
-#
-# API note: sqlite3_get_autocommit() returns 1 in autocommit mode and 0 while
-# a transaction is active. The wrapper throws if the connection handle is
-# invalid; it must never silently return true for an invalid handle.
++
++  @Override
++  public int getChanges() throws java.sql.SQLException {
++    if (db == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
++    int value = db.getChanges();
++    if (value < 0) {
++      throw new java.sql.SQLException("sqlite3_changes failure: " + db.getLastErrorMessage(),
++          "failure", SQLCode.MISUSE);
++    }
++    return value;
++  }
++
+   // XXX TODO make this reusable:
+   private class SQLGStatement implements SQLiteStatement {
