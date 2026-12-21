@@ -1,36 +1,66 @@
 # Stage 5.6C.19B.3C — Android Application Integration Build
 
-**Status:** native package integration is confirmed through autolinking; the first Gradle invocation failed before Gradle started. A corrected workflow is queued for rerun.
+**Result:** full Android debug build passed with the isolated NDK SQLite package selected.  
+**GitHub Actions run:** 50828840127.  
+**APK artifact ID:** 17450845569.  
+**APK artifact:** https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50828840127/artifacts/17450845569  
+**Production integration:** none; package selection and binary replacement occurred only in the workflow runner's temporary node_modules tree.
 
-## 1. Run 50827977149
+## 1. Verified build chain
 
-Successful steps:
+The workflow completed all steps successfully:
 
-- native driver/connector build from pinned upstream sources;
-- generated JNI API and connector JAR;
-- Node/SQLite harness: 14/14 passed;
-- Java executor state-machine tests: 7/7 passed;
-- npm ci completed;
-- rebuilt JAR and native libraries copied into node_modules/react-native-sqlite-storage/platforms/android-native/libs;
-- React Native CLI config resolved the package Android sourceDir to platforms/android-native.
+1. Built the pinned Android-sqlite-native-driver source with NDK r25.2.9519653.
+2. Regenerated the JNI/Java API and rebuilt sqlite-connector.jar.
+3. Compiled the Java atomic executor and LiteGlue adapter against that JAR.
+4. Passed all 14 Node/SQLite harness tests.
+5. Passed all 7 Java executor smoke tests.
+6. Ran npm ci using Node 22.16.0.
+7. Replaced only the workflow runner's node_modules/react-native-sqlite-storage/platforms/android-native/libs contents with the newly built connector JAR and native libraries.
+8. Temporarily changed the package's node_modules react-native.config.js sourceDir from platforms/android to platforms/android-native.
+9. Ran npx react-native config and confirmed the NDK variant sourceDir was selected.
+10. Ran :app:assembleDebug successfully.
+11. Verified the packaged APK contains libsqlc-native-driver.so for both supported ABIs.
+12. Uploaded the APK and native driver build artifacts.
 
-The app integration step failed immediately with exit code 126 because the repository's gradlew file did not have the executable bit on the Linux runner. The error was Permission denied; Gradle itself did not start, so this is not an Android source/build failure.
+Gradle result: **BUILD SUCCESSFUL**, 137 actionable tasks.
 
-## 2. Workflow correction
+## 2. APK inspection
 
-The workflow now:
+The downloaded artifact ZIP contained app-debug.apk. The APK was inspected locally after download.
 
-- uses Node 22.16.0, matching the engine requirement of the locked @react-native-vector-icons/common package;
-- invokes the wrapper as bash ./gradlew :app:assembleDebug --no-daemon, avoiding dependence on the executable bit;
-- checks that the final APK contains libsqlc-native-driver.so for arm64-v8a and armeabi-v7a;
-- uploads the isolated APK as a separate artifact.
+- APK size: 125,987,156 bytes.
+- SHA-256: b92889c15ee1c6da7237bbd7f3284b28b6762f95612748931fb01cd6b61efe0e
 
-The next run will determine whether the NDK package variant compiles as part of the full SpeechTrainerAI application.
+Native libraries inside APK:
 
-## 3. Dependency audit observation
+| APK entry | Size |
+|---|---:|
+| lib/arm64-v8a/libsqlc-native-driver.so | 989,360 bytes |
+| lib/armeabi-v7a/libsqlc-native-driver.so | 476,904 bytes |
 
-npm ci reported 66 dependency advisories in the current lockfile (1 low, 48 moderate, 14 high, 3 critical). No npm audit fix was applied; dependency upgrades are outside this SQLite driver experiment and could introduce unrelated changes.
+The exact rebuilt libraries from the NDK driver artifact were packaged into the application APK.
 
-## 4. Evidence boundary
+## 3. What this proves
 
-React Native autolinking selected the intended android-native source directory. The native library and connector JAR compiled successfully. Full app compilation and APK packaging remain pending until the corrected Gradle wrapper invocation completes.
+**Proven:**
+
+- The upstream NDK variant can be selected through React Native autolinking for this app's locked dependencies.
+- The rebuilt connector JAR and native libraries are compatible with the app's Gradle configuration.
+- The complete SpeechTrainerAI Android project assembles with the NDK SQLite variant.
+- Both native ABIs are packaged into the resulting APK.
+- The Java transaction executor compiles against the real rebuilt connector.
+
+**Not proven:**
+
+- The APK has not been installed or run on a physical Android device or emulator.
+- JNI library loading at runtime has not been exercised.
+- sqlite3_get_autocommit() behavior after real native COMMIT/ROLLBACK failures has not been fault-injected on Android.
+- The new executor is not yet wired into DBRunner/SQLitePlugin or the JavaScript txLocks queue. This build proves package integration only, not the atomic transaction API.
+- No production app source, package.json, lockfile, or autolinking configuration was changed.
+
+## 4. Build warnings
+
+The build completed with existing deprecation warnings from React Native dependencies and Gradle. The build also reports that deprecated Gradle features will be incompatible with Gradle 9.0. No warning prevented the APK from being assembled.
+
+The earlier npm ci run reported 66 dependency advisories (1 low, 48 moderate, 14 high, 3 critical). No dependency upgrade or audit fix was applied as part of this isolated experiment.
