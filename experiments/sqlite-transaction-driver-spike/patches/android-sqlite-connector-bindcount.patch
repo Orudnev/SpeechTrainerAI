@@ -35,7 +35,7 @@ diff --git a/src/io/liteglue/SQLGDatabaseHandle.java b/src/io/liteglue/SQLGDatab
 diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteGlueConnection.java
 --- a/src/io/liteglue/SQLiteGlueConnection.java
 +++ b/src/io/liteglue/SQLiteGlueConnection.java
-@@ -144,6 +144,16 @@
+@@ -144,6 +144,15 @@
      }
  
 +    @Override
