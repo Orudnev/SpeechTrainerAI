@@ -5,6 +5,7 @@ import {
   setAppSettingValue,
 } from "../db/settings";
 import type {SharedTaskSnapshot} from '../application/AppContext';
+import type {SessionRole} from '../speech/asr/types';
 import {
   initSpeechDb,
   seedSpeechDbIfEmpty,
@@ -131,17 +132,17 @@ export async function listc(predicate?:()=>boolean,snapshot: SharedTaskSnapshot 
   listimpl(predicate,false,snapshot);
 }
 
-export function fireSpeechResultEvent(recognizedText: string) {
-  const activeSession = AsrService.getActiveSessionIdentity("training");
+export function fireSpeechResultEvent(recognizedText: string, sessionRole: SessionRole = "training") {
+  const activeSession = AsrService.getActiveSessionIdentity(sessionRole);
   if (!activeSession) {
-    console.warn("Cannot fire synthetic SpeechResult: no active training session");
+    console.warn(`Cannot fire synthetic SpeechResult: no active ${sessionRole} session`);
     return;
   }
-  console.log("fireSpeechResultEvent");
+  console.log("fireSpeechResultEvent", {sessionRole, engineId: activeSession.engineId, sessionId: activeSession.sessionId});
   DeviceEventEmitter.emit("SpeechResult", JSON.stringify({
     engineId: activeSession.engineId,
     sessionId: activeSession.sessionId,
-    sessionRole: "training",
+    sessionRole: activeSession.sessionRole,
     type: "partial",
     text: recognizedText,
     isError: false,
