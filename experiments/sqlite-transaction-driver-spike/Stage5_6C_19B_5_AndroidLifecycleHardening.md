@@ -158,7 +158,7 @@ The API 34 emulator test loads the rebuilt JNI library through SQLiteConnector a
 - native single-statement preflight rejection;
 - sqlite3_close returning SQLITE_BUSY with an outstanding statement, followed by successful retry after statement finalization.
 
-The emulator step is part of the Android-only GitHub Actions workflow. Workflow run [50839428832](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50839428832) includes this runtime test and is pending completion. Earlier runs establish NDK build and APK assembly, but not yet emulator execution.
+The emulator step is part of the Android-only GitHub Actions workflow. The x86_64 NDK build completed successfully in run [50839276657](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50839276657); that run was still in the app-assembly step when checked. Run [50839428832](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50839428832) includes the additional SQLITE_BUSY close-retry test and is also in progress. Emulator execution has not yet been confirmed.
 
 ## Boundaries preserved
 
