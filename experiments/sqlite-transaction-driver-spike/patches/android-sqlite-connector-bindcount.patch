@@ -50,3 +50,4 @@ diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteG
      @Override
      public int getColumnCount() throws java.sql.SQLException {
        /* check state: */
+       if (sthandle == null) throw new java.sql.SQLException("already disposed", "failed", SQLCode.MISUSE);
