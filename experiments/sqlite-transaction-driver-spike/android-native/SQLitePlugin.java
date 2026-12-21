@@ -1079,7 +1079,7 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
             if (ndkDatabase.mydb == null) {
                 this.quarantined = true;
                 atomicTransactionRegistry.reject(request.requestToken);
-                dbq.cbc.error("NDK SQLite connection is already closed");
+                dbq.cbc.error("Database is quarantined: NDK SQLite connection is already closed");
                 return;
             }
 
