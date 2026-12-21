@@ -1,3 +1,52 @@
+function countBareQuestionPlaceholders(sql) {
+  let state = 'normal';
+  let count = 0;
+  let semicolonSeen = false;
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i], next = sql[i + 1];
+    if (state === 'single' || state === 'double' || state === 'backtick' || state === 'bracket') {
+      const close = state === 'single' ? "'" : state === 'double' ? '"' : state === 'backtick' ? '`' : ']';
+      if (c === close) {
+        if (next === close && state !== 'bracket') i++;
+        else state = 'normal';
+      }
+      continue;
+    }
+    if (state === 'line-comment') {
+      if (c === '\\n' || c === '\\r') state = 'normal';
+      continue;
+    }
+    if (state === 'block-comment') {
+      if (c === '*' && next === '/') { state = 'normal'; i++; }
+      continue;
+    }
+
+    if (semicolonSeen) {
+      if (/\\s/.test(c)) continue;
+      if (c === '-' && next === '-') { state = 'line-comment'; i++; continue; }
+      if (c === '/' && next === '*') { state = 'block-comment'; i++; continue; }
+      throw new TypeError('multiple SQL statements are not allowed in one transaction item');
+    }
+
+    if (c === "'" ) { state = 'single'; continue; }
+    if (c === '"') { state = 'double'; continue; }
+    if (c === '`') { state = 'backtick'; continue; }
+    if (c === '[') { state = 'bracket'; continue; }
+    if (c === '-' && next === '-') { state = 'line-comment'; i++; continue; }
+    if (c === '/' && next === '*') { state = 'block-comment'; i++; continue; }
+    if (c === ';') { semicolonSeen = true; continue; }
+    if (c === '?') {
+      if (next && /[0-9]/.test(next)) throw new TypeError('numbered SQLite placeholders are not supported by this harness');
+      count++;
+      continue;
+    }
+    if ((c === ':' || c === '@' || c === '$') && next && /[A-Za-z0-9_]/.test(next)) {
+      throw new TypeError('named SQLite placeholders are not supported by this harness');
+    }
+  }
+  return count;
+}
+
 export function validateRequest(request) {
   if (!request || typeof request !== 'object') throw new TypeError('request must be an object');
   if (typeof request.requestToken !== 'string' || !request.requestToken) throw new TypeError('requestToken is required');
@@ -5,9 +54,14 @@ export function validateRequest(request) {
   const statements = request.statements.map((s, i) => {
     if (!s || typeof s.sql !== 'string' || !s.sql.trim()) throw new TypeError(`statement[${i}].sql is required`);
     if (s.params !== undefined && !Array.isArray(s.params)) throw new TypeError(`statement[${i}].params must be an array`);
+    const expectedParams = countBareQuestionPlaceholders(s.sql);
+    const params = [...(s.params ?? [])];
+    if (params.length !== expectedParams) {
+      throw new TypeError(`statement[${i}] bind parameter count mismatch: expected ${expectedParams}, received ${params.length}`);
+    }
     const kind = s.expectation?.kind ?? 'any';
     if (!['any', 'exactly-one-row', 'at-least-one-row'].includes(kind)) throw new TypeError(`statement[${i}] has invalid expectation`);
-    return Object.freeze({sql:s.sql, params:Object.freeze([...(s.params ?? [])]), expectation:Object.freeze({kind})});
+    return Object.freeze({sql:s.sql, params:Object.freeze(params), expectation:Object.freeze({kind})});
   });
   return Object.freeze({requestToken:request.requestToken, statements:Object.freeze(statements)});
 }
@@ -17,6 +71,13 @@ const active = c => { try { return c.isTransaction === true; } catch { return nu
 export function executeTransaction(connection, rawRequest) {
   const request = validateRequest(rawRequest);
   const results = [];
+  let preparedStatements;
+  try {
+    preparedStatements = request.statements.map(statement => connection.prepare(statement.sql));
+  } catch (cause) {
+    return terminal(request,'not-committed','reusable',{failedPhase:'validation',cause,rollback:'not-needed',statements:results});
+  }
+
   try { connection.begin(); }
   catch (cause) {
     const state = active(connection);
@@ -33,7 +94,7 @@ export function executeTransaction(connection, rawRequest) {
 
   try {
     for (let i=0;i<request.statements.length;i++) {
-      const s=request.statements[i], result=connection.execute(s.sql,s.params);
+      const s=request.statements[i], result=connection.executePrepared(preparedStatements[i],s.params);
       results.push(Object.freeze({index:i,changes:result?.changes ?? null}));
       const n=result?.changes, kind=s.expectation.kind;
       const ok=kind==='any'||(kind==='exactly-one-row'&&n===1)||(kind==='at-least-one-row'&&typeof n==='number'&&n>=1);
