@@ -16,6 +16,7 @@ diff --git a/native/sqlc.h b/native/sqlc.h
  sqlc_long_t sqlc_db_last_insert_rowid(sqlc_handle_t db);
  int sqlc_db_total_changes(sqlc_handle_t db);
 +int sqlc_db_get_autocommit(sqlc_handle_t db);
+int sqlc_db_changes(sqlc_handle_t db);
 diff --git a/native/sqlc.c b/native/sqlc.c
 --- a/native/sqlc.c
 +++ b/native/sqlc.c
@@ -47,6 +48,7 @@ diff --git a/src/io/liteglue/SQLDatabaseHandle.java b/src/io/liteglue/SQLDatabas
 @@
    public int getTotalChanges();
 +  public int getAutoCommit();
+  public int getChanges();
 diff --git a/src/io/liteglue/SQLGDatabaseHandle.java b/src/io/liteglue/SQLGDatabaseHandle.java
 --- a/src/io/liteglue/SQLGDatabaseHandle.java
 +++ b/src/io/liteglue/SQLGDatabaseHandle.java
@@ -67,6 +69,7 @@ diff --git a/src/io/liteglue/SQLiteConnection.java b/src/io/liteglue/SQLiteConne
 @@
    public int getTotalChanges() throws java.sql.SQLException;
 +  public boolean getAutoCommit() throws java.sql.SQLException;
+  public int getChanges() throws java.sql.SQLException;
 diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteGlueConnection.java
 --- a/src/io/liteglue/SQLiteGlueConnection.java
 +++ b/src/io/liteglue/SQLiteGlueConnection.java
