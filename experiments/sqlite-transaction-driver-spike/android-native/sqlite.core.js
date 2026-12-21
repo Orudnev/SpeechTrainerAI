@@ -14,7 +14,7 @@
  */
 
 var NativeModules = require("react-native").NativeModules;
-var DB_STATE_INIT, DB_STATE_OPEN, DB_STATE_QUARANTINED, READ_ONLY_REGEX, SQLiteFactory, SQLitePlugin, SQLitePluginTransaction, SQLitePluginAtomicTransaction, argsArray, dblocations, newSQLError, txLocks, atomicRequestSequence;
+var DB_STATE_INIT, DB_STATE_OPEN, DB_STATE_CLOSING, DB_STATE_QUARANTINED, READ_ONLY_REGEX, SQLiteFactory, SQLitePlugin, SQLitePluginTransaction, SQLitePluginAtomicTransaction, argsArray, dblocations, newSQLError, txLocks, atomicRequestSequence;
 
 var plugin = {};
 
@@ -23,6 +23,8 @@ READ_ONLY_REGEX = /^(\s|;)*(?:alter|create|delete|drop|insert|reindex|replace|up
 DB_STATE_INIT = "INIT";
 
 DB_STATE_OPEN = "OPEN";
+
+DB_STATE_CLOSING = "CLOSING";
 
 DB_STATE_QUARANTINED = "QUARANTINED";
 
@@ -136,6 +138,10 @@ SQLitePlugin.prototype.databaseFeatures = {
 SQLitePlugin.prototype.openDBs = {};
 
 SQLitePlugin.prototype.addTransaction = function(t) {
+  if (this.openDBs[this.dbname] === DB_STATE_CLOSING) {
+    t.abortFromQ(newSQLError("database is closing"));
+    return;
+  }
   if (this.openDBs[this.dbname] === DB_STATE_QUARANTINED) {
     t.abortFromQ(newSQLError("database is quarantined"));
     return;
@@ -364,12 +370,18 @@ SQLitePlugin.prototype.open = function(success, error) {
 
 SQLitePlugin.prototype.close = function(success, error) {
   if (this.dbname in this.openDBs) {
-    if (txLocks[this.dbname] && txLocks[this.dbname].inProgress) {
-      plugin.log("cannot close: transaction is in progress");
-      error(newSQLError("database cannot be closed while a transaction is in progress"));
+    if (this.openDBs[this.dbname] === DB_STATE_CLOSING) {
+      if (error) error(newSQLError("database close is already in progress"));
+      return;
+    }
+    if (txLocks[this.dbname] &&
+        (txLocks[this.dbname].inProgress || txLocks[this.dbname].queue.length > 0)) {
+      plugin.log("cannot close: transaction is in progress or pending");
+      if (error) error(newSQLError("database cannot be closed while transactions are active or pending"));
       return;
     }
     plugin.log("CLOSE database: " + this.dbname);
+    this.openDBs[this.dbname] = DB_STATE_CLOSING;
     if (txLocks[this.dbname]) {
       plugin.log("closing db with transaction queue length: " + txLocks[this.dbname].queue.length);
     } else {
