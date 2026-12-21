@@ -137,6 +137,8 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 600
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -no-metrics
+          # Start ADB before launching the emulator. The failed run showed that
+          # the emulator started before the first ADB client brought up its daemon.
+          pre-emulator-launch-script: adb start-server
           script: |
             bash ./android/gradlew -p experiments/sqlite-transaction-driver-spike/android-runtime-smoke :app:connectedDebugAndroidTest --no-daemon
-
