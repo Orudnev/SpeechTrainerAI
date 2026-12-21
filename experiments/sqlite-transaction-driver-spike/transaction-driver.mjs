@@ -13,7 +13,7 @@ function countBareQuestionPlaceholders(sql) {
       continue;
     }
     if (state === 'line-comment') {
-      if (c === '\\n' || c === '\\r') state = 'normal';
+      if (c === '\n' || c === '\r') state = 'normal';
       continue;
     }
     if (state === 'block-comment') {
@@ -22,7 +22,7 @@ function countBareQuestionPlaceholders(sql) {
     }
 
     if (semicolonSeen) {
-      if (/\\s/.test(c)) continue;
+      if (/\s/.test(c)) continue;
       if (c === '-' && next === '-') { state = 'line-comment'; i++; continue; }
       if (c === '/' && next === '*') { state = 'block-comment'; i++; continue; }
       throw new TypeError('multiple SQL statements are not allowed in one transaction item');
