@@ -175,7 +175,7 @@ test('native quarantine admission error quarantines JS state and aborts queued w
   const native = {
     open(_args, success) { success('opened'); },
     executeAtomicTransaction(_args, _success, error) {
-      error(null, 'Database is quarantined; close it before reuse');
+      error('Database is quarantined; close it before reuse');
     }
   };
   const sqlite = loadSqliteCore(native);
