@@ -25,7 +25,7 @@ The harness uses Node's built-in node:sqlite and a real in-memory SQLite databas
 
 The isolated Java executor and its fake-connection smoke test were compiled with javac and executed locally:
 
-- 8 smoke assertions passed;
+- 7 smoke tests passed;
 - adapter compilation also passed against minimal stubs matching the patched io.liteglue API.
 
 The Java tests cover commit success, COMMIT failure before effect followed by rollback, COMMIT acknowledgement loss after effect, statement failure, automatic rollback, rollback failure/quarantine, and preflight rejection of transaction-control SQL.
