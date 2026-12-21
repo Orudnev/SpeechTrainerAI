@@ -28,9 +28,10 @@ grep -Fqx '#define SQLC_API_VERSION 3' "$DRIVER/native/sqlc.h"
 git -C "$DRIVER" apply --check "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-native-driver.patch"
 git -C "$DRIVER" apply "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-native-driver.patch"
 
-# NDK r17+ removed the legacy armeabi ABI. Build only the application's two
-# required Android ABIs instead of the upstream historical default list.
-sed -i 's/^APP_ABI :=.*/APP_ABI := armeabi-v7a arm64-v8a/' "$DRIVER/jni/Application.mk"
+# NDK r17+ removed the legacy armeabi ABI. Include the app's two device ABIs
+# plus x86_64 for an isolated Android-emulator runtime smoke test.
+DRIVER_ABIS="${SQLITE_DRIVER_ABIS:-armeabi-v7a arm64-v8a x86_64}"
+sed -i "s/^APP_ABI :=.*/APP_ABI := $DRIVER_ABIS/" "$DRIVER/jni/Application.mk"
 
 (
   cd "$DRIVER"
@@ -67,8 +68,9 @@ javac -cp "$CONNECTOR/sqlite-connector.jar" -d "$WORK/java-out" \
 java -ea -cp "$WORK/java-out:$CONNECTOR/sqlite-connector.jar" spike.sqlite.SQLiteAtomicTransactionExecutorTest
 
 javap -classpath "$CONNECTOR/sqlite-connector.jar" io.liteglue.SQLiteConnection | grep -E "getAutoCommit|getChanges|getBindParameterCount"
-test -f "$DRIVER/lib/armeabi-v7a/libsqlc-native-driver.so"
-test -f "$DRIVER/lib/arm64-v8a/libsqlc-native-driver.so"
+for abi in $DRIVER_ABIS; do
+  test -f "$DRIVER/lib/$abi/libsqlc-native-driver.so"
+done
 
 cp "$CONNECTOR/sqlite-connector.jar" "$OUT/"
 cp "$DRIVER/sqlite-native-driver-libs.zip" "$OUT/"
@@ -81,7 +83,7 @@ Driver source: $DRIVER_COMMIT
 Connector source: $CONNECTOR_COMMIT
 SQLite amalgamation version: 3.20.1 (upstream driver baseline)
 NDK: $ANDROID_NDK_HOME
-ABIs: armeabi-v7a, arm64-v8a
+ABIs: $DRIVER_ABIS
 Patch API version: 3
 INFO
 
