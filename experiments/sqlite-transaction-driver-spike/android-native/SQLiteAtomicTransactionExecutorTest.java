@@ -90,7 +90,8 @@ public final class SQLiteAtomicTransactionExecutorTest {
         autoRolledBack.autoRollbackStatement = true;
         SQLiteAtomicTransactionExecutor.Result autoRollback = executor.execute(autoRolledBack, Collections.singletonList(insert()));
         assert autoRollback.outcome == SQLiteAtomicTransactionExecutor.Outcome.NOT_COMMITTED;
-        assert autoRollback.connection == SQLiteAtomicTransactionExecutor.ConnectionState.REUSABLE;
+        assert autoRollback.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED;
+        assert autoRolledBack.disposed;
 
         FakeConnection rollbackError = new FakeConnection();
         rollbackError.failStatement = true;
