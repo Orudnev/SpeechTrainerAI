@@ -136,7 +136,7 @@ The current io.liteglue prepareStatement() wrapper calls sqlite3_prepare_v2() wi
 
 **Prototype the NDK path first**, because it can expose the actual SQLite autocommit state with a small JNI API extension. Keep the framework path as a documented fallback only for conservative unknown + quarantine; do not claim that SQLiteDatabase.inTransaction() is a substitute for sqlite3_get_autocommit().
 
-The next implementation increment is 19B.3A: add the isolated autocommit JNI extension and a Java transaction executor around the existing io.liteglue connection. Do not modify production dependencies, autolinking, or application persistence code.
+The Java executor and adapter are now present. The next increment is 19B.3B: apply the pinned native-driver and connector patches, regenerate the GlueGen Java/JNI interface, compile the native libraries for arm64-v8a and armeabi-v7a, rebuild sqlite-connector.jar, and compile the adapter against that real JAR. A reproducible GitHub Actions job and build script have been added. Do not modify production dependencies, autolinking, or application persistence code.
 
 ## 10. Evidence boundary
 
@@ -148,11 +148,14 @@ Verified by source inspection:
 - NDK connector's current public Java interface and C handle implementation;
 - native driver source reports SQLite 3.20.1;
 - Android framework transaction-stack ordering in AOSP source;
-- SQLite's documented sqlite3_get_autocommit() and sqlite3_close() semantics.
+- SQLite's documented sqlite3_get_autocommit(), sqlite3_changes(), and sqlite3_close() semantics;
+- isolated Java executor smoke tests pass in GitHub Actions;
+- pinned-source build script and patch-application checks are prepared.
 
 Not verified:
 
-- building the forked native driver/JAR;
+- successful execution of the corrected NDK build job and its patch application;
+- loading the rebuilt native libraries in an Android process;
 - installing or running the NDK variant in the application;
 - behavior on Android API 23 through the current device API levels;
 - actual injected IOERR/FULL/BUSY failures on a device;
