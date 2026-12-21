@@ -41,6 +41,15 @@ public final class AtomicTransactionRegistry {
         entry.result = result;
     }
 
+    /** Complete only a still-pending request; never overwrite a terminal result. */
+    public synchronized boolean completeIfPending(String requestToken,
+            SQLiteAtomicTransactionExecutor.Result result) {
+        Entry entry = entries.get(requestToken);
+        if (entry == null || entry.result != null || result == null) return false;
+        entry.result = result;
+        return true;
+    }
+
     /** Remove a request only when native admission failed before SQL execution. */
     public synchronized void reject(String requestToken) {
         Entry entry = entries.get(requestToken);
