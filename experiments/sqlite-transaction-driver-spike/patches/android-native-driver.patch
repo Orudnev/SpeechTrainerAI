@@ -18,7 +18,7 @@ diff --git a/native/sqlc.h b/native/sqlc.h
 diff --git a/native/sqlc.c b/native/sqlc.c
 --- a/native/sqlc.c
 +++ b/native/sqlc.c
-@@ -97,10 +97,22 @@
+@@ -97,9 +97,21 @@
  int sqlc_db_total_changes(sqlc_handle_t db)
  {
    sqlite3 *mydb = HANDLE_TO_VP(db);
