@@ -22,8 +22,8 @@ git -C "$DRIVER" checkout "$DRIVER_COMMIT"
 git -C "$DRIVER" submodule update --init --recursive
 
 grep -Fqx '#define SQLC_API_VERSION 1' "$DRIVER/native/sqlc.h"
-sed -i 's/#define SQLC_API_VERSION 1/#define SQLC_API_VERSION 2/' "$DRIVER/native/sqlc.h"
-grep -Fqx '#define SQLC_API_VERSION 2' "$DRIVER/native/sqlc.h"
+sed -i 's/#define SQLC_API_VERSION 1/#define SQLC_API_VERSION 3/' "$DRIVER/native/sqlc.h"
+grep -Fqx '#define SQLC_API_VERSION 3' "$DRIVER/native/sqlc.h"
 
 git -C "$DRIVER" apply --check "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-native-driver.patch"
 git -C "$DRIVER" apply "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-native-driver.patch"
@@ -46,6 +46,8 @@ cp "$DRIVER/java/io/liteglue/SQLiteNative.java" "$CONNECTOR/src/io/liteglue/SQLi
 
 git -C "$CONNECTOR" apply --check "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-sqlite-connector.patch"
 git -C "$CONNECTOR" apply "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-sqlite-connector.patch"
+git -C "$CONNECTOR" apply --check "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-sqlite-connector-bindcount.patch"
+git -C "$CONNECTOR" apply "$ROOT/experiments/sqlite-transaction-driver-spike/patches/android-sqlite-connector-bindcount.patch"
 
 # The upstream connector Makefile targets Java 6, which current JDKs no longer
 # accept. The source is Java-6-compatible; compile it as Java 8 for this build.
@@ -64,7 +66,7 @@ javac -cp "$CONNECTOR/sqlite-connector.jar" -d "$WORK/java-out" \
   "$ROOT/experiments/sqlite-transaction-driver-spike/android-native/SQLiteAtomicTransactionExecutorTest.java"
 java -ea -cp "$WORK/java-out:$CONNECTOR/sqlite-connector.jar" spike.sqlite.SQLiteAtomicTransactionExecutorTest
 
-javap -classpath "$CONNECTOR/sqlite-connector.jar" io.liteglue.SQLiteConnection | grep -E "getAutoCommit|getChanges"
+javap -classpath "$CONNECTOR/sqlite-connector.jar" io.liteglue.SQLiteConnection | grep -E "getAutoCommit|getChanges|getBindParameterCount"
 test -f "$DRIVER/lib/armeabi-v7a/libsqlc-native-driver.so"
 test -f "$DRIVER/lib/arm64-v8a/libsqlc-native-driver.so"
 
@@ -80,7 +82,7 @@ Connector source: $CONNECTOR_COMMIT
 SQLite amalgamation version: 3.20.1 (upstream driver baseline)
 NDK: $ANDROID_NDK_HOME
 ABIs: armeabi-v7a, arm64-v8a
-Patch API version: 2
+Patch API version: 3
 INFO
 
 echo "Android native driver and connector build completed."
