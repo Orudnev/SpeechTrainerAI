@@ -171,3 +171,23 @@ The emulator step is part of the Android-only GitHub Actions workflow. The x86_6
 
 
 The subsequent workflow for the pending-open close guard is [50838185668](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50838185668). Its result is pending.
+
+## CI emulator boot failure and runner stabilization (2026-12-21)
+
+Workflow run [50839428832](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50839428832) completed the following successfully:
+- Node transaction harness: 26 passed, 0 failed.
+- Java executor/registry smoke tests: 11 passed.
+- NDK native driver build, including x86_64.
+- SpeechTrainerAI Android debug APK assembly against the isolated native driver.
+- APK inspection confirmed both `arm64-v8a` and `armeabi-v7a` native libraries.
+
+The emulator instrumentation step did **not** execute. The runner repeatedly reported `adb: device 'emulator-5554' not found` and finally `Timeout waiting for emulator to boot`. The emulator process was started with software rendering and hardware acceleration disabled; no instrumentation test result was produced. This is an infrastructure/startup failure, not a SQLite assertion failure.
+
+CI-only adjustment committed as [1619690](https://github.com/Orudnev/SpeechTrainerAI/commit/161969023dd2570689b83e26800418e2fe921b71):
+- Pin both jobs to `ubuntu-24.04` instead of `ubuntu-latest`.
+- Increase emulator boot timeout to 900 seconds.
+- Enable emulator verbose and guest-kernel output to make a repeat failure diagnosable.
+- Keep API 34, Google APIs, x86_64, Pixel 2, and software rendering.
+- No SQLite source, test assertions, application production code, dependencies, schema, or ADR changed.
+
+Validation of the runner adjustment is in workflow run [50847416341](https://github.com/Orudnev/SpeechTrainerAI/actions/runs/50847416341). The transaction-harness job has passed; the Android native-driver job is still in progress at the time of this update. Emulator runtime remains unverified until that job reaches and completes its instrumentation step.
