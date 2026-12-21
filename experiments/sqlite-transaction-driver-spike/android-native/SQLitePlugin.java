@@ -1038,8 +1038,14 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
                 // connection still available for another queued operation.
                 result = executor.failClosed(adapter, unexpected);
             }
+            if (result.outcome == SQLiteAtomicTransactionExecutor.Outcome.UNKNOWN &&
+                    result.connection == SQLiteAtomicTransactionExecutor.ConnectionState.REUSABLE) {
+                result = executor.failClosed(adapter,
+                        new IllegalStateException("unknown transaction outcome cannot reuse the connection"));
+            }
 
-            if (result.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED) {
+            if (result.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED ||
+                    result.outcome == SQLiteAtomicTransactionExecutor.Outcome.UNKNOWN) {
                 this.quarantined = true;
                 // The executor disposes the native handle on quarantine. Preserve the
                 // reference if cleanup itself failed so closeDatabaseNow can retry.
