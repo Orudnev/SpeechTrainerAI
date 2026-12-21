@@ -12,7 +12,7 @@ import java.util.Locale;
 public final class SQLiteAtomicTransactionExecutor {
     public enum Outcome { COMMITTED, NOT_COMMITTED, UNKNOWN }
     public enum ConnectionState { REUSABLE, QUARANTINED }
-    public enum Phase { VALIDATION, BEGIN, STATEMENT, POSTCONDITION, COMMIT }
+    public enum Phase { VALIDATION, BEGIN, STATEMENT, POSTCONDITION, COMMIT, UNEXPECTED }
     public enum Expectation { ANY, EXACTLY_ONE_CHANGE, AT_LEAST_ONE_CHANGE }
 
     public interface NativeConnection {
@@ -68,6 +68,12 @@ public final class SQLiteAtomicTransactionExecutor {
 
     private static final class StatementCloseException extends Exception {
         StatementCloseException(Throwable cause) { super("preflight statement finalization failed", cause); }
+    }
+
+    /** Fail closed if an unexpected Java-side exception escapes the state machine. */
+    public Result failClosed(NativeConnection connection, Throwable error) {
+        return quarantine(connection, Outcome.UNKNOWN, Phase.UNEXPECTED, error,
+                null, "not-confirmed", Collections.<Long>emptyList());
     }
 
     public Result execute(NativeConnection connection, List<SqlStatement> statements) {
