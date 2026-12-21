@@ -1,6 +1,6 @@
 # Stage 5.6C.19B.4 — iOS Native Driver Feasibility Audit
 
-**Status:** source-level audit complete; no Objective-C patch or Xcode build has been run.  
+**Status:** source-level audit complete; isolated Objective-C executor and macOS SQLite smoke tests added. No Xcode app build or iOS device test has been run.  
 **Application base:** c20f09b83b29de454f28521260919bb29af22383.  
 **Upstream package:** react-native-sqlite-storage 6.0.1, source commit b6aeac439b9d038bbb9d2e16812d512c38246775.  
 **Production changes:** none.
@@ -139,4 +139,4 @@ On a reusable terminal result, release inProgress and start the next task. On a 
 
 The iOS implementation still needs a source patch, JS txLocks integration, quarantine-aware open/execute/close behavior, and a macOS Xcode build. Source inspection alone is not runtime verification.
 
-No Objective-C or production source has been modified in this stage.
+An isolated helper has now been added under ios/SQLiteAtomicTransactionExecutor.{h,m}. It uses sqlite3_prepare_v2() with tail inspection to reject multi-statement payloads, preflights and binds all DML before BEGIN, executes the batch on the supplied handle, uses sqlite3_changes() for row-count expectations, and classifies rollback/COMMIT outcomes using sqlite3_get_autocommit(). A macos-latest CI job compiles this helper against Foundation + system SQLite and runs in-memory commit/rollback/postcondition/multi-statement smoke tests. This helper is not yet wired into upstream SQLite.m or JS txLocks, and its macOS smoke tests are not an iOS device test. No production source has been modified.
