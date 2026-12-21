@@ -1,0 +1,20 @@
+name: SQLite driver spike
+on:
+  push:
+    branches:
+      - experiment/stage-5-6c-19b-sqlite-driver-spike
+    paths:
+      - 'experiments/sqlite-transaction-driver-spike/**'
+      - '.github/workflows/sqlite-driver-spike.yml'
+  workflow_dispatch:
+jobs:
+  transaction-harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Run isolated SQLite transaction tests
+        working-directory: experiments/sqlite-transaction-driver-spike
+        run: npm test
