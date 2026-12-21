@@ -31,6 +31,7 @@ diff --git a/src/io/liteglue/SQLGDatabaseHandle.java b/src/io/liteglue/SQLGDatab
      @Override
      public int getColumnCount() {
        /* check state (should be checked by caller): */
+       if (sthandle == 0) return -1;
 diff --git a/src/io/liteglue/SQLiteGlueConnection.java b/src/io/liteglue/SQLiteGlueConnection.java
 --- a/src/io/liteglue/SQLiteGlueConnection.java
 +++ b/src/io/liteglue/SQLiteGlueConnection.java
