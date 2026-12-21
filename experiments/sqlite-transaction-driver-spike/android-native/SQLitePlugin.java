@@ -1029,8 +1029,15 @@ public class SQLitePlugin extends ReactContextBaseJavaModule {
             }
 
             SQLiteAtomicTransactionExecutor executor = new SQLiteAtomicTransactionExecutor();
-            SQLiteAtomicTransactionExecutor.Result result = executor.execute(
-                    new LiteGlueNativeConnectionAdapter(ndkDatabase.mydb), request.statements);
+            LiteGlueNativeConnectionAdapter adapter = new LiteGlueNativeConnectionAdapter(ndkDatabase.mydb);
+            SQLiteAtomicTransactionExecutor.Result result;
+            try {
+                result = executor.execute(adapter, request.statements);
+            } catch (Throwable unexpected) {
+                // Never let an unexpected Java exception escape with the DBRunner
+                // connection still available for another queued operation.
+                result = executor.failClosed(adapter, unexpected);
+            }
 
             if (result.connection == SQLiteAtomicTransactionExecutor.ConnectionState.QUARANTINED) {
                 this.quarantined = true;
