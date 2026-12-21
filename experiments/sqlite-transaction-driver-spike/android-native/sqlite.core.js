@@ -909,7 +909,13 @@ SQLitePluginAtomicTransaction.prototype.finishAdmissionError = function(err) {
   if (this.finalized) return;
   this.finalized = true;
   if (this.pollTimer) clearTimeout(this.pollTimer);
-  this.releaseQueue();
+  var message = err && err.message ? err.message : String(err || "");
+  if (/quarantin|terminal result could not be recorded/i.test(message)) {
+    this.db.openDBs[this.db.dbname] = DB_STATE_QUARANTINED;
+    this.db.abortAllPendingTransactions();
+  } else {
+    this.releaseQueue();
+  }
   if (this.error) this.error(newSQLError(err));
 };
 
