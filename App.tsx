@@ -50,6 +50,7 @@ export default function App() {
     [taskManager, trainingController, taskState]);
   const [fatalState, setFatalState] = useState(() => getTaskTrainingFatalState());
   const [startupReady, setStartupReady] = useState(false);
+  const [trainerDataReady, setTrainerDataReady] = useState(false);
   const [currPage, setCurrPage] = useState<TPages>('main');
 
   useEffect(() => subscribeTaskTrainingFatalState(setFatalState), []);
@@ -73,6 +74,8 @@ export default function App() {
     return () => { active = false; };
   }, [taskManager, taskState]);
 
+  const reportTrainerDataReady = () => setTrainerDataReady(true);
+  const reportStartupFailure = (reason: unknown) => enterTaskTrainingFatalState(reason);
   const compactTrainerNav = isLandscape && currPage === 'main';
   const navigationIndex = useMemo(
     () => {
@@ -131,7 +134,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, reportTrainerDataReady, reportStartupFailure }}>
         <View
           style={{
             flex: 1,
@@ -172,6 +175,12 @@ export default function App() {
             }}
             sceneAnimationEnabled={false}
           />
+          {!trainerDataReady && (
+            <View style={{position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+              justifyContent: 'center', alignItems: 'center', backgroundColor: '#000', zIndex: 100}}>
+              <Text>Loading training data…</Text>
+            </View>
+          )}
         </View>
       </AppContext.Provider>
     </PaperProvider>
