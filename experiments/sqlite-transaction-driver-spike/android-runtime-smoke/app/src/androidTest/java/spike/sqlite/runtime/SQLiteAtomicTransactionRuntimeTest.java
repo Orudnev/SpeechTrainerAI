@@ -119,6 +119,8 @@ public final class SQLiteAtomicTransactionRuntimeTest {
                 connection.dispose();
                 fail("sqlite3_close must report SQLITE_BUSY while a statement is active");
             } catch (java.sql.SQLException expectedBusy) {
+                assertEquals("sqlite3_close must return SQLITE_BUSY (5)",
+                        5, expectedBusy.getErrorCode());
                 // The connector must retain its native handle when sqlite3_close fails.
             }
 
