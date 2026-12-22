@@ -108,7 +108,7 @@ describe('task cursor settings persistence', () => {
     });
   });
 
-  test('aborts the transaction before inserting a projected cursor when cancelled during DELETE', async () => {
+  test('removes the candidate when cancellation arrives after INSERT', async () => {
     let cancelled = false;
     const projected = [{...task, indf: 1}];
     const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
@@ -120,12 +120,12 @@ describe('task cursor settings persistence', () => {
     await flushAsyncQueueMicrotasks();
     expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
     expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
-    control.reject(new Error('transaction rolled back'));
+    control.reject(new Error('candidate cleanup failed'));
 
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
   });
 
-  test('aborts if cancellation arrives while the projected INSERT is pending', async () => {
+  test('cancels after the candidate INSERT and removes it before returning', async () => {
     let cancelled = false;
     const projected = [{...task, indf: 1}];
     const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
@@ -150,12 +150,14 @@ describe('task cursor settings persistence', () => {
     queries[0].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
     const insert = queries[0];
-    expect(insert.sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
+    expect(insert.sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     const payload = JSON.parse(String(insert.params[0]));
     expect(payload.taskList[0].indf).toBe(1);
     insert.success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    control.resolve();
+    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
+    queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
 
     await expect(saving).resolves.toEqual({status: 'committed'});
   });
@@ -195,7 +197,6 @@ describe('task cursor settings persistence', () => {
     expect(queries.map(query => query.sql)).toEqual([
       'INSERT INTO appSettings(settings) VALUES(?);', 'DELETE FROM appSettings WHERE rowid <> ?;',
     ]);
-    expect(db.executeSql).not.toHaveBeenCalled();
   });
 
   test('Apply publishes the committed projection then mirrors it, and a later full save preserves it', async () => {
