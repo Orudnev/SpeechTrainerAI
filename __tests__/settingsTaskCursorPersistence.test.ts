@@ -383,7 +383,7 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
     queries[0].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    const payload = JSON.parse(String(queries[1].params[0]));
+    const payload = JSON.parse(String(queries[0].params[0]));
     expect(payload.reverseMode).toBe(!previous);
     queries[1].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
