@@ -244,25 +244,9 @@ describe('persistMatchedOperationTransaction', () => {
       jest.useRealTimers();
     }
   });
-  it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
-    const {app, before, published, saving} = matched();
-    const waiting = jest.fn();
-    const queued = runTaskTrainingCommand('must-not-run-after-commit-error', waiting);
-    await begin();
-    take(update).finish([ok({rowsAffected: 1})]);
-    take(history).finish([ok({rowsAffected: 1})]);
-    take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
-    take(cleanup).finish([ok({rowsAffected: 0})]);
-    take('COMMIT').finish([failure]);
-    await expect(saving).rejects.toBeInstanceOf(SqliteTransactionFatalError);
-    await expect(queued).rejects.toBeInstanceOf(SqliteTransactionFatalError);
-    expect(waiting).not.toHaveBeenCalled();
-    expect(app.getTaskSnapshot()).toBe(before);
-    expect(published).not.toHaveBeenCalled();
-  });
 
 
-});
+;
 
 // Older Node releases supported by this project lack the built-in SQLite engine.
 const sqlite: typeof import('node:sqlite') | undefined = require('process').getBuiltinModule?.('node:sqlite');
@@ -310,4 +294,23 @@ sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON a
   } finally {
     db.close();
   }
+
+  it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
+    const {app, before, published, saving} = matched();
+    const waiting = jest.fn();
+    const queued = runTaskTrainingCommand('must-not-run-after-commit-error', waiting);
+    await begin();
+    take(update).finish([ok({rowsAffected: 1})]);
+    take(history).finish([ok({rowsAffected: 1})]);
+    take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
+    take(cleanup).finish([ok({rowsAffected: 0})]);
+    take('COMMIT').finish([failure]);
+    await expect(saving).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+    await expect(queued).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+    expect(waiting).not.toHaveBeenCalled();
+    expect(app.getTaskSnapshot()).toBe(before);
+    expect(published).not.toHaveBeenCalled();
+    await expect(openSpeechDb()).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+  });
+
 });
