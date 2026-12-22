@@ -1,11 +1,11 @@
-import { View, useColorScheme, useWindowDimensions } from 'react-native';
+import { BackHandler, View, useColorScheme, useWindowDimensions } from 'react-native';
 import { useEffect, useMemo, useState } from 'react';
 import SpeechTrainerPhrase from './src/components/SpeechTrainerPhrase';
 import { registerDebugApi } from './src/debug/registerDebugApi';
 import { AsrService } from './src/speech/asr/AsrService';
-import { BottomNavigation, MD3DarkTheme, PaperProvider } from 'react-native-paper';
+import { BottomNavigation, Button, MD3DarkTheme, PaperProvider, Text } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { clearPendingTrainingCommands, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
+import { clearPendingTrainingCommands, enterTaskTrainingFatalState, getTaskTrainingFatalState, runTaskTrainingCommand, saveAppSettingsToDb, subscribeTaskTrainingFatalState } from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
@@ -64,6 +64,31 @@ export default function App() {
     }
   }, [taskManager]);
   const [currPage, setCurrPage] = useState<TPages>('main');
+  if (fatalState) {
+    return (
+      <PaperProvider theme={MD3DarkTheme}>
+        <View style={{flex: 1, justifyContent: 'center', alignItems: 'center', padding: 28, backgroundColor: '#000'}}>
+          <Text variant="headlineSmall" style={{marginBottom: 16}}>Critical application error</Text>
+          <Text style={{textAlign: 'center', marginBottom: 24}}>
+            The database state could not be confirmed. The application has stopped normal operation.
+            Close the application and start it again to reload the persisted state.
+          </Text>
+          <Button mode="contained" onPress={() => BackHandler.exitApp()}>Close application</Button>
+        </View>
+      </PaperProvider>
+    );
+  }
+
+  if (!startupReady) {
+    return (
+      <PaperProvider theme={MD3DarkTheme}>
+        <View style={{flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#000'}}>
+          <Text>Loading application data…</Text>
+        </View>
+      </PaperProvider>
+    );
+  }
+
   const compactTrainerNav = isLandscape && currPage === 'main';
   const navigationIndex = useMemo(
     () => {
