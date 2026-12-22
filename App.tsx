@@ -91,8 +91,8 @@ export default function App() {
         <View style={{flex: 1, justifyContent: 'center', alignItems: 'center', padding: 28, backgroundColor: '#000'}}>
           <Text variant="headlineSmall" style={{marginBottom: 16}}>Critical application error</Text>
           <Text style={{textAlign: 'center', marginBottom: 24}}>
-            The database state could not be confirmed. The application has stopped normal operation.
-            Close the application and start it again to reload the persisted state.
+            A critical startup or database error occurred. Normal application operation has been blocked.
+            Close the application and start it again to reload persisted state.
           </Text>
           <Button mode="contained" onPress={() => BackHandler.exitApp()}>Close application</Button>
         </View>
