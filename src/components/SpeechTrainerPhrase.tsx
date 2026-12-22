@@ -308,9 +308,9 @@ export default function SpeechTrainerPhrase() {
         itemsRef.current = data;
         phraseRowsLoadedRef.current = true;
         await activateCurrentTaskItem(data);
-        if (active) ctx?.reportTrainerDataReady();
+        if (active) ctx?.reportTrainerDataReady?.();
       } catch (error) {
-        if (active) ctx?.reportStartupFailure(error);
+        if (active) ctx?.reportStartupFailure?.(error);
       }
     }
 
