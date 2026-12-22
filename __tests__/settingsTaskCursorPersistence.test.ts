@@ -284,7 +284,7 @@ describe('task cursor settings persistence', () => {
     await flushAsyncQueueMicrotasks();
     queries[0].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    const payload = JSON.parse(String(queries[1].params[0]));
+    const payload = JSON.parse(String(queries[0].params[0]));
     expect(payload).toMatchObject({
       taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true, [setting]: value,
     });
@@ -326,7 +326,7 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
     queries[0].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    const insert = queries[1];
+    const insert = queries[0];
     const payload = JSON.parse(String(insert.params[0]));
     expect(payload.taskList[0].indf).toBe(1);
     expect(payload.selectedTaskName).toBe('Cursor task');
@@ -395,7 +395,7 @@ describe('task cursor settings persistence', () => {
   test('failed reverseMode persistence restores the actual previous persisted setting', async () => {
     const previous = getAppSettingValue<boolean>('reverseMode');
     db.executeSql.mockResolvedValueOnce([{
-      rows: {length: 1, item: () => ({settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: previous})})},
+      rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: previous})})},
     }]);
     const update = persistReverseModeForTest(!previous);
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -417,7 +417,7 @@ describe('task cursor settings persistence', () => {
     await confirmedSave;
 
     db.executeSql.mockResolvedValueOnce([{
-      rows: {length: 1, item: () => ({settings: JSON.stringify({
+      rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({
         taskList: [{...task}], selectedTaskName: task.name, reverseMode: false, fullAccess: true,
       })})},
     }]);
@@ -450,7 +450,7 @@ describe('task cursor settings persistence', () => {
     queries[2].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
     expect(queries).toHaveLength(4);
-    const secondSnapshot = JSON.parse(String(queries[3].params[0]));
+    const secondSnapshot = JSON.parse(String(queries[2].params[0]));
     expect(secondSnapshot.reverseMode).toBe(!previous);
     queries[2].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
@@ -586,86 +586,31 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<string>('groupingPeriod')).toBe('1 minute');
   });
 
-  test('restores the old cursor if cancellation races the native commit callback', async () => {
+  test('cancellation after candidate INSERT removes only that candidate', async () => {
     let cancelled = false;
-    const firstQueries: Query[] = [];
-    let firstTransaction: any;
-    db.transaction.mockImplementationOnce((callback: (transaction: any) => void) => new Promise<void>((resolve, reject) => {
-      const transaction = {
-        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
-          firstQueries.push({sql, params, success});
-        },
-      };
-      firstTransaction = transaction;
-      callback(transaction);
-      control = {resolve, reject};
-    })).mockImplementationOnce((callback: (transaction: any) => void) => {
-      const rollbackQueries: Query[] = [];
-      const transaction = {
-        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
-          rollbackQueries.push({sql, params, success});
-        },
-      };
-      callback(transaction);
-      rollbackQueries[0].success?.(transaction, {});
-      const rollbackInsert = rollbackQueries[0];
-      expect(JSON.parse(String(rollbackInsert.params[0])).taskList).toEqual([confirmedTask]);
-      expect(JSON.parse(String(rollbackInsert.params[0]))).toMatchObject({selectedTaskName: 'Confirmed task', reverseMode: true});
-      rollbackInsert.success?.(transaction, {});
-      return Promise.resolve();
-    });
-
-    await runTaskTrainingCommand('seed-stale-settings-mirror', context => publishTaskSettings(
-      [{...task, name: 'Legacy stale'}], 'Legacy stale', context,
-    ));
-    const confirmedTask = {...task, name: 'Confirmed task', indf: 0, indr: 1};
-    const previous = confirmedTaskState([confirmedTask], confirmedTask.name, true);
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(
-      [{...confirmedTask, indr: 0}], previous, () => cancelled, context,
-    ));
+    const saving = runTaskTrainingCommand('test-cursor-write', context =>
+      saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
-    firstQueries[0].success?.(firstTransaction, {});
-    firstQueries[1].success?.(firstTransaction, {});
+    expect(queries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     cancelled = true;
-    control.resolve();
-
+    queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
+    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
+    expect(queries[1].params).toEqual([10]);
+    queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
   });
 
-  test('rejects when the compensating settings write fails after cancellation races native commit', async () => {
+  test('cleanup failure after cancellation is reported as unknown', async () => {
     let cancelled = false;
-    const firstQueries: Query[] = [];
-    let firstTransaction: any;
-    db.transaction.mockImplementationOnce((callback: (transaction: any) => void) => new Promise<void>((resolve, reject) => {
-      const transaction = {
-        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
-          firstQueries.push({sql, params, success});
-        },
-      };
-      firstTransaction = transaction;
-      callback(transaction);
-      control = {resolve, reject};
-    })).mockImplementationOnce((callback: (transaction: any) => void) => {
-      const compensationQueries: Query[] = [];
-      const transaction = {
-        executeSql: (sql: string, params: unknown[] = [], success?: Query['success']) => {
-          compensationQueries.push({sql, params, success});
-        },
-      };
-      callback(transaction);
-      expect(compensationQueries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
-      compensationQueries[0].success?.(transaction, {});
-      expect(JSON.parse(String(compensationQueries[0].params[0])).taskList[0].indf).toBe(0);
-      return Promise.reject(new Error('compensating settings write failed'));
-    });
-
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
+    const saving = runTaskTrainingCommand('test-cursor-write', context =>
+      saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
-    firstQueries[0].success?.(firstTransaction, {});
-    firstQueries[1].success?.(firstTransaction, {});
     cancelled = true;
-    control.resolve();
-
-    await expect(saving).rejects.toBeInstanceOf(TaskCursorPersistenceOutcomeUnknownError);
+    queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
+    control.reject(new Error('candidate cleanup failed'));
+    await expect(saving).resolves.toMatchObject({status: 'unknown'});
   });
 });
