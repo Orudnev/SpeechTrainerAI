@@ -293,24 +293,29 @@ export default function SpeechTrainerPhrase() {
   // Load DB
   // ============================================================
   useEffect(() => {
+    let active = true;
     async function load() {
-      console.log('📦 Loading phrases from SQLite...');
+      try {
+        console.log('📦 Loading phrases from SQLite...');
 
-      await initSpeechDb();
-      await seedSpeechDbIfEmpty();
-      await loadAppSettingsFromDb().catch(err => {
-        console.warn('Failed to load app settings', err);
-      });
+        await initSpeechDb();
+        await seedSpeechDbIfEmpty();
+        await loadAppSettingsFromDb();
 
-      const data = await loadAllPhrases();
-      setItems(data);
-      itemsRef.current = data;
-      phraseRowsLoadedRef.current = true;
-      await activateCurrentTaskItem(data);
-
+        const data = await loadAllPhrases();
+        if (!active) return;
+        setItems(data);
+        itemsRef.current = data;
+        phraseRowsLoadedRef.current = true;
+        await activateCurrentTaskItem(data);
+        if (active) ctx?.reportTrainerDataReady();
+      } catch (error) {
+        if (active) ctx?.reportStartupFailure(error);
+      }
     }
 
-    load();
+    void load();
+    return () => { active = false; };
   }, []);
 
   useEffect(() => () => {
