@@ -116,6 +116,7 @@ describe('task cursor settings persistence', () => {
     expect(queries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     cancelled = true;
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
     expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
     control.reject(new Error('transaction rolled back'));
@@ -130,9 +131,12 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
 
     queries[0].success?.(tx, {});
+
+    await flushAsyncQueueMicrotasks();
     expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
     cancelled = true;
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     expect(queries[2].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
     control.reject(new Error('transaction rolled back'));
 
@@ -143,11 +147,13 @@ describe('task cursor settings persistence', () => {
     const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const insert = queries[0];
     expect(insert.sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
     const payload = JSON.parse(String(insert.params[0]));
     expect(payload.taskList[0].indf).toBe(1);
     insert.success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
 
     await expect(saving).resolves.toEqual({status: 'committed'});
@@ -173,12 +179,14 @@ describe('task cursor settings persistence', () => {
     const candidate = preparation.value;
     expect(store.getTaskSnapshot()).toBe(original);
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const payload = JSON.parse(String(queries[0].params[0]));
     expect(payload.taskList).toEqual(candidate.taskList);
     expect(payload.selectedTaskName).toBe(candidate.selectedTaskName);
     expect(payload.reverseMode).toBe(reverseMode);
     expect(candidate).toMatchObject({revision: 9, reverseMode, phraseUid: 'replacement'});
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await expect(applying).resolves.toMatchObject({status: 'applied-mirror-publication-failed'});
     expect(store.getTaskSnapshot()).toBe(candidate);
@@ -218,12 +226,14 @@ describe('task cursor settings persistence', () => {
     const applying = apply.execute(projection);
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const applyInsert = queries[0];
     const applyPayload = JSON.parse(String(applyInsert.params[0]));
     expect(applyPayload).toMatchObject({selectedTaskName: taskB.name, taskList: [taskA, {
       ...taskB, selectedTopics: ['new-topic'], plannedDayItemCount: 4, itemUids: ['b-new'], indf: 0, indr: 0,
     }]});
     applyInsert.success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await expect(applying).resolves.toMatchObject({status: 'applied'});
 
@@ -239,10 +249,12 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[saveStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
+    await flushAsyncQueueMicrotasks();
     const savedPayload = JSON.parse(String(queries[saveStart].params[0]));
     expect(savedPayload.selectedTaskName).toBe(taskB.name);
     expect(savedPayload.taskList.find((value: LearnTask) => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
     queries[saveStart + 1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await saving;
   });
@@ -271,6 +283,7 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     await flushAsyncQueueMicrotasks();
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const payload = JSON.parse(String(queries[1].params[0]));
     expect(payload).toMatchObject({
       taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true, [setting]: value,
@@ -280,6 +293,8 @@ describe('task cursor settings persistence', () => {
     expect(notifications).toEqual([]);
 
     queries[1].success?.(tx, {});
+
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await saving;
   });
@@ -310,11 +325,13 @@ describe('task cursor settings persistence', () => {
 
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const insert = queries[1];
     const payload = JSON.parse(String(insert.params[0]));
     expect(payload.taskList[0].indf).toBe(1);
     expect(payload.selectedTaskName).toBe('Cursor task');
     insert.success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
 
     await expect(saving).resolves.toEqual({status: 'committed'});
@@ -365,9 +382,11 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const payload = JSON.parse(String(queries[1].params[0]));
     expect(payload.reverseMode).toBe(!previous);
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await update;
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(!previous);
@@ -391,7 +410,9 @@ describe('task cursor settings persistence', () => {
     const confirmedSave = saveAppSettingsToDb();
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await confirmedSave;
 
@@ -418,18 +439,23 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(queries).toHaveLength(1);
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     expect(queries).toHaveLength(2);
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await update;
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(queries).toHaveLength(3);
     queries[2].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     expect(queries).toHaveLength(4);
     const secondSnapshot = JSON.parse(String(queries[3].params[0]));
     expect(secondSnapshot.reverseMode).toBe(!previous);
     queries[2].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     queries[3].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await genericSave;
   });
@@ -455,8 +481,11 @@ describe('task cursor settings persistence', () => {
     expect(events).toEqual([]);
 
     queries[0].success?.(tx, {});
+
+    await flushAsyncQueueMicrotasks();
     expect(queries).toHaveLength(2);
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await saving;
     await expect(waitingTraining).resolves.toMatchObject({name: 'TrainingCommandClearedError'});
@@ -476,7 +505,10 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<boolean>('fullAccess')).toBe(false);
 
     queries[0].success?.(tx, {});
+
+    await flushAsyncQueueMicrotasks();
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await reverseUpdate;
     await independentUpdate;
@@ -490,9 +522,11 @@ describe('task cursor settings persistence', () => {
     expect(queries[queryStart].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     queries[queryStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
+    await flushAsyncQueueMicrotasks();
     const nextSnapshot = JSON.parse(String(queries[queryStart].params[0]));
     expect(nextSnapshot).toMatchObject({reverseMode: true, fullAccess: true});
     queries[queryStart + 1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await nextSave;
   });
@@ -504,7 +538,10 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue<string>('asrModelType')).toBe('vosk');
 
     queries[0].success?.(tx, {});
+
+    await flushAsyncQueueMicrotasks();
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await reverseUpdate;
     await independentUpdate;
@@ -516,8 +553,10 @@ describe('task cursor settings persistence', () => {
     await flushAsyncQueueMicrotasks();
     queries[queryStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
+    await flushAsyncQueueMicrotasks();
     expect(JSON.parse(String(queries[queryStart].params[0])).asrModelType).toBe('openai');
     queries[queryStart + 1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await nextSave;
   });
@@ -535,9 +574,11 @@ describe('task cursor settings persistence', () => {
     await blocker;
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     const replacementSnapshot = JSON.parse(String(queries[0].params[0]));
     expect(replacementSnapshot.groupingPeriod).toBe('1 minute');
     queries[1].success?.(tx, {});
+    await flushAsyncQueueMicrotasks();
     control.resolve();
     await replacement;
     expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
