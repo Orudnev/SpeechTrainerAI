@@ -1,5 +1,5 @@
 import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, SpItem, SpItemResult} from './speechDb';
-import {SQLiteDatabase, SQLiteTransaction} from 'react-native-sqlite-storage';
+import {SQLiteDatabase} from 'react-native-sqlite-storage';
 import type {TDiagramPeriodName} from '../helpers/statistics';
 import type {LearnTask} from '../helpers/getNextItemUid';
 import type {SharedTaskSnapshot} from '../application/AppContext';
@@ -504,8 +504,6 @@ export async function persistTrainingReverseMode(
   if (outcome.status !== 'committed') throw new Error('reverseMode was not persisted');
   publishCommandSettingsSnapshot(snapshot, context);
 }
-
-const CANCELLED_SETTINGS_TRANSACTION_QUERY = 'SELECT * FROM __cancelled_task_cursor_write__';
 
 export class TaskCursorPersistenceOutcomeUnknownError extends Error {
   readonly originalError: unknown;
