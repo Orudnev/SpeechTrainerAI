@@ -1,4 +1,4 @@
-import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, registerSpeechDbRuntime, SpItem, SpItemResult} from './speechDb';
+import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, registerSpeechDbRuntime, seedSpeechDbIfEmpty, SpItem, SpItemResult} from './speechDb';
 import {SQLiteDatabase} from 'react-native-sqlite-storage';
 import type {TDiagramPeriodName} from '../helpers/statistics';
 import type {LearnTask} from '../helpers/getNextItemUid';
@@ -731,8 +731,9 @@ async function readPersistedSettingsSnapshot(signal?: AbortSignal): Promise<Reco
   }
 }
 
-async function readAndCleanSettings(signal?: AbortSignal): Promise<Record<TSettingName, any>> {
+async function readAndCleanSettings(signal?: AbortSignal, startup = false): Promise<Record<TSettingName, any>> {
   await initSpeechDb();
+  if (startup) await seedSpeechDbIfEmpty();
   const db = await openSpeechDb();
   if (signal?.aborted) throw new Error('Settings recovery cancelled');
   const result = await db.executeSql('SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;');
@@ -765,9 +766,16 @@ async function readAndCleanSettings(signal?: AbortSignal): Promise<Record<TSetti
 }
 
 /** Read the normalized persisted snapshot from an already admitted command. */
-export async function readTaskSettingsSnapshot(context: CommandContext) {
+export async function readTaskSettingsSnapshot(context: CommandContext, startup = false) {
   assertTrainingCommandOwnership('Task snapshot read', context);
-  const snapshot = await readPersistedSettingsSnapshot();
+  // Initial hydration has no prior confirmed state to reconcile. Its owner
+  // reports failures directly to the runtime before releasing the queue slot.
+  const snapshot = startup ? await readAndCleanSettings(undefined, true) : await readPersistedSettingsSnapshot();
+  if (startup) {
+    trainingRuntime.assertActiveContext(context);
+    // TaskManager publishes the task projection and records its revision in this same command.
+    publishSettingsSnapshot(snapshot);
+  }
   return {
     taskList: cloneTaskList(snapshot.taskList),
     selectedTaskName: snapshot.selectedTaskName as string,

@@ -6,7 +6,7 @@ import type {SpItem, SpItemResult} from '../db/speechDb';
 
 /** Task projection adapter over the existing appSettings JSON transaction. */
 export class TaskSnapshotRepository {
-  read(context: CommandContext) { return readTaskSettingsSnapshot(context); }
+  read(context: CommandContext, startup = false) { return readTaskSettingsSnapshot(context, startup); }
   persist(taskList: SharedTaskSnapshot['taskList'], selectedTaskName: string, context: CommandContext,
     reverseMode?: boolean): Promise<PersistenceOutcome> {
     return persistTaskSettingsSnapshot(taskList, selectedTaskName, context, reverseMode);

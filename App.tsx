@@ -1,11 +1,11 @@
-import { BackHandler, View, useColorScheme, useWindowDimensions } from 'react-native';
-import { useEffect, useMemo, useState } from 'react';
+import { BackHandler, Text as NativeText, View, useColorScheme, useWindowDimensions } from 'react-native';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import SpeechTrainerPhrase from './src/components/SpeechTrainerPhrase';
 import { registerDebugApi } from './src/debug/registerDebugApi';
-import { AsrService } from './src/speech/asr/AsrService';
+import {useStartup} from './src/application/useStartup';
 import { BottomNavigation, Button, MD3DarkTheme, PaperProvider, Text } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { clearPendingTrainingCommands, enterTaskTrainingFatalState, getTaskTrainingFatalState, runTaskTrainingCommand, saveAppSettingsToDb, subscribeTaskTrainingFatalState } from './src/db/settings';
+import { clearPendingTrainingCommands, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
@@ -48,34 +48,14 @@ export default function App() {
     [taskManager, taskState, trainingController]);
   const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
     [taskManager, trainingController, taskState]);
-  const [fatalState, setFatalState] = useState(() => getTaskTrainingFatalState());
-  const [startupReady, setStartupReady] = useState(false);
-  const [trainerDataReady, setTrainerDataReady] = useState(false);
+  const {state: startup, isReady, run} = useStartup(taskManager, trainingController);
   const [currPage, setCurrPage] = useState<TPages>('main');
-
-  useEffect(() => subscribeTaskTrainingFatalState(setFatalState), []);
+  const navigating = useRef(false);
 
   useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const snapshot = await runTaskTrainingCommand(
-          'load-task-manager-snapshot', context => taskManager.load(context),
-        );
-        await AsrService.initAllEngines(snapshot.reverseMode);
-        if (active) setStartupReady(true);
-      } catch (error) {
-        enterTaskTrainingFatalState(error);
-      }
-    })();
-    if (__DEV__) {
-      registerDebugApi(taskState);
-    }
-    return () => { active = false; };
-  }, [taskManager, taskState]);
+    if (__DEV__ && startup.status === 'ready') registerDebugApi(taskState);
+  }, [startup.status, taskState]);
 
-  const reportTrainerDataReady = () => setTrainerDataReady(true);
-  const reportStartupFailure = enterTaskTrainingFatalState;
   const compactTrainerNav = isLandscape && currPage === 'main';
   const navigationIndex = useMemo(
     () => {
@@ -85,7 +65,7 @@ export default function App() {
     [currPage],
   );
 
-  if (fatalState) {
+  if (startup.status === 'fatal') {
     return (
       <PaperProvider theme={MD3DarkTheme}>
         <View style={{flex: 1, justifyContent: 'center', alignItems: 'center', padding: 28, backgroundColor: '#000'}}>
@@ -100,7 +80,18 @@ export default function App() {
     );
   }
 
-  if (!startupReady) {
+  if (startup.status === 'configuration-required') {
+    return (
+      <PaperProvider theme={MD3DarkTheme}>
+        <View style={{flex: 1, backgroundColor: '#000', paddingTop: 24}}>
+          <NativeText style={{padding: 16, color: '#fff'}}>Enter your OpenAI API key or choose another ASR engine to continue.</NativeText>
+          <Settings onContinue={() => { void run('configuration'); }} />
+        </View>
+      </PaperProvider>
+    );
+  }
+
+  if (startup.status !== 'ready') {
     return (
       <PaperProvider theme={MD3DarkTheme}>
         <View style={{flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#000'}}>
@@ -111,7 +102,7 @@ export default function App() {
   }
 
   async function handlePageChange(nextPage: TPages) {
-    if (currPage === nextPage) {
+    if (!isReady() || navigating.current || currPage === nextPage) {
       return;
     }
 
@@ -121,12 +112,22 @@ export default function App() {
       pendingTrainingCommandsCleared = true;
     };
     if (currPage === 'settings') {
+      navigating.current = true;
       try {
-        await saveAppSettingsToDb(nextPage === 'task' ? clearTrainingCommands : undefined);
-      } catch (err) {
-        console.warn('Failed to save app settings', err);
+        try {
+          await saveAppSettingsToDb(nextPage === 'task' ? clearTrainingCommands : undefined);
+        } catch (error) {
+          console.warn('Failed to save app settings', error);
+        }
+        if (!await run('settings')) {
+          setCurrPage('main');
+          return;
+        }
+      } finally {
+        navigating.current = false;
       }
     }
+    if (!isReady()) return;
 
     if (nextPage === 'task' && !pendingTrainingCommandsCleared) clearTrainingCommands();
     setCurrPage(nextPage);
@@ -134,7 +135,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, trainerDataReady, reportTrainerDataReady, reportStartupFailure }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, startupStatus: startup.status, isStartupReady: isReady }}>
         <View
           style={{
             flex: 1,
@@ -162,7 +163,7 @@ export default function App() {
             renderScene={({ route }) => {
               switch (route.key) {
                 case 'main':
-                  return <SpeechTrainerPhrase />;
+                  return <SpeechTrainerPhrase initialItems={startup.items} />;
                 case 'score':
                   return <Score />;
                 case 'task':
@@ -175,12 +176,6 @@ export default function App() {
             }}
             sceneAnimationEnabled={false}
           />
-          {!trainerDataReady && (
-            <View style={{position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
-              justifyContent: 'center', alignItems: 'center', backgroundColor: '#000', zIndex: 100}}>
-              <Text>Loading training data…</Text>
-            </View>
-          )}
         </View>
       </AppContext.Provider>
     </PaperProvider>

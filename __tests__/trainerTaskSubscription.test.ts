@@ -17,12 +17,11 @@ describe('Trainer task snapshot subscription', () => {
     expect(hasSelectedTrainerPhrase(items, 1)).toBe(true);
   });
 
-  it('requires loaded data and a completed activation before scheduling speech', () => {
-    const ready = {ttsReady: true, trainerDataReady: true, hasSelectedPhrase: true, trainerActive: true, activationReady: true};
-    expect(canStartTrainerSpeech({...ready, trainerDataReady: false})).toBe(false);
+  it('requires unified startup readiness and a completed activation before scheduling speech', () => {
+    const ready = {startupReady: true, hasSelectedPhrase: true, trainerActive: true, activationReady: true};
+    expect(canStartTrainerSpeech({...ready, startupReady: false})).toBe(false);
     expect(canStartTrainerSpeech(ready)).toBe(true);
     expect(canStartTrainerSpeech({...ready, activationReady: false})).toBe(false);
-    expect(canStartTrainerSpeech({...ready, ttsReady: false})).toBe(false);
     expect(canStartTrainerSpeech({...ready, trainerActive: false})).toBe(false);
     expect(canStartTrainerSpeech({...ready, hasSelectedPhrase: false})).toBe(false);
   });

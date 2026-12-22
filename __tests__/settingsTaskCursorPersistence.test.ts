@@ -3,6 +3,7 @@ import {beforeEach, describe, expect, jest, test} from '@jest/globals';
 jest.mock('../src/db/speechDb', () => {
   const mockDb = {executeSql: jest.fn(), transaction: jest.fn()};
   return {
+    seedSpeechDbIfEmpty: jest.fn(async () => undefined),
     initSpeechDb: jest.fn(async () => undefined),
     openSpeechDb: jest.fn(async () => mockDb),
     registerSpeechDbRuntime: jest.fn(),
@@ -136,6 +137,19 @@ describe('task cursor settings persistence', () => {
     await runTaskTrainingCommand('test-seed-task-settings', context => {
       publishTaskSettings([{...task}], task.name, context);
     });
+  });
+
+  test.each(['vosk', 'openai', 'android'])('hydrates %s alongside the task in one startup read', async asrModelType => {
+    const manager = new TaskManager(new AppContextStore());
+    mockPersistedSettingsSnapshot({...confirmedTaskState([task], task.name, true), asrModelType, openAiApiKey: 'stored'});
+    const pending = runTaskTrainingCommand('startup', context => manager.load(context, true));
+    await readSnapshot();
+    const snapshot = await pending;
+    expect(snapshot.reverseMode).toBe(true);
+    expect(snapshot.selectedTaskName).toBe(task.name);
+    expect(getAppSettingValue('asrModelType')).toBe(asrModelType);
+    expect(getAppSettingValue('openAiApiKey')).toBe('stored');
+    expect(queries).toHaveLength(1);
   });
 
   test('commits the projected settings snapshot when the transition remains active', async () => {

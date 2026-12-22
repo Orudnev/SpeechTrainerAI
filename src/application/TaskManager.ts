@@ -60,8 +60,8 @@ export class TaskManager {
     this.repository.publishApplied(snapshot, context);
   }
 
-  async load(context: CommandContext): Promise<SharedTaskSnapshot> {
-    const loaded = await this.repository.read(context);
+  async load(context: CommandContext, startup = false): Promise<SharedTaskSnapshot> {
+    const loaded = await this.repository.read(context, startup);
     this.repository.publish(loaded.taskList, loaded.selectedTaskName, context);
     return this.appContext.publishTaskSnapshot({taskList: loaded.taskList, selectedTaskName: loaded.selectedTaskName,
       revision: (this.getSnapshot()?.revision ?? 0) + 1, commandGeneration: context.generation, reverseMode: loaded.reverseMode});

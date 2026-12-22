@@ -1,4 +1,5 @@
 import React from 'react';
+import {afterEach, beforeEach, describe, expect, jest, test} from '@jest/globals';
 import TestRenderer, {act} from 'react-test-renderer';
 import {Settings} from '../src/components/Settings';
 import {AppContext} from '../src/application/AppReactContext';
@@ -120,6 +121,23 @@ describe('Settings text input drafts', () => {
   function inputByValue(value: string) {
     return inputs().find(input => input.props.value === value);
   }
+
+  test('offers only ASR configuration and continuation without reloading startup settings', async () => {
+    const resume = jest.fn();
+    act(() => { renderer = TestRenderer.create(<Settings onContinue={resume} />); });
+    expect(mockResolveLoad).toBeUndefined();
+    expect(inputs()).toHaveLength(1);
+    act(() => inputs()[0].props.onChangeText('new-key'));
+    expect(mockWrites[0]).toMatchObject({name: 'openAiApiKey', value: 'new-key'});
+    const engines = renderer.root.find(instance => (instance.type as unknown) === 'MockSegmentedButtons');
+    act(() => engines.props.onValueChange('vosk'));
+    await act(async () => { mockWrites.forEach(write => write.resolve()); });
+    expect(inputs()).toHaveLength(0);
+    const buttons = renderer.root.findAll(instance => (instance.type as unknown) === 'MockButton');
+    expect(buttons).toHaveLength(1);
+    act(() => { buttons[0].props.onPress(); });
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
 
   test('shows each draft immediately while its settings FIFO Promise is pending', async () => {
     await renderAfterLoading();

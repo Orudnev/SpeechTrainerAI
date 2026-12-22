@@ -1,5 +1,4 @@
 import { NativeModules, DeviceEventEmitter } from "react-native";
-import { SupportedEngines } from "./engines";
 import { AsrEngineId, AsrResultEvent, AsrSessionConfig, SessionRole } from "./types";
 import { ensureAudioPermission } from "../permissions/audioPermission";
 import { getAppSettingValue } from "../../db/settings";
@@ -30,6 +29,43 @@ export function getAsrEngineId(reverseMode: boolean): AsrEngineId {
   return reverseMode ? 'android-ru' : 'android-en';
 }
 
+export type AsrConfiguration = {engineId: AsrEngineId; apiKey?: string};
+
+export function readAsrConfiguration(reverseMode: boolean): AsrConfiguration {
+  const engineId = getAsrEngineId(reverseMode);
+  return engineId.startsWith('openai-')
+    ? {engineId, apiKey: getAppSettingValue<string>('openAiApiKey').trim()}
+    : {engineId};
+}
+
+export const ASR_STARTUP_TIMEOUT_MS = 60_000;
+
+// The bridge has no cancellation API for these calls. Only the winning result
+// can resume the awaiting phase. Both native callbacks stay observed after timeout.
+function startupCall<T>(name: string, invoke: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => fail(new Error(`ASR ${name} timed out after ${ASR_STARTUP_TIMEOUT_MS} ms`)),
+      ASR_STARTUP_TIMEOUT_MS);
+    function finish() {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      return true;
+    }
+    function fail(error: unknown) {
+      if (finish()) reject(error);
+    }
+    try {
+      invoke().then(value => {
+        if (finish()) resolve(value);
+      }, fail);
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
 export type AsrSessionIdentity = {engineId: AsrEngineId; sessionId: string; sessionRole: SessionRole};
 
 /**
@@ -51,23 +87,18 @@ export class AsrServiceImpl {
     return this.sessions.isActive(engineId, sessionId, sessionRole);
   }
 
-  /**
-   * Инициализация всех движков при старте приложения.
-   */
   async initAllEngines(reverseMode: boolean) {
-    console.log("🚀 Initializing ASR engines...");
+    await this.initializeSelectedEngine(readAsrConfiguration(reverseMode));
+  }
 
-    await RnJavaConnector.init();
-    const asrModelId = getAsrEngineId(reverseMode);
-    if (asrModelId === "vosk-en" || asrModelId === "vosk-ru") {
-      const defaultModelPath = await RnJavaConnector.prepareModel(asrModelId);
-      console.log("📦 Initial Vosk model prepared:", asrModelId, defaultModelPath);
+  async initializeSelectedEngine(config: AsrConfiguration) {
+    if (config.engineId.startsWith('openai-') && !config.apiKey) throw new Error('OpenAI API key is missing');
+    await this.requireStartupSuccess('init', () => RnJavaConnector.init());
+    await this.configureEngine(config, true);
+  }
 
-      console.log("📥 Loading initial model into native layer:", defaultModelPath);
-      await RnJavaConnector.loadModelForEngine(asrModelId, defaultModelPath);
-    }
-
-    console.log("✅ ASR engines ready:", SupportedEngines);
+  private async requireStartupSuccess(name: string, invoke: () => Promise<boolean>) {
+    if (await startupCall(name, invoke) !== true) throw new Error(`ASR ${name} failed`);
   }
 
   async shutdownAllEngines() {
@@ -98,19 +129,27 @@ export class AsrServiceImpl {
 
   // AIR03: Configure credentials/model and select the native ASR engine.
   async prepareEngine(engineId: AsrEngineId) {
-    if (engineId === "openai-en" || engineId === "openai-ru") {
-      const apiKey = getAppSettingValue<string>("openAiApiKey").trim();
-      if (!apiKey) throw new Error("OpenAI API key is missing");
-      await RnJavaConnector.setOpenAiApiKey(apiKey);
+    const apiKey = engineId.startsWith('openai-') ? getAppSettingValue<string>('openAiApiKey').trim() : undefined;
+    await this.configureEngine({engineId, apiKey}, false);
+  }
+
+  private async configureEngine({engineId, apiKey}: AsrConfiguration, startup: boolean) {
+    const call = (name: string, invoke: () => Promise<boolean>) =>
+      startup ? this.requireStartupSuccess(name, invoke) : invoke();
+    if (engineId.startsWith('openai-')) {
+      if (!apiKey) throw new Error('OpenAI API key is missing');
+      await call('setOpenAiApiKey', () => RnJavaConnector.setOpenAiApiKey(apiKey));
     }
 
-    if (engineId === "vosk-en" || engineId === "vosk-ru") {
-      const modelPath = await RnJavaConnector.prepareModel(engineId);
-      console.log("📦 Vosk model installed:", engineId, modelPath);
-      await RnJavaConnector.loadModelForEngine(engineId, modelPath);
+    if (engineId.startsWith('vosk-')) {
+      const prepare = (): Promise<string> => RnJavaConnector.prepareModel(engineId);
+      const modelPath = await (startup ? startupCall('prepareModel', prepare) : prepare());
+      if (startup && !modelPath?.trim()) throw new Error('ASR prepareModel returned no model path');
+      await call('loadModelForEngine', () => RnJavaConnector.loadModelForEngine(engineId, modelPath));
     }
 
-    await RnJavaConnector.setCurrentEngine(engineId);
+    // Android selection runs engine.init() and checks SpeechRecognizer availability without recording.
+    await call('setCurrentEngine', () => RnJavaConnector.setCurrentEngine(engineId));
     this.selectedEngine = engineId;
   }
 
