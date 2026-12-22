@@ -94,10 +94,23 @@ export async function openSpeechDb() {
   assertSpeechDbOperational();
   if (db) return db;
 
-  db = await SQLite.openDatabase({
+  const nativeDb = await SQLite.openDatabase({
     name: "speechtrainer.db",
     location: "default",
   });
+
+  // Every call is guarded, including callers that retained this handle before
+  // the fatal transition. This closes the shared entry point synchronously.
+  db = {
+    executeSql: (statement, params) => {
+      assertSpeechDbOperational();
+      return nativeDb.executeSql(statement, params);
+    },
+    transaction: (callback, error, success) => {
+      assertSpeechDbOperational();
+      return nativeDb.transaction(callback, error, success);
+    },
+  };
 
   return db;
 }
