@@ -521,7 +521,7 @@ export class SettingsSnapshotOutcomeUnknownError extends Error {
   readonly originalError: unknown;
 
   constructor(originalError: unknown) {
-    super('Settings snapshot transaction outcome is unknown');
+    super('Settings snapshot persistence outcome is unknown');
     this.name = 'SettingsSnapshotOutcomeUnknownError';
     this.originalError = originalError;
   }
