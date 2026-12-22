@@ -1,15 +1,20 @@
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
-import {beforeEach, describe, expect, it, jest} from '@jest/globals';
+import {afterEach, beforeEach, describe, expect, it, jest} from '@jest/globals';
+import {Alert} from 'react-native';
+import {createTrainingCommandRuntime} from '../src/application/TrainingCommandQueue';
+import {saveAppSettingsToDb} from '../src/db/settings';
 import App from '../App';
 
+const createRuntime = () => createTrainingCommandRuntime(async () => ({}), () => true);
+let mockRuntime: ReturnType<typeof createRuntime>;
 const mockClearPendingTrainingCommands = jest.fn();
 const mockLoadTaskSnapshot = jest.fn<(...args: unknown[]) => Promise<{reverseMode: boolean}>>();
 const mockReadConfig = jest.fn((reverse: boolean) => ({engineId: reverse ? 'vosk-ru' : 'vosk-en', apiKey: ''}));
 const mockSelect = jest.fn<() => Promise<{status: string; phraseUid: string}>>();
 const mockRows = jest.fn<() => Promise<{uid: string}[]>>();
 const mockWaitReady = jest.fn<() => Promise<void>>();
-const mockInitialize = jest.fn();
+const mockInitialize = jest.fn<(...args: unknown[]) => Promise<void>>();
 let mockCompleteSettingsSave: (() => void) | null = null;
 let mockSettingsSaveStarted: (() => void) | null = null;
 
@@ -25,7 +30,7 @@ jest.mock('react-native-paper', () => {
       ReactModule.createElement(Native.Text, {testID: 'active-route'}, route.key),
       renderScene({route, jumpTo: jest.fn()}));
   };
-  return {BottomNavigation, Text: Native.Text, MD3DarkTheme: {}, PaperProvider: ({children}: any) => children};
+  return {BottomNavigation, Text: Native.Text, Button: Native.Text, MD3DarkTheme: {}, PaperProvider: ({children}: any) => children};
 });
 jest.mock('../src/components/SpeechTrainerPhrase', () => ({__esModule: true, default: () => null}));
 jest.mock('../src/components/Settings', () => ({Settings: (props: any) => require('react').createElement('Settings', props)}));
@@ -39,9 +44,9 @@ jest.mock('../src/speech/asr/AsrService', () => ({
 jest.mock('../src/speech/tts/TtsService', () => ({TtsService: {waitReady: () => mockWaitReady()}}));
 jest.mock('../src/db/speechDb', () => ({loadAllPhrases: () => mockRows()}));
 jest.mock('../src/db/settings', () => ({
-  getTaskTrainingFatalState: () => null,
-  subscribeTaskTrainingFatalState: () => () => undefined,
-  enterTaskTrainingFatalState: (reason: unknown) => { throw reason; },
+  getTaskTrainingFatalState: () => mockRuntime.getFatalState(),
+  subscribeTaskTrainingFatalState: (listener: () => void) => mockRuntime.subscribeFatalState(listener),
+  enterTaskTrainingFatalState: (reason: unknown) => mockRuntime.enterFatalState(reason),
   clearPendingTrainingCommands: (...args: unknown[]) => mockClearPendingTrainingCommands(...args),
   runTaskTrainingCommand: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({})),
   saveAppSettingsToDb: jest.fn((beforeRelease?: () => void) => new Promise<void>(resolve => {
@@ -70,6 +75,9 @@ function deferred<T>() {
 describe('App navigation lifecycle', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRuntime = createRuntime();
+    mockInitialize.mockResolvedValue(undefined);
+    jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     mockReadConfig.mockImplementation(reverse => ({engineId: reverse ? 'vosk-ru' : 'vosk-en', apiKey: ''}));
     mockSelect.mockResolvedValue({status: 'selected', phraseUid: 'a'});
     mockRows.mockResolvedValue([{uid: 'a'}]);
@@ -77,6 +85,84 @@ describe('App navigation lifecycle', () => {
     mockLoadTaskSnapshot.mockResolvedValue({reverseMode: true});
     mockCompleteSettingsSave = null;
     mockSettingsSaveStarted = null;
+  });
+
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  async function openChangedSettings() {
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => { tree = renderer.create(<App />); });
+    await act(async () => { tree.root.findByProps({testID: 'nav-settings'}).props.onPress(); });
+    mockReadConfig.mockClear().mockReturnValue({engineId: 'android-ru', apiKey: ''});
+    mockInitialize.mockClear();
+    const leave = tree.root.findByProps({testID: 'nav-main'}).props.onPress;
+    const route = () => tree.root.findByProps({testID: 'active-route'}).props.children;
+    return {tree, leave, route};
+  }
+
+  it('waits for one confirmed save and ignores extra taps during save and startup', async () => {
+    const {tree, leave, route} = await openChangedSettings();
+    const initialized = deferred<void>();
+    mockInitialize.mockReturnValueOnce(initialized.promise);
+    await act(async () => { leave(); leave(); });
+    expect(route()).toBe('settings');
+    expect(mockReadConfig).not.toHaveBeenCalled();
+    await act(async () => { mockCompleteSettingsSave?.(); });
+    expect(mockInitialize).toHaveBeenCalledWith(expect.objectContaining({engineId: 'android-ru'}));
+    await act(async () => { leave(); initialized.resolve(); });
+    expect(saveAppSettingsToDb).toHaveBeenCalledTimes(1);
+    expect(mockInitialize).toHaveBeenCalledTimes(1);
+    expect(route()).toBe('main');
+    expect(Alert.alert).not.toHaveBeenCalled();
+    act(() => tree.unmount());
+  });
+
+  it('stays on Settings after a failed save and starts only after a successful manual retry', async () => {
+    const {tree, leave, route} = await openChangedSettings();
+    const error = new Error('Settings snapshot was not committed');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.mocked(saveAppSettingsToDb).mockRejectedValueOnce(error);
+    await act(async () => { leave(); });
+    expect(warn).toHaveBeenCalledWith('Failed to save app settings', error);
+    expect(Alert.alert).toHaveBeenCalledWith('Settings not saved', expect.stringContaining('retry saving'));
+    expect(route()).toBe('settings');
+    expect(mockRuntime.getFatalState()).toBeNull();
+    expect(mockReadConfig).not.toHaveBeenCalled();
+    await act(async () => { leave(); });
+    expect(saveAppSettingsToDb).toHaveBeenCalledTimes(2);
+    expect(mockInitialize).not.toHaveBeenCalled();
+    await act(async () => { mockCompleteSettingsSave?.(); });
+    expect(mockInitialize).toHaveBeenCalledTimes(1);
+    expect(route()).toBe('main');
+    expect(Alert.alert).toHaveBeenCalledTimes(1);
+    act(() => tree.unmount());
+  });
+
+  it('keeps the runtime fatal screen for a fatal SQLite save failure', async () => {
+    const {tree, leave} = await openChangedSettings();
+    const error = Object.assign(new Error('SQLite callback timeout'), {requiresFatalShutdown: true});
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.mocked(saveAppSettingsToDb).mockImplementationOnce(() =>
+      mockRuntime.run('save-app-settings', () => { throw error; }));
+    await act(async () => { leave(); });
+    expect(mockRuntime.getFatalState()?.reason).toBe(error);
+    expect(mockReadConfig).not.toHaveBeenCalled();
+    expect(Alert.alert).not.toHaveBeenCalled();
+    expect(tree.root.findAllByProps({children: 'Critical application error'}).length).toBeGreaterThan(0);
+    act(() => tree.unmount());
+  });
+
+  it('reports startup failure after a confirmed save without a save alert', async () => {
+    const {tree, leave} = await openChangedSettings();
+    const error = new Error('ASR init failed');
+    mockInitialize.mockRejectedValueOnce(error);
+    await act(async () => { leave(); });
+    await act(async () => { mockCompleteSettingsSave?.(); });
+    expect(mockInitialize).toHaveBeenCalledTimes(1);
+    expect(mockRuntime.getFatalState()?.reason).toBe(error);
+    expect(Alert.alert).not.toHaveBeenCalled();
+    expect(tree.root.findAllByProps({children: 'Critical application error'}).length).toBeGreaterThan(0);
+    act(() => tree.unmount());
   });
 
   it('waits for the confirmed task snapshot before initializing ASR with its direction', async () => {

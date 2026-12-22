@@ -1,4 +1,4 @@
-import { BackHandler, Text as NativeText, View, useColorScheme, useWindowDimensions } from 'react-native';
+import { Alert, BackHandler, Text as NativeText, View, useColorScheme, useWindowDimensions } from 'react-native';
 import { useEffect, useMemo, useState, useRef } from 'react';
 import SpeechTrainerPhrase from './src/components/SpeechTrainerPhrase';
 import { registerDebugApi } from './src/debug/registerDebugApi';
@@ -118,6 +118,13 @@ export default function App() {
           await saveAppSettingsToDb(nextPage === 'task' ? clearTrainingCommands : undefined);
         } catch (error) {
           console.warn('Failed to save app settings', error);
+          if (isReady()) {
+            Alert.alert(
+              'Settings not saved',
+              'You’re still on Settings. Select the destination again to retry saving.',
+            );
+          }
+          return;
         }
         if (!await run('settings')) {
           setCurrPage('main');
