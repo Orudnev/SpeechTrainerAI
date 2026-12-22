@@ -19,14 +19,14 @@ import type {SharedTaskSnapshot} from '../application/AppContext';
 import { initSpeechDb } from '../db/speechDb';
 import { synchCloudToLocal, synchLocalToCloud } from '../debug/debugCommands';
 
-export function Settings() {
+export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const app = useContext(AppContext);
     const directionChangeInFlight = useRef(false);
     const [taskSnapshot, setTaskSnapshot] = useState<SharedTaskSnapshot | null>(
         () => app?.taskState.getTaskSnapshot() ?? null,
     );
     const screenSize = useWindowDimensions();
-    const [hasData, setHasData] = useState(false);
+    const [hasData, setHasData] = useState(Boolean(onContinue));
     const [, setSettingsVersion] = useState(0);
     const [commandStage, setCommandStage] = useState<'idle' | 'processing'>('idle');
     const [asrModelType, setAsrModelType] = useState(getAppSettingValue<string>('asrModelType'));
@@ -46,6 +46,7 @@ export function Settings() {
     }, [app?.taskState]);
 
     useEffect(() => {
+        if (onContinue) return;
         async function load() {
             await initSpeechDb();
             await loadAppSettingsFromDb();
@@ -71,7 +72,7 @@ export function Settings() {
                     </Toolbar>
                     <ScrollView contentContainerStyle={styles.content}>
                         <View style={styles.labelWithControl}>
-                            <Text style={styles.label}>ASR engine</Text>
+                            <Text style={[styles.label, onContinue && styles.startupLabel]}>ASR engine</Text>
                             <SegmentedButtons
                                 style={{ width: 300 }}
                                 value={asrModelType}
@@ -100,7 +101,7 @@ export function Settings() {
                         </View>
                         {asrModelType === 'openai' && (
                             <>
-                                <Text style={styles.sectionTitle}>OpenAI API key</Text>
+                                <Text style={[styles.sectionTitle, onContinue && styles.startupLabel]}>OpenAI API key</Text>
                                 <TextInput
                                     mode="outlined"
                                     value={openAiApiKeyDraft}
@@ -117,7 +118,10 @@ export function Settings() {
                                 />
                             </>
                         )}
-                        <View style={styles.rowBetween}>
+                        {onContinue && (
+                            <Button mode="contained" onPress={onContinue}>Save and continue</Button>
+                        )}
+                        {!onContinue && <View style={styles.rowBetween}>
                             <Text style={styles.label}>reverseMode</Text>
                             {taskSnapshot && <Switch
                                     value={taskSnapshot.reverseMode}
@@ -143,9 +147,9 @@ export function Settings() {
                                         });
                                     }}
                                 />}
-                        </View>
+                        </View>}
 
-                        {fullAccess && (
+                        {!onContinue && fullAccess && (
                             <>
                                 <Text style={styles.sectionTitle}>rowsCloudDataSource</Text>
                                 <TextInput
@@ -225,6 +229,9 @@ const styles = StyleSheet.create({
     },
     label: {
         fontSize: 18,
+    },
+    startupLabel: {
+        color: '#fff',
     },
     sectionTitle: {
         fontSize: 16,

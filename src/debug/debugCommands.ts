@@ -5,8 +5,6 @@ import {
 } from "../db/settings";
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import {
-  initSpeechDb,
-  seedSpeechDbIfEmpty,
   loadAllPhrases,
   openSpeechDb,
   generatePseudoUniqueId,
@@ -22,7 +20,6 @@ import {
   SendDatabaseToCloud,
 } from "../helpers/webApiWrapper";
 import { AsrService } from "../speech/asr/AsrService";
-import { dataRows } from "./testPhraseData";
 import { get } from "react-native/Libraries/TurboModule/TurboModuleRegistry";
 import { SiwcStreamTest, SiwcTest } from "../OAuth/siwc";
 import { TrainerActions } from "../speech/actions/TrainerActions";
@@ -30,32 +27,12 @@ import { SoundEffectsService } from "../speech/sound/SoundEffectsService";
 
 export {fireSpeechResultEvent, startCommandSession, stopCommandSession} from './debugSpeech';
 
-export async function dropPhrasesTable() {
-  const db = await openSpeechDb();
-
-  await db.executeSql("DROP TABLE IF EXISTS phrases;");
-
-  console.log("💥 Table phrases dropped");
-}
+export {dropPhrasesTable, reseedDb} from "../db/speechDb";
 
 export async function clearDb() {
   const db = await openSpeechDb();
   await db.executeSql("DELETE FROM phrases;");
   console.log("🧹 Database cleared");
-}
-
-export async function reseedDb() {
-  await dropPhrasesTable();
-  await initSpeechDb();
-  const db = await openSpeechDb();
-  for (const item of dataRows.data) {
-    await db.executeSql(
-      `INSERT INTO phrases(uid, topic, q, a)
-         VALUES(?, ?, ?, ?);`,
-      [item.Uid, item.SheetName, item.Ru, item.En]
-    );
-  }
-  console.log("🌱 Database reseeded");
 }
 
 export async function synchCloudToLocal() {

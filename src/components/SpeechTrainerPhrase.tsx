@@ -12,7 +12,6 @@ import LinearGradient from 'react-native-linear-gradient';
 
 import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
-import { TtsService } from '../speech/tts/TtsService';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
 import { CommandAsrSessionManager } from '../speech/commands/CommandAsrSessionManager';
@@ -26,9 +25,6 @@ import { SoundEffectsService } from '../speech/sound/SoundEffectsService';
 import {registerDebugCommandSessionControls} from '../debug/debugSpeech';
 
 import {
-  initSpeechDb,
-  seedSpeechDbIfEmpty,
-  loadAllPhrases,
   SpItem,
   Tvariant,
   toReverse,
@@ -41,9 +37,6 @@ import { VariantPicker } from './VariantPicker';
 import Toolbar from './Toolbar';
 import { Appbar, FAB, Portal, Modal } from 'react-native-paper';
 import { AppContext } from '../../App';
-import {
-  loadAppSettingsFromDb,
-} from '../db/settings';
 import {
   LearnTask,
 } from '../helpers/getNextItemUid';
@@ -66,10 +59,13 @@ export type VariantStat = {
 
 type ComparisonInput = Pick<AsrResultEvent, 'type' | 'text'> & Partial<Pick<AsrResultEvent, 'engineId' | 'sessionId' | 'sessionRole'>>;
 
-export default function SpeechTrainerPhrase() {
+export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpItem[]}) {
   const ctx = useContext(AppContext);
-  const trainerPageActive = ctx?.currPage === 'main';
+  const initialTaskSnapshot = ctx?.taskState.getTaskSnapshot();
+  const trainerPageActive = ctx?.currPage === 'main' && ctx.startupStatus === 'ready';
+  const initialActivation = useRef(true);
   const trainerActiveRef = useRef(trainerPageActive);
+  const canTrain = () => trainerActiveRef.current && ctx?.isStartupReady() === true;
   const previousTrainerPageActiveRef = useRef(trainerPageActive);
   const trainerLifecycleGenerationRef = useRef(0);
   if (previousTrainerPageActiveRef.current !== trainerPageActive) {
@@ -84,20 +80,18 @@ export default function SpeechTrainerPhrase() {
   // ============================================================
   // Core trainer state
   // ============================================================
-  const [items, setItems] = useState<SpItem[]>([]);
+  const [items, setItems] = useState<SpItem[]>(initialItems);
   const itemsRef = useRef<SpItem[]>(items);
-  const phraseRowsLoadedRef = useRef(false);
   itemsRef.current = items;
-  const [phraseIndex, setPhraseIndex] = useState(-1);
+  const [phraseIndex, setPhraseIndex] = useState(() =>
+    findTrainerPhraseRowIndex(initialItems, initialTaskSnapshot?.phraseUid ?? null));
   const phraseIndexRef = useRef(phraseIndex);
   phraseIndexRef.current = phraseIndex;
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('idle');
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
-  const trainerSelectionReadyRef = useRef(false);
-  const [ttsInitialized, setTtsInitialized] = useState(false);
-  const [reverseMode, setReverseMode] = useState(() => ctx?.taskState.getTaskSnapshot()?.reverseMode ?? false);
-  const initialTaskSnapshot = ctx?.taskState.getTaskSnapshot();
+  const trainerSelectionReadyRef = useRef(phraseIndex >= 0);
+  const [reverseMode, setReverseMode] = useState(() => initialTaskSnapshot?.reverseMode ?? false);
   const trainingEngineId = initialTaskSnapshot
     ? getAsrEngineId(initialTaskSnapshot.reverseMode)
     : null;
@@ -108,7 +102,10 @@ export default function SpeechTrainerPhrase() {
   };
   const [showCurrentItem, setShowCurrentItem] = useState(false);
   const [openWordCounter, setOpenWordCounter] = useState(0); // Счетчик для принудительного обновления при открытии слова
-  const [counterText,setCounterText] = useState("0/0");
+  const [counterText,setCounterText] = useState(() => {
+    const task = initialTaskSnapshot?.taskList.find(t => t.name === initialTaskSnapshot.selectedTaskName);
+    return task ? `${(reverseMode ? task.indr : task.indf) + 1}/${task.itemUids.length}` : '0/0';
+  });
   const updateCounterText = (task:LearnTask, directionIsReverse = reverseMode)=>{
     setCounterText(`${directionIsReverse?task.indr+1:task.indf+1}/${task.itemUids.length}`);
   };
@@ -126,7 +123,7 @@ export default function SpeechTrainerPhrase() {
   
   function captureTrainerActivationGuard() {
     return captureTrainerActivationGuardImpl(
-      () => trainerActiveRef.current,
+      canTrain,
       () => trainerLifecycleGenerationRef.current,
     );
   }
@@ -183,9 +180,9 @@ export default function SpeechTrainerPhrase() {
   // [CM_XA_01] [CS_XA_01] Проверяет Training Vosk identity перед запуском Command ASR.
   async function ensureCommandSession(
     trainingSession: Awaited<ReturnType<typeof AsrService.startSession>>,
-    isCancelled: () => boolean = () => !trainerActiveRef.current,
+    isCancelled: () => boolean = () => !canTrain(),
   ) {
-    if (!trainingSession || isCancelled() || !trainingSession.engineId.startsWith('vosk-')) return;
+    if (!canTrain() || !trainingSession || isCancelled() || !trainingSession.engineId.startsWith('vosk-')) return;
     if (trainingSession.engineId !== getConfirmedTrainingEngineId()
         || !AsrService.isActiveSession(trainingSession.engineId, trainingSession.sessionId, 'training')) return;
     if (isCancelled()) return;
@@ -216,7 +213,7 @@ export default function SpeechTrainerPhrase() {
       await speakAndListen(word, getConfirmedTrainingEngineId(), () => isCancelled() || !isCurrentActivation());
     },
     getTrainingEngineId: getConfirmedTrainingEngineId,
-    isActive: () => trainerActiveRef.current,
+    isActive: canTrain,
     nextPhrase: isCancelled => runNextPhraseAction(() => {
       if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return Promise.resolve(undefined);
       return ctx?.trainingController.nextPhrase(isCancelled) ?? Promise.resolve(undefined);
@@ -247,7 +244,7 @@ export default function SpeechTrainerPhrase() {
 
   useEffect(() => {
     if (!ctx) return;
-    return subscribeToTrainerPhraseChanges(ctx.taskState, () => trainerActiveRef.current, snapshot => {
+    return subscribeToTrainerPhraseChanges(ctx.taskState, canTrain, snapshot => {
       setReverseMode(snapshot.reverseMode);
       const directionChanged = snapshot.reverseMode !== reverseMode;
       if (directionChanged) {
@@ -257,7 +254,7 @@ export default function SpeechTrainerPhrase() {
         void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR after direction change', err));
         void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture after direction change', err));
       }
-      if (!trainerActiveRef.current) return;
+      if (!canTrain()) return;
       const task = snapshot.taskList.find(value => value.name === snapshot.selectedTaskName);
       if (!task) return;
       updateCounterText(task as LearnTask, snapshot.reverseMode);
@@ -274,7 +271,7 @@ export default function SpeechTrainerPhrase() {
   useEffect(() => {
     if (!ctx) return;
     return subscribeToTrainerTaskRevisionChanges(ctx.taskState, () => {
-      if (trainerActiveRef.current && phraseRowsLoadedRef.current) {
+      if (canTrain()) {
         void activateCurrentTaskItem(itemsRef.current);
       }
     });
@@ -289,30 +286,6 @@ export default function SpeechTrainerPhrase() {
 
 
 
-  // ============================================================
-  // Load DB
-  // ============================================================
-  useEffect(() => {
-    async function load() {
-      console.log('📦 Loading phrases from SQLite...');
-
-      await initSpeechDb();
-      await seedSpeechDbIfEmpty();
-      await loadAppSettingsFromDb().catch(err => {
-        console.warn('Failed to load app settings', err);
-      });
-
-      const data = await loadAllPhrases();
-      setItems(data);
-      itemsRef.current = data;
-      phraseRowsLoadedRef.current = true;
-      await activateCurrentTaskItem(data);
-
-    }
-
-    load();
-  }, []);
-
   useEffect(() => () => {
     const wasTrainerActive = trainerActiveRef.current;
     trainerActiveRef.current = false;
@@ -325,7 +298,11 @@ export default function SpeechTrainerPhrase() {
   }, []);
 
   useEffect(() => {
-    if (ctx?.currPage !== 'main' || !phraseRowsLoadedRef.current) {
+    if (initialActivation.current) {
+      initialActivation.current = false;
+      if (canTrain()) return; // Startup already activated the confirmed phrase.
+    }
+    if (!canTrain()) {
       void commandSessionManagerRef.current?.deactivate();
       if (ctx?.currPage !== 'main') {
         trainerActiveRef.current = false;
@@ -346,24 +323,11 @@ export default function SpeechTrainerPhrase() {
   }, [ctx?.currPage, trainingEngineId]);
 
   // ============================================================
-  // TTS ready
-  // ============================================================
-  useEffect(() => {
-    const sub = TtsService.waitReady().then(() => {
-      console.log('✅ TTS Ready');
-      setTtsInitialized(true);
-    });
-
-    return () => {
-      // no-op
-    };
-  }, []);
-
-  // ============================================================
   // ASR subscription (THE ONLY ONE)
   // ============================================================
   useEffect(() => {
     const unsubscribe = AsrService.subscribeResults(evt => {
+      if (!canTrain()) return;
       routeAsrResultByRole(evt, {
         command: commandEvent => commandSessionManagerRef.current?.handleResult(commandEvent),
         training: trainingEvent => handleTrainingAsrResult(trainingEvent, phaseRef.current === 'listening', {
@@ -428,6 +392,7 @@ export default function SpeechTrainerPhrase() {
   }, [currentAnswer]);
 
   useEffect(() => {
+    if (!canTrain()) return;
     const matchedWordCountBefore = compareEngineRef.current.getSnapshot().matchedWords.length;
     const phraseUidAtCompare = rawItem?.uid ?? null;
     const comparedEvent = lastAsrResult;
@@ -470,7 +435,12 @@ export default function SpeechTrainerPhrase() {
   // Trainer loop
   // ============================================================
   useEffect(() => {
-    if (!canStartTrainerSpeech(ttsInitialized, hasSelectedPhrase, ctx?.currPage === 'main', trainerSelectionReadyRef.current)) {
+    if (!canStartTrainerSpeech({
+      startupReady: canTrain(),
+      hasSelectedPhrase,
+      trainerActive: trainerPageActive,
+      activationReady: trainerSelectionReadyRef.current,
+    })) {
       if (!hasSelectedPhrase && ctx?.currPage === 'main') setPhase('idle');
       return;
     }
@@ -508,7 +478,7 @@ export default function SpeechTrainerPhrase() {
         void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
       }
     };
-  }, [phraseIndex, ttsInitialized, hasSelectedPhrase, currentQuestion, ctx?.currPage]);
+  }, [phraseIndex, hasSelectedPhrase, currentQuestion, ctx?.currPage, ctx?.startupStatus]);
 
 
 
@@ -631,6 +601,7 @@ export default function SpeechTrainerPhrase() {
   }
 
   async function handleSaveVariants(selected: string[]) {
+    if (!canTrain()) return;
     if (!rawItem || !currentWord) return;
 
     const prev = rawItem.variants ?? [];
@@ -672,7 +643,7 @@ export default function SpeechTrainerPhrase() {
     savedVariantsForCurrentWord.length > 0 || variantStatsFromASR.length > 0;
 
   async function handleStartListeningPress() {
-    if (phase !== 'idle' || !rawItem || !trainerActiveRef.current) {
+    if (phase !== 'idle' || !rawItem || !canTrain()) {
       return;
     }
     const isCurrentTrainerActivation = captureTrainerActivationGuard();
@@ -788,7 +759,7 @@ export default function SpeechTrainerPhrase() {
         }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Can't Remember" iconId='cantRemember' onPress={() => { void handleMatched(true).catch(() => undefined); }} width={isLandscape ? 120 : 150} />
         <SvgButton title="Open Word" iconId='openWord' onPress={() => {
-          if (!currentWord) return;
+          if (!canTrain() || !currentWord) return;
           lastAsrResultRoleRef.current = null;
           setLastAsrResult({
             type: 'final',

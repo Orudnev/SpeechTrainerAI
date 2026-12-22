@@ -15,6 +15,9 @@ export type PersistenceOutcome =
 
 export type TrainingCommandKind = 'application' | 'training';
 
+export type TrainingFatalState = Readonly<{reason: unknown; enteredAt: number}>;
+export type TrainingFatalListener = (state: TrainingFatalState) => void;
+
 export type ReconciliationToken = {
   readonly barrierId: number;
   readonly commandGeneration: number;
@@ -31,15 +34,20 @@ export type TrainingCommandRuntime = {
   run<T>(command: string, execute: (context: CommandContext) => Promise<T> | T, signal?: AbortSignal, kind?: TrainingCommandKind): Promise<T>;
   clearPendingTrainingCommands(reason?: unknown): number;
   assertActiveContext(context: CommandContext): void;
+  reportUnknownPersistence(context: CommandContext, cause: unknown): void;
   isActiveContext(context: CommandContext): boolean;
   getActiveBarrier(): Readonly<ReconciliationBarrier> | null;
   getReconciliationDiagnostics(): ReconciliationDiagnostic[];
   retryPendingReconciliation(): Promise<void>;
   cancelActiveReconciliation(): void;
   shutdown(reason?: unknown): void;
+  enterFatalState(reason: unknown): void;
+  getFatalState(): TrainingFatalState | null;
+  subscribeFatalState(listener: TrainingFatalListener): () => void;
 };
 
 type QueueEntry = {
+  unknownPersistence?: {cause: unknown};
   command: string;
   generation: number;
   execute: (context: CommandContext) => Promise<unknown> | unknown;
@@ -64,16 +72,18 @@ export function createTrainingCommandRuntime<S>(
   publishRecoveredSnapshot: ReconciliationPublish<S>,
 ): TrainingCommandRuntime {
   const pending: QueueEntry[] = [];
-  const activeContexts = new WeakSet<object>();
+  const activeContexts = new WeakMap<object, QueueEntry>();
   let running = false;
   let closed = false;
+  let fatalState: TrainingFatalState | null = null;
+  const fatalListeners = new Set<TrainingFatalListener>();
   let nextCommandId = 1;
   let nextGeneration = 1;
   let activeBarrier: ReconciliationBarrier | null = null;
   let coordinator!: TrainingReconciliationCoordinator<S>;
 
   const assertActiveContext = (context: CommandContext): void => {
-    if (!context || !activeContexts.has(context as object)) {
+    if (fatalState || !context || !activeContexts.has(context as object)) {
       throw new Error('Task/Training mutation requires the active TrainingCommandQueue context');
     }
   };
@@ -105,10 +115,10 @@ export function createTrainingCommandRuntime<S>(
   };
 
   const pump = async (): Promise<void> => {
-    if (running || closed || activeBarrier) return;
+    if (running || closed || fatalState || activeBarrier) return;
     running = true;
     try {
-      while (!closed && !activeBarrier && pending.length > 0) {
+      while (!closed && !fatalState && !activeBarrier && pending.length > 0) {
         const entry = pending.shift()!;
         if (entry.signal && entry.abortListener) entry.signal.removeEventListener('abort', entry.abortListener);
         if (entry.cancelled) continue;
@@ -117,23 +127,43 @@ export function createTrainingCommandRuntime<S>(
           generation: entry.generation,
           command: entry.command,
         }) as CommandContext;
-        activeContexts.add(context as object);
+        activeContexts.set(context, entry);
         try {
           const result = await entry.execute(context);
-          if (isUnknownOutcome(result)) establishBarrier(entry, result.error);
+          if (fatalState) throw fatalState.reason;
+          if (!fatalState && isUnknownOutcome(result)) establishBarrier(entry, result.error);
           entry.resolve(result);
         } catch (error) {
+          if (requiresFatalShutdown(error)) enterFatalState(error);
           entry.reject(error);
-          if (requiresReconciliation(error)) establishBarrier(entry, error);
+          if (!fatalState && requiresReconciliation(error)) establishBarrier(entry, error);
         } finally {
           activeContexts.delete(context as object);
+          if (!fatalState && entry.unknownPersistence) establishBarrier(entry, entry.unknownPersistence.cause);
         }
       }
     } finally {
       running = false;
-      if (!closed && !activeBarrier && pending.length > 0) void pump();
+      if (!closed && !fatalState && !activeBarrier && pending.length > 0) void pump();
     }
   };
+
+  function enterFatalState(reason: unknown): void {
+    if (fatalState) return;
+    fatalState = Object.freeze({reason, enteredAt: Date.now()});
+    closed = true;
+    // Recovery cannot establish safety after an unknown transaction terminal state.
+    coordinator.cancelActiveRecovery();
+    for (const entry of pending.splice(0)) {
+      if (entry.signal && entry.abortListener) entry.signal.removeEventListener('abort', entry.abortListener);
+      if (!entry.cancelled) entry.reject(reason);
+    }
+    for (const listener of [...fatalListeners]) {
+      try { listener(fatalState); } catch (error) {
+        // An observer must not prevent the runtime from remaining fail-closed.
+      }
+    }
+  }
 
   const run = <T>(
     command: string,
@@ -141,6 +171,7 @@ export function createTrainingCommandRuntime<S>(
     signal?: AbortSignal,
     kind: TrainingCommandKind = 'application',
   ): Promise<T> => {
+    if (fatalState) return Promise.reject(fatalState.reason);
     if (closed) return Promise.reject(new Error('TrainingCommandQueue is shut down'));
     if (signal?.aborted) return Promise.reject(new Error(`Command cancelled before enqueue: ${command}`));
     return new Promise<T>((resolve, reject) => {
@@ -170,6 +201,22 @@ export function createTrainingCommandRuntime<S>(
 
   return {
     run,
+    enterFatalState,
+    getFatalState: () => fatalState,
+    subscribeFatalState(listener) {
+      fatalListeners.add(listener);
+      if (fatalState) listener(fatalState);
+      return () => fatalListeners.delete(listener);
+    },
+    // A use case can translate an unknown SQLite outcome into a domain result
+    // before pump sees it. Retire that context before starting recovery.
+    reportUnknownPersistence(context, cause) {
+      if (fatalState) return;
+      const entry = activeContexts.get(context);
+      if (!entry) return;
+      activeContexts.delete(context);
+      entry.unknownPersistence = {cause};
+    },
     clearPendingTrainingCommands: (reason?: unknown) => {
       const queuedTraining = pending.filter(entry => entry.kind === 'training');
       for (const entry of queuedTraining) {
@@ -183,11 +230,11 @@ export function createTrainingCommandRuntime<S>(
       return queuedTraining.length;
     },
     assertActiveContext,
-    isActiveContext: context => Boolean(context && activeContexts.has(context as object)),
+    isActiveContext: context => Boolean(!fatalState && context && activeContexts.has(context as object)),
     getActiveBarrier: () => activeBarrier,
     getReconciliationDiagnostics: () => coordinator.getDiagnostics(),
-    retryPendingReconciliation: () => coordinator.retryPending(),
-    cancelActiveReconciliation: () => coordinator.cancelActiveRecovery(),
+    retryPendingReconciliation: () => fatalState ? Promise.reject(fatalState.reason) : coordinator.retryPending(),
+    cancelActiveReconciliation: () => { if (!fatalState) coordinator.cancelActiveRecovery(); },
     shutdown: (reason = new Error('TrainingCommandQueue shut down')) => {
       if (closed) return;
       closed = true;
@@ -197,6 +244,11 @@ export function createTrainingCommandRuntime<S>(
       }
     },
   };
+}
+
+function requiresFatalShutdown(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' &&
+    (error as {requiresFatalShutdown?: unknown}).requiresFatalShutdown === true);
 }
 
 function requiresReconciliation(error: unknown): boolean {

@@ -1,5 +1,5 @@
 import {AppContextStore} from '../src/application/AppContext';
-import {jest} from '@jest/globals';
+import {describe, expect, it, jest} from '@jest/globals';
 import {canStartTrainerSpeech, findTrainerPhraseRowIndex, hasSelectedTrainerPhrase,
   captureTrainerActivationGuard, subscribeToTrainerPhraseChanges, subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
@@ -15,11 +15,15 @@ describe('Trainer task snapshot subscription', () => {
     expect(hasSelectedTrainerPhrase(items, -1)).toBe(false);
     expect(hasSelectedTrainerPhrase(items, 2)).toBe(false);
     expect(hasSelectedTrainerPhrase(items, 1)).toBe(true);
-    expect(canStartTrainerSpeech(true, false, true)).toBe(false);
-    expect(canStartTrainerSpeech(true, true, true)).toBe(true);
-    expect(canStartTrainerSpeech(true, true, true, false)).toBe(false);
-    expect(canStartTrainerSpeech(false, true, true)).toBe(false);
-    expect(canStartTrainerSpeech(true, true, false)).toBe(false);
+  });
+
+  it('requires unified startup readiness and a completed activation before scheduling speech', () => {
+    const ready = {startupReady: true, hasSelectedPhrase: true, trainerActive: true, activationReady: true};
+    expect(canStartTrainerSpeech({...ready, startupReady: false})).toBe(false);
+    expect(canStartTrainerSpeech(ready)).toBe(true);
+    expect(canStartTrainerSpeech({...ready, activationReady: false})).toBe(false);
+    expect(canStartTrainerSpeech({...ready, trainerActive: false})).toBe(false);
+    expect(canStartTrainerSpeech({...ready, hasSelectedPhrase: false})).toBe(false);
   });
 
   it('keeps callbacks from an old activation stale after the page becomes active again', () => {

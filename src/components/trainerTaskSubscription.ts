@@ -11,13 +11,15 @@ export function hasSelectedTrainerPhrase<T extends {uid: string}>(items: readonl
 }
 
 /** Shared gate used immediately before the Trainer loop can schedule TTS/ASR work. */
-export function canStartTrainerSpeech(
-  ttsReady: boolean,
-  hasSelectedPhrase: boolean,
-  trainerActive: boolean,
-  activationReady = true,
-): boolean {
-  return ttsReady && hasSelectedPhrase && trainerActive && activationReady;
+export function canStartTrainerSpeech({
+  startupReady, hasSelectedPhrase, trainerActive, activationReady,
+}: {
+  startupReady: boolean;
+  hasSelectedPhrase: boolean;
+  trainerActive: boolean;
+  activationReady: boolean;
+}): boolean {
+  return startupReady && hasSelectedPhrase && trainerActive && activationReady;
 }
 
 /** Captures one mounted Trainer activation so old async work stays stale after a quick return. */
