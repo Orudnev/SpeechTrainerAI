@@ -1,5 +1,6 @@
 import {describe, expect, it, jest} from '@jest/globals';
-import {createTrainingCommandRuntime, CommandContext} from '../src/application/TrainingCommandQueue';
+import {createTrainingCommandRuntime} from '../src/application/TrainingCommandQueue';
+import type {CommandContext} from '../src/application/TrainingCommandQueue';
 
 describe('TrainingCommandRuntime fatal state', () => {
   it('rejects pending and future commands, notifies listeners, and never starts recovery', async () => {
@@ -31,6 +32,7 @@ describe('TrainingCommandRuntime fatal state', () => {
     expect(readPersistedSnapshot).not.toHaveBeenCalled();
     expect(publishRecoveredSnapshot).not.toHaveBeenCalled();
     await expect(runtime.run('future', () => undefined)).rejects.toBe(fatal);
+    await expect(runtime.retryPendingReconciliation()).rejects.toBe(fatal);
 
     runtime.enterFatalState(new Error('second fatal event'));
     expect(listener).toHaveBeenCalledTimes(1);
