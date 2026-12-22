@@ -138,7 +138,7 @@ export function createTrainingCommandRuntime<S>(
           if (!fatalState && requiresReconciliation(error)) establishBarrier(entry, error);
         } finally {
           activeContexts.delete(context as object);
-          if (entry.unknownPersistence) establishBarrier(entry, entry.unknownPersistence.cause);
+          if (!fatalState && entry.unknownPersistence) establishBarrier(entry, entry.unknownPersistence.cause);
         }
       }
     } finally {
