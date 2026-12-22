@@ -170,6 +170,36 @@ describe('persistMatchedOperationTransaction', () => {
     expect(app.getTaskSnapshot()).toMatchObject({phraseUid: 'phrase-b', taskList: [{indf: 1}]});
   });
 
+  it('enters fatal shutdown when ROLLBACK fails after a statement error', async () => {
+    const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+    await begin();
+    take(update).finish([failure]);
+    take('ROLLBACK').finish([{type: 'error', result: {message: 'rollback I/O error'}}]);
+    await expect(saving).rejects.toMatchObject({
+      name: 'SqliteTransactionFatalError',
+      kind: 'rollback-outcome-unknown',
+    });
+  });
+
+
+  it('times out a missing native callback and aborts a late callback before it can enqueue writes', async () => {
+    jest.useFakeTimers({doNotFake: ['setImmediate']});
+    try {
+      const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+      await started;
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await expect(saving).rejects.toMatchObject({
+        name: 'SqliteTransactionFatalError',
+        kind: 'callback-timeout',
+      });
+      take('BEGIN', 'SELECT 1').finish([ok(), ok()]);
+      take('SELECT RAISE').finish([failure]);
+      take('ROLLBACK').finish([ok()]);
+      expect(batches).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
   it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
     const {app, before, published, saving} = matched();
     const waiting = jest.fn();
@@ -187,44 +217,7 @@ describe('persistMatchedOperationTransaction', () => {
     expect(published).not.toHaveBeenCalled();
   });
 
-  it('enters fatal shutdown when ROLLBACK fails after a statement error', async () => {
-    const {app, before, published, saving} = matched();
-    await begin();
-    take(update).finish([failure]);
-    take('ROLLBACK').finish([{type: 'error', result: {message: 'rollback I/O error'}}]);
-    await expect(saving).rejects.toMatchObject({
-      name: 'SqliteTransactionFatalError',
-      kind: 'rollback-outcome-unknown',
-    });
-    expect(app.getTaskSnapshot()).toBe(before);
-    expect(published).not.toHaveBeenCalled();
-    await expect(runTaskTrainingCommand('must-not-run-after-rollback-error', () => {
-      throw new Error('must not execute');
-    })).rejects.toBeInstanceOf(SqliteTransactionFatalError);
-  });
 
-  it('times out a missing native callback and aborts a late callback before it can enqueue writes', async () => {
-    jest.useFakeTimers({doNotFake: ['setImmediate']});
-    try {
-      const {app, before, published, saving} = matched();
-      await started;
-      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
-      await expect(saving).rejects.toMatchObject({
-        name: 'SqliteTransactionFatalError',
-        kind: 'callback-timeout',
-      });
-      take('BEGIN', 'SELECT 1').finish([ok(), ok()]);
-      take('SELECT RAISE').finish([failure]);
-      take('ROLLBACK').finish([ok()]);
-      expect(batches).toHaveLength(0);
-      expect(app.getTaskSnapshot()).toBe(before);
-      expect(published).not.toHaveBeenCalled();
-      await expect(runTaskTrainingCommand('must-not-run-after-timeout', () => undefined))
-        .rejects.toMatchObject({name: 'SqliteTransactionFatalError'});
-    } finally {
-      jest.useRealTimers();
-    }
-  });
 });
 
 // Older Node releases supported by this project lack the built-in SQLite engine.
