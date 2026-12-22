@@ -71,11 +71,24 @@ export type SpItemResult = Pick<
 >;
 
 let db: SQLiteDatabase | null = null;
+let speechDbFatalReason: unknown = null;
+
+/** Permanently blocks new database access for the lifetime of this JS process. */
+export function markSpeechDbFatalState(reason: unknown): void {
+  if (speechDbFatalReason === null) speechDbFatalReason = reason;
+}
+
+function assertSpeechDbOperational(): void {
+  if (speechDbFatalReason !== null) {
+    throw speechDbFatalReason;
+  }
+}
 
 /**
  * Open database
  */
 export async function openSpeechDb() {
+  assertSpeechDbOperational();
   if (db) return db;
 
   db = await SQLite.openDatabase({
