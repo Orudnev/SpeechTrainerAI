@@ -619,7 +619,7 @@ describe('task cursor settings persistence', () => {
     await replace;
   });
 
-  test('cancelled recovery cannot issue a stale DELETE after retry', async () => {
+  test('retry waits for a cancelled SELECT and skips its stale cleanup', async () => {
     const read = runTaskTrainingCommand('startup', readTaskSettingsSnapshot);
     (await next(select)).reject(new Error('read failed'));
     await expect(read).rejects.toBeInstanceOf(SettingsSnapshotOutcomeUnknownError);
@@ -627,11 +627,62 @@ describe('task cursor settings persistence', () => {
     cancelTaskTrainingReconciliation();
     const retry = retryTaskTrainingReconciliation();
     await tick();
-    queries[2].resolve();
-    await retry;
+    expect(queries.map(q => q.sql)).toEqual([select, select]);
     stale.resolve({rows: rowList([old, newer])});
-    await tick();
+    const fresh = await next(select);
+    expect(published).not.toHaveBeenCalled();
+    fresh.resolve();
+    await retry;
     expect(queries.map(q => q.sql)).toEqual([select, select, select]);
+    expect(published).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(['resolve', 'reject'])('retry waits for cancelled recovery DELETE (%s) before admitting C', async outcome => {
+    table = [old, newer];
+    await runTaskTrainingCommand('unknown-write', () => ({status: 'unknown', error: new Error('lost response')}));
+    await readSnapshot();
+    const pendingDelete = await next(cleanup, [4]);
+    const generation = diagnostic().recoveryGeneration;
+    cancelTaskTrainingReconciliation();
+    const finished = jest.fn();
+    const retry = retryTaskTrainingReconciliation().then(finished);
+    const write = applyAppSettingsPayload({...confirmedTaskState(), fullAccess: true});
+    await tick();
+    expect(queries.map(q => q.sql)).toEqual([select, cleanup]);
+    expect(table).toEqual([old, newer]);
+    expect(finished).not.toHaveBeenCalled();
+    expect(published).not.toHaveBeenCalled();
+
+    if (outcome === 'resolve') pendingDelete.resolve();
+    else pendingDelete.reject(new Error('old DELETE failed'));
+    const fresh = await next(select);
+    expect(table).toEqual(outcome === 'resolve' ? [old] : [old, newer]);
+    expect(published).not.toHaveBeenCalled();
+    expect(finished).not.toHaveBeenCalled();
+    expect(queries.map(q => q.sql)).toEqual([select, cleanup, select]);
+    fresh.resolve();
+    if (outcome === 'reject') {
+      const freshDelete = await next(cleanup, [4]);
+      expect(published).not.toHaveBeenCalled();
+      expect(finished).not.toHaveBeenCalled();
+      freshDelete.resolve();
+    }
+    await retry;
+    expect(diagnostic().recoveryGeneration).toBeGreaterThan(generation);
+    expect(published).toHaveBeenCalledTimes(1);
+    expect(published).toHaveBeenCalledWith([{...task, indf: 1}], task.name, expect.any(Number), false);
+    expect(table).toEqual([old]);
+    const insert = await next(insertSql);
+    expect(JSON.parse(String(insert.params[0]))).toMatchObject({fullAccess: true});
+    insert.resolve();
+    (await next(cleanup, [10])).resolve();
+    await write;
+    await tick();
+    expect(queries.map(q => q.sql)).toEqual([
+      select, cleanup, select, ...(outcome === 'reject' ? [cleanup] : []), insertSql, cleanup,
+    ]);
+    expect(queries.every(q => q.settled)).toBe(true);
+    expect(table).toEqual([{rowid: 10, settings: insert.params[0]}]);
     expect(published).toHaveBeenCalledTimes(1);
   });
 

@@ -1,3 +1,4 @@
+import {describe, expect, test} from '@jest/globals';
 import {createTrainingCommandRuntime, CommandContext} from '../src/application/TrainingCommandQueue';
 
 function deferred<T>() {
@@ -124,7 +125,7 @@ describe('TrainingCommandRuntime FIFO and reconciliation', () => {
     expect(publications).toBe(1);
   });
 
-  test('cancelled recovery cannot publish; retry generation supersedes its late result', async () => {
+  test('concurrent retries wait for cancelled recovery and publish only the fresh result', async () => {
     const oldRead = deferred<Snapshot>();
     let readCount = 0;
     const published: string[] = [];
@@ -136,13 +137,20 @@ describe('TrainingCommandRuntime FIFO and reconciliation', () => {
     await expect(first).rejects.toMatchObject({requiresReconciliation: true});
     await flush();
     runtime.cancelActiveReconciliation();
-    await runtime.retryPendingReconciliation();
-    oldRead.resolve({value: 'old'});
+    const retry = runtime.retryPendingReconciliation();
+    expect(runtime.retryPendingReconciliation()).toBe(retry);
     await flush();
+    expect(readCount).toBe(1);
+    expect(runtime.getActiveBarrier()).not.toBeNull();
+    expect(published).toEqual([]);
+    oldRead.resolve({value: 'old'});
+    await retry;
+    expect(readCount).toBe(2);
+    expect(runtime.getActiveBarrier()).toBeNull();
     expect(published).toEqual(['new']);
   });
 
-  test('late recovery from an older barrier cannot overwrite state or release a newer barrier', async () => {
+  test('a second barrier can start only after the cancelled read and its retry finish', async () => {
     const oldRead = deferred<Snapshot>();
     const newBarrierRead = deferred<Snapshot>();
     let reads = 0;
@@ -165,16 +173,16 @@ describe('TrainingCommandRuntime FIFO and reconciliation', () => {
     await expect(first).rejects.toMatchObject({requiresReconciliation: true});
     const firstBarrier = runtime.getActiveBarrier()!;
     runtime.cancelActiveReconciliation();
-    await runtime.retryPendingReconciliation();
+    const retry = runtime.retryPendingReconciliation();
+    await flush();
+    expect(runtime.getActiveBarrier()).toBe(firstBarrier);
+    expect(state).toEqual({value: 'initial', revision: 0});
+    oldRead.resolve({value: 'stale-A'});
+    await retry;
     await flush();
     const secondBarrier = runtime.getActiveBarrier()!;
     expect(secondBarrier.id).not.toBe(firstBarrier.id);
     expect(state).toEqual({value: 'confirmed-A', revision: 1});
-
-    oldRead.resolve({value: 'stale-A'});
-    await flush();
-    expect(state).toEqual({value: 'confirmed-A', revision: 1});
-    expect(runtime.getActiveBarrier()?.id).toBe(secondBarrier.id);
 
     newBarrierRead.resolve({value: 'confirmed-B'});
     await expect(second).rejects.toMatchObject({requiresReconciliation: true});

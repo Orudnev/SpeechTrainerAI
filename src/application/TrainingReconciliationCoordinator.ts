@@ -21,7 +21,11 @@ export type ReconciliationDiagnostic = {
   error?: unknown;
 };
 
-type RecoveryExecution = {promise: Promise<void>; controller: AbortController};
+type RecoveryExecution = {
+  promise: Promise<void>;
+  controller: AbortController;
+  retry?: Promise<void>;
+};
 
 /** Recovery owner. The only barrier release capability is the closure supplied by its runtime. */
 export class TrainingReconciliationCoordinator<S> {
@@ -51,23 +55,29 @@ export class TrainingReconciliationCoordinator<S> {
   }
 
   retryPending(): Promise<void> {
-    if (!this.pendingBarrier) return Promise.resolve();
-    const current = this.inFlight.get(this.pendingBarrier.id);
-    if (current) return current.promise;
-    return this.startRecovery(this.pendingBarrier);
+    const barrier = this.pendingBarrier;
+    if (!barrier) return Promise.resolve();
+    const current = this.inFlight.get(barrier.id);
+    if (!current) return this.startRecovery(barrier);
+    if (!current.controller.signal.aborted) return current.promise;
+
+    // startRecovery unregisters the old execution on settlement. Both DELETE
+    // outcomes require a fresh read, shared by all callers waiting to retry.
+    const restart = () => {
+      if (this.pendingBarrier === barrier) return this.startRecovery(barrier);
+    };
+    return current.retry ??= current.promise.then(restart, restart);
   }
 
   cancelActiveRecovery(): void {
     for (const [barrierId, execution] of this.inFlight) {
       execution.controller.abort();
-      // The cancelled read may remain unresolved. Let an explicit retry start a
-      // newer generation; the old token is prevented from publishing on return.
-      this.inFlight.delete(barrierId);
+      // Abort suppresses publication but cannot stop SQL already sent to SQLite.
+      // Keep the execution in flight until readPersistedSnapshot settles.
       const diagnostic = this.diagnostics.get(barrierId);
       if (diagnostic?.state === 'pending') {
         diagnostic.state = 'cancelled';
-        diagnostic.completedAt = Date.now();
-        diagnostic.detail = 'Recovery was cancelled; the queue barrier remains active';
+        diagnostic.detail = 'Cancellation requested; waiting for recovery to finish';
       }
     }
   }
