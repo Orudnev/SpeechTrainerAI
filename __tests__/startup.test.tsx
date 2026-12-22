@@ -163,6 +163,30 @@ it('does not start recovery or ASR on failed initial hydration', async () => {
   expect(bridge.init).not.toHaveBeenCalled();
 });
 
+it('accepts an empty task after TTS and phrase loading without selecting a fallback row', async () => {
+  controller.selectCurrentPhrase.mockReturnValue({status: 'empty', phraseUid: null});
+  await mount();
+  expect(TtsService.waitReady).toHaveBeenCalledTimes(1);
+  expect(loadAllPhrases).toHaveBeenCalledTimes(1);
+  expect(controller.selectCurrentPhrase).toHaveBeenCalledTimes(1);
+  expect(startup.state.status).toBe('ready');
+  expect(startup.isReady()).toBe(true);
+  expect(mockRuntime.getFatalState()).toBeNull();
+});
+
+it.each([
+  {status: 'no-task', phraseUid: null},
+  {status: 'invalid-cursor', phraseUid: null},
+  {status: 'conflict', phraseUid: null},
+  {status: 'empty', phraseUid: 'a'},
+])('rejects invalid activation $status with phraseUid $phraseUid', async result => {
+  controller.selectCurrentPhrase.mockReturnValue(result);
+  await mount();
+  expect(startup.state.status).toBe('fatal');
+  expect(startup.isReady()).toBe(false);
+  expect(mockRuntime.getFatalState()?.reason).toEqual(new Error(`Startup phrase activation failed: ${result.status}`));
+});
+
 it('does not publish ready for a missing phrase', async () => {
   controller.selectCurrentPhrase.mockReturnValue({status: 'selected', phraseUid: 'missing'});
   await mount();

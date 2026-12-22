@@ -17,6 +17,7 @@ function sameConfiguration(a: AsrConfiguration | undefined, b: AsrConfiguration)
 
 async function activateCurrentTaskItem(items: SpItem[], controller: TrainingController) {
   const result = await controller.selectCurrentPhrase();
+  if (result.status === 'empty' && result.phraseUid === null) return;
   if (result.status !== 'selected' || !items.some(row => row.uid === result.phraseUid)) {
     throw new Error(`Startup phrase activation failed: ${result.status === 'selected' ? 'missing row' : result.status}`);
   }
