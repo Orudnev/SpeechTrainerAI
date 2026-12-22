@@ -6,6 +6,7 @@ import type {TrainingController} from './TrainingController';
 import type {CommandContext, TrainingCommandRuntime} from './TrainingCommandQueue';
 import type {AsrResultEvent} from '../speech/asr/types';
 import {runTaskTrainingCommand} from '../db/settings';
+import {SqliteTransactionFatalError} from '../db/speechDb';
 import {buildResultUpdate} from '../helpers/buildResultUpdate';
 
 export type MatchedIntent = Readonly<{
@@ -65,6 +66,9 @@ export class MatchedOperationUseCase {
       }
       // TaskManager publishes the confirmed snapshot only after the SQLite transaction commits.
       return {status: 'committed', snapshot: result.snapshot, itemPatch: patch} as const;
-    }, undefined, 'application').catch(reason => ({status: 'not-committed' as const, reason}));
+    }, undefined, 'application').catch(reason => {
+      if (reason instanceof SqliteTransactionFatalError) throw reason;
+      return {status: 'not-committed' as const, reason};
+    });
   }
 }
