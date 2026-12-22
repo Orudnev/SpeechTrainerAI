@@ -144,7 +144,7 @@ describe('persistMatchedOperationTransaction', () => {
     const saving = persistMatchedOperationTransaction(item, result, {});
     await started;
     take('BEGIN', 'SELECT 1').finish([failure, ok()]);
-    take('ROLLBACK').finish([failure]);
+    take('ROLLBACK').finish([ok()]);
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
   });
 
