@@ -182,6 +182,31 @@ describe('persistMatchedOperationTransaction', () => {
   });
 
 
+  it('fails closed when the COMMIT callback is missing, even if it arrives late as success', async () => {
+    jest.useFakeTimers({doNotFake: ['setImmediate']});
+    try {
+      const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+      await begin();
+      take(update).finish([ok({rowsAffected: 1})]);
+      take(history).finish([ok({rowsAffected: 1})]);
+      take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
+      take(cleanup).finish([ok({rowsAffected: 0})]);
+      const commit = take('COMMIT');
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await expect(saving).rejects.toMatchObject({
+        name: 'SqliteTransactionFatalError',
+        kind: 'callback-timeout',
+      });
+      // The DB may already have committed. A late success must not revive the
+      // operation's Promise or permit publication in the current process.
+      commit.finish([ok()]);
+      await tick();
+      expect(batches).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('times out a missing native callback and aborts a late callback before it can enqueue writes', async () => {
     jest.useFakeTimers({doNotFake: ['setImmediate']});
     try {
