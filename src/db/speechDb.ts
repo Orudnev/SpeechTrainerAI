@@ -319,6 +319,16 @@ export async function persistMatchedOperationTransaction(
   }
 
   return new Promise((resolve, reject) => {
+    const expireWatchdog = () => {
+      timedOut = true;
+      rejectOnce(new SqliteTransactionFatalError('callback-timeout', new Error(
+        `No transaction callback within ${MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS} ms`,
+      )));
+    };
+    const armWatchdog = () => {
+      clearWatchdog();
+      watchdog = setTimeout(expireWatchdog, MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+    };
     const resolveOnce = (value: {status: 'committed'} | {status: 'not-committed'; reason: unknown}) => {
       if (settled) return;
       settled = true;
@@ -332,41 +342,47 @@ export async function persistMatchedOperationTransaction(
       reject(error);
     };
 
-    db.transaction((transaction: SQLiteTransaction) => {
-      // Start only once the transaction leaves the driver's queue. This avoids
-      // treating ordinary queue wait time as a missing native callback.
-      watchdog = setTimeout(() => {
-        timedOut = true;
-        rejectOnce(new SqliteTransactionFatalError('callback-timeout', new Error(
-          `No transaction terminal callback within ${MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS} ms`,
-        )));
-      }, MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
-
-      // BEGIN shares its native batch with the initial statements. Keep that
-      // batch read-only so a failed BEGIN cannot leave an autocommitted UPDATE.
-      transaction.executeSql('SELECT 1', [], tx => {
+    // This first deadline also detects a transaction that never leaves the
+    // driver's per-database queue. It is reset when the transaction callback
+    // begins, so queue wait and native execution each get a bounded interval.
+    armWatchdog();
+    try {
+      db.transaction((transaction: SQLiteTransaction) => {
+        clearWatchdog();
         if (timedOut) {
-          requestLateRollback(tx);
+          requestLateRollback(transaction);
           return;
         }
-        tx.executeSql(
-          `UPDATE phrases
-            SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
-            WHERE uid=?`,
-          statistics, insertHistory,
-        );
-      });
-    },
-    error => {
-      if (timedOut) return;
-      const classification = classifySqliteTransactionFailure(error);
-      if (classification.kind === 'not-committed') {
-        resolveOnce({status: 'not-committed', reason: error});
-        return;
-      }
-      rejectOnce(new SqliteTransactionFatalError(classification.kind, error));
-    },
-    () => resolveOnce({status: 'committed'}));
+        armWatchdog();
+
+        // BEGIN shares its native batch with the initial statements. Keep that
+        // batch read-only so a failed BEGIN cannot leave an autocommitted UPDATE.
+        transaction.executeSql('SELECT 1', [], tx => {
+          if (timedOut) {
+            requestLateRollback(tx);
+            return;
+          }
+          tx.executeSql(
+            `UPDATE phrases
+              SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
+              WHERE uid=?`,
+            statistics, insertHistory,
+          );
+        });
+      },
+      error => {
+        if (timedOut) return;
+        const classification = classifySqliteTransactionFailure(error);
+        if (classification.kind === 'not-committed') {
+          resolveOnce({status: 'not-committed', reason: error});
+          return;
+        }
+        rejectOnce(new SqliteTransactionFatalError(classification.kind, error));
+      },
+      () => resolveOnce({status: 'committed'}));
+    } catch (error) {
+      rejectOnce(new SqliteTransactionFatalError('unclassified-outcome', error));
+    }
   });
 }
 
