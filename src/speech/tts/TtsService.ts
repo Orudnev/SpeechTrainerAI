@@ -1,6 +1,7 @@
 import { NativeModules, DeviceEventEmitter } from "react-native";
 
 const { RnJavaConnector } = NativeModules;
+export const TTS_READY_TIMEOUT_MS = 15_000;
 
 class TtsServiceImpl {
   private ready = false;
@@ -25,24 +26,33 @@ class TtsServiceImpl {
     });
   }
 
-  async waitReady(): Promise<void> {
-    if (this.ready) return;
-
-    const nativeReady = await RnJavaConnector.isTtsReady();
-    if (nativeReady) {
-      this.ready = true;
-      return;
-    }
-
+  waitReady(): Promise<void> {
     if (this.waiting) return this.waiting;
+    if (this.ready) return Promise.resolve();
 
-    this.waiting = new Promise((resolve) => {
-      const sub = DeviceEventEmitter.addListener("TtsReady", () => {
-        this.ready = true;
-        this.waiting = null;
-        sub.remove();
-        resolve();
-      });
+    let subscription: {remove(): void} | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    this.waiting = new Promise<void>((resolve, reject) => {
+      subscription = DeviceEventEmitter.addListener('TtsReady', () => resolve());
+      timer = setTimeout(() => reject(new Error(
+        `TTS readiness timed out after ${TTS_READY_TIMEOUT_MS} ms`,
+      )), TTS_READY_TIMEOUT_MS);
+
+      const fail = (error: unknown) => reject(new Error(`Native isTtsReady failed: ${String(error)}`));
+      try {
+        RnJavaConnector.isTtsReady().then((ready: boolean) => {
+          if (ready) resolve();
+        }, fail);
+      } catch (error) {
+        fail(error);
+      }
+    }).then(() => {
+      // Only the first signal can settle the promise and update cached readiness.
+      this.ready = true;
+    }).finally(() => {
+      subscription?.remove();
+      clearTimeout(timer);
+      this.waiting = null;
     });
 
     return this.waiting;

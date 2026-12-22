@@ -12,7 +12,7 @@ import LinearGradient from 'react-native-linear-gradient';
 
 import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
-import { TtsService } from '../speech/tts/TtsService';
+import { useTrainerTtsReady } from './useTrainerTtsReady';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
 import { CommandAsrSessionManager } from '../speech/commands/CommandAsrSessionManager';
@@ -95,7 +95,7 @@ export default function SpeechTrainerPhrase() {
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const trainerSelectionReadyRef = useRef(false);
-  const [ttsInitialized, setTtsInitialized] = useState(false);
+  const ttsInitialized = useTrainerTtsReady(ctx?.reportStartupFailure);
   const [reverseMode, setReverseMode] = useState(() => ctx?.taskState.getTaskSnapshot()?.reverseMode ?? false);
   const initialTaskSnapshot = ctx?.taskState.getTaskSnapshot();
   const trainingEngineId = initialTaskSnapshot
@@ -351,20 +351,6 @@ export default function SpeechTrainerPhrase() {
   }, [ctx?.currPage, trainingEngineId]);
 
   // ============================================================
-  // TTS ready
-  // ============================================================
-  useEffect(() => {
-    const sub = TtsService.waitReady().then(() => {
-      console.log('✅ TTS Ready');
-      setTtsInitialized(true);
-    });
-
-    return () => {
-      // no-op
-    };
-  }, []);
-
-  // ============================================================
   // ASR subscription (THE ONLY ONE)
   // ============================================================
   useEffect(() => {
@@ -475,7 +461,13 @@ export default function SpeechTrainerPhrase() {
   // Trainer loop
   // ============================================================
   useEffect(() => {
-    if (!canStartTrainerSpeech(ttsInitialized, hasSelectedPhrase, ctx?.currPage === 'main', trainerSelectionReadyRef.current)) {
+    if (!canStartTrainerSpeech({
+      ttsReady: ttsInitialized,
+      trainerDataReady: ctx?.trainerDataReady ?? false,
+      hasSelectedPhrase,
+      trainerActive: trainerPageActive,
+      activationReady: trainerSelectionReadyRef.current,
+    })) {
       if (!hasSelectedPhrase && ctx?.currPage === 'main') setPhase('idle');
       return;
     }
@@ -513,7 +505,7 @@ export default function SpeechTrainerPhrase() {
         void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
       }
     };
-  }, [phraseIndex, ttsInitialized, hasSelectedPhrase, currentQuestion, ctx?.currPage]);
+  }, [phraseIndex, ttsInitialized, hasSelectedPhrase, currentQuestion, ctx?.currPage, ctx?.trainerDataReady]);
 
 
 

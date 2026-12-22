@@ -75,7 +75,7 @@ export default function App() {
   }, [taskManager, taskState]);
 
   const reportTrainerDataReady = () => setTrainerDataReady(true);
-  const reportStartupFailure = (reason: unknown) => enterTaskTrainingFatalState(reason);
+  const reportStartupFailure = enterTaskTrainingFatalState;
   const compactTrainerNav = isLandscape && currPage === 'main';
   const navigationIndex = useMemo(
     () => {
@@ -134,7 +134,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, reportTrainerDataReady, reportStartupFailure }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, trainerDataReady, reportTrainerDataReady, reportStartupFailure }}>
         <View
           style={{
             flex: 1,
