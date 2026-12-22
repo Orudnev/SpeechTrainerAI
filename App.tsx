@@ -48,22 +48,40 @@ export default function App() {
     [taskManager, taskState, trainingController]);
   const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
     [taskManager, trainingController, taskState]);
+  const [fatalState, setFatalState] = useState(() => getTaskTrainingFatalState());
+  const [startupReady, setStartupReady] = useState(false);
+  const [currPage, setCurrPage] = useState<TPages>('main');
+
+  useEffect(() => subscribeTaskTrainingFatalState(setFatalState), []);
+
   useEffect(() => {
+    let active = true;
     void (async () => {
       try {
         const snapshot = await runTaskTrainingCommand(
           'load-task-manager-snapshot', context => taskManager.load(context),
         );
         await AsrService.initAllEngines(snapshot.reverseMode);
+        if (active) setStartupReady(true);
       } catch (error) {
-        console.warn('Failed to load task snapshot or initialize ASR engines', error);
+        enterTaskTrainingFatalState(error);
       }
     })();
     if (__DEV__) {
       registerDebugApi(taskState);
     }
-  }, [taskManager]);
-  const [currPage, setCurrPage] = useState<TPages>('main');
+    return () => { active = false; };
+  }, [taskManager, taskState]);
+
+  const compactTrainerNav = isLandscape && currPage === 'main';
+  const navigationIndex = useMemo(
+    () => {
+      const index = APP_ROUTES.findIndex(route => route.key === currPage);
+      return index >= 0 ? index : 0;
+    },
+    [currPage],
+  );
+
   if (fatalState) {
     return (
       <PaperProvider theme={MD3DarkTheme}>
@@ -88,15 +106,6 @@ export default function App() {
       </PaperProvider>
     );
   }
-
-  const compactTrainerNav = isLandscape && currPage === 'main';
-  const navigationIndex = useMemo(
-    () => {
-      const index = APP_ROUTES.findIndex(route => route.key === currPage);
-      return index >= 0 ? index : 0;
-    },
-    [currPage],
-  );
 
   async function handlePageChange(nextPage: TPages) {
     if (currPage === nextPage) {
