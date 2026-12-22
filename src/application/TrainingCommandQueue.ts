@@ -130,7 +130,8 @@ export function createTrainingCommandRuntime<S>(
         activeContexts.set(context, entry);
         try {
           const result = await entry.execute(context);
-          if (isUnknownOutcome(result)) establishBarrier(entry, result.error);
+          if (fatalState) throw fatalState.reason;
+          if (!fatalState && isUnknownOutcome(result)) establishBarrier(entry, result.error);
           entry.resolve(result);
         } catch (error) {
           if (requiresFatalShutdown(error)) enterFatalState(error);
@@ -210,6 +211,7 @@ export function createTrainingCommandRuntime<S>(
     // A use case can translate an unknown SQLite outcome into a domain result
     // before pump sees it. Retire that context before starting recovery.
     reportUnknownPersistence(context, cause) {
+      if (fatalState) return;
       const entry = activeContexts.get(context);
       if (!entry) return;
       activeContexts.delete(context);
@@ -231,8 +233,8 @@ export function createTrainingCommandRuntime<S>(
     isActiveContext: context => Boolean(!fatalState && context && activeContexts.has(context as object)),
     getActiveBarrier: () => activeBarrier,
     getReconciliationDiagnostics: () => coordinator.getDiagnostics(),
-    retryPendingReconciliation: () => coordinator.retryPending(),
-    cancelActiveReconciliation: () => coordinator.cancelActiveRecovery(),
+    retryPendingReconciliation: () => fatalState ? Promise.reject(fatalState.reason) : coordinator.retryPending(),
+    cancelActiveReconciliation: () => { if (!fatalState) coordinator.cancelActiveRecovery(); },
     shutdown: (reason = new Error('TrainingCommandQueue shut down')) => {
       if (closed) return;
       closed = true;
