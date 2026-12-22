@@ -229,24 +229,48 @@ export async function persistMatchedOperationTransaction(
   const uid = srcItem.uid;
   const db = await openSpeechDb();
   const newResultRow = {...srcItem, ...result};
+  // Prepare values before BEGIN. The driver logs exceptions in statement
+  // success callbacks without treating them as transaction failures.
+  const settings = JSON.stringify(settingsPayload);
+  const history = [uid, newResultRow.tsf ?? 0, newResultRow.tsr ?? 0,
+    MSS(newResultRow, false), MSS(newResultRow, true)];
+  const statistics = [result.cntf ?? 0, result.cntr ?? 0, result.df ?? 0, result.dr ?? 0,
+    result.dwf ?? 0, result.dwr ?? 0, result.tsf ?? 0, result.tsr ?? 0,
+    result.correctf ?? 0, result.correctr ?? 0, result.streakf ?? 0,
+    result.streakr ?? 0, result.intf ?? 0, result.intr ?? 0, uid];
+
+  function cleanSettings(tx: SQLiteTransaction, inserted: {insertId?: number; rowsAffected: number}) {
+    const id = inserted.insertId;
+    if (inserted.rowsAffected !== 1 || typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
+      // 6.0.1 aborts on SQL errors, not JS throws. RAISE outside a trigger
+      // always fails preparation, forcing the driver's normal ROLLBACK path.
+      tx.executeSql("SELECT RAISE(ABORT, 'Invalid appSettings insert result');", []);
+      return;
+    }
+    tx.executeSql('DELETE FROM appSettings WHERE rowid <> ?;', [id]);
+  }
+
+  function insertSettings(tx: SQLiteTransaction) {
+    tx.executeSql('INSERT INTO appSettings(settings) VALUES(?);', [settings], cleanSettings);
+  }
+
+  function insertHistory(tx: SQLiteTransaction) {
+    tx.executeSql('INSERT INTO result(uid, tsf, tsr, mssf, mssr) VALUES (?, ?, ?, ?, ?);',
+      history, insertSettings);
+  }
+
   return new Promise(resolve => {
     db.transaction((transaction: SQLiteTransaction) => {
-      transaction.executeSql(
-        `UPDATE phrases
-          SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
-          WHERE uid=?`,
-        [result.cntf ?? 0, result.cntr ?? 0, result.df ?? 0, result.dr ?? 0,
-          result.dwf ?? 0, result.dwr ?? 0, result.tsf ?? 0, result.tsr ?? 0,
-          result.correctf ?? 0, result.correctr ?? 0, result.streakf ?? 0,
-          result.streakr ?? 0, result.intf ?? 0, result.intr ?? 0, uid],
-      );
-      transaction.executeSql(
-        `INSERT INTO result(uid, tsf, tsr, mssf, mssr) VALUES (?, ?, ?, ?, ?);`,
-        [uid, newResultRow.tsf ?? 0, newResultRow.tsr ?? 0,
-          MSS(newResultRow, false), MSS(newResultRow, true)],
-      );
-      transaction.executeSql('DELETE FROM appSettings;');
-      transaction.executeSql('INSERT INTO appSettings(settings) VALUES(?);', [JSON.stringify(settingsPayload)]);
+      // BEGIN shares its native batch with the initial statements. Keep that
+      // batch read-only so a failed BEGIN cannot leave an autocommitted UPDATE.
+      transaction.executeSql('SELECT 1', [], tx => {
+        tx.executeSql(
+          `UPDATE phrases
+            SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
+            WHERE uid=?`,
+          statistics, insertHistory,
+        );
+      });
     },
     error => resolve({status: 'not-committed', reason: error}),
     () => resolve({status: 'committed'}));
