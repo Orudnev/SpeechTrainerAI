@@ -220,6 +220,30 @@ export async function saveResult(
   console.log(`saveResult() : ${newResultRow.a} \r\nmssf:${MSS(newResultRow, false)}, ${MSS(newResultRow, true)}`);
 }
 
+import {classifySqliteTransactionFailure} from './sqliteTransactionOutcome';
+
+export const MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS = 60_000;
+
+export type SqliteTransactionFatalKind =
+  | 'commit-outcome-unknown'
+  | 'rollback-outcome-unknown'
+  | 'unclassified-outcome'
+  | 'callback-timeout';
+
+export class SqliteTransactionFatalError extends Error {
+  readonly requiresFatalShutdown = true;
+
+  constructor(
+    readonly kind: SqliteTransactionFatalKind,
+    readonly originalError: unknown,
+  ) {
+    super(kind === 'callback-timeout'
+      ? `SQLite transaction did not complete within ${MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS} ms`
+      : `SQLite transaction ended with an unconfirmed outcome: ${kind}`);
+    this.name = 'SqliteTransactionFatalError';
+  }
+}
+
 /** Writes every persistent effect of one matched operation in a single SQLite transaction. */
 export async function persistMatchedOperationTransaction(
   srcItem: SpItem,
@@ -240,6 +264,10 @@ export async function persistMatchedOperationTransaction(
     result.streakr ?? 0, result.intf ?? 0, result.intr ?? 0, uid];
 
   function cleanSettings(tx: SQLiteTransaction, inserted: {insertId?: number; rowsAffected: number}) {
+    if (timedOut) {
+      requestLateRollback(tx);
+      return;
+    }
     const id = inserted.insertId;
     if (inserted.rowsAffected !== 1 || typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
       // 6.0.1 aborts on SQL errors, not JS throws. RAISE outside a trigger
@@ -251,19 +279,77 @@ export async function persistMatchedOperationTransaction(
   }
 
   function insertSettings(tx: SQLiteTransaction) {
+    if (timedOut) {
+      requestLateRollback(tx);
+      return;
+    }
     tx.executeSql('INSERT INTO appSettings(settings) VALUES(?);', [settings], cleanSettings);
   }
 
   function insertHistory(tx: SQLiteTransaction) {
+    if (timedOut) {
+      requestLateRollback(tx);
+      return;
+    }
     tx.executeSql('INSERT INTO result(uid, tsf, tsr, mssf, mssr) VALUES (?, ?, ?, ?, ?);',
       history, insertSettings);
   }
 
-  return new Promise(resolve => {
+  let timedOut = false;
+  let settled = false;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+
+  function clearWatchdog() {
+    if (watchdog !== undefined) {
+      clearTimeout(watchdog);
+      watchdog = undefined;
+    }
+  }
+
+  function requestLateRollback(tx: SQLiteTransaction) {
+    // The native request already in flight cannot be cancelled. If its callback
+    // arrives after timeout and the transaction is still open, enqueue a SQL
+    // failure so the driver's own abort path attempts ROLLBACK instead of
+    // committing only a prefix of the matched-operation statements.
+    try {
+      tx.executeSql("SELECT RAISE(ABORT, 'Matched transaction watchdog expired');", []);
+    } catch {
+      // The driver may already have finalized COMMIT/ROLLBACK. The outcome
+      // remains fatal and is recovered only by a fresh process on next launch.
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const resolveOnce = (value: {status: 'committed'} | {status: 'not-committed'; reason: unknown}) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
+      resolve(value);
+    };
+    const rejectOnce = (error: SqliteTransactionFatalError) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
+      reject(error);
+    };
+
     db.transaction((transaction: SQLiteTransaction) => {
+      // Start only once the transaction leaves the driver's queue. This avoids
+      // treating ordinary queue wait time as a missing native callback.
+      watchdog = setTimeout(() => {
+        timedOut = true;
+        rejectOnce(new SqliteTransactionFatalError('callback-timeout', new Error(
+          `No transaction terminal callback within ${MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS} ms`,
+        )));
+      }, MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+
       // BEGIN shares its native batch with the initial statements. Keep that
       // batch read-only so a failed BEGIN cannot leave an autocommitted UPDATE.
       transaction.executeSql('SELECT 1', [], tx => {
+        if (timedOut) {
+          requestLateRollback(tx);
+          return;
+        }
         tx.executeSql(
           `UPDATE phrases
             SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
@@ -272,8 +358,16 @@ export async function persistMatchedOperationTransaction(
         );
       });
     },
-    error => resolve({status: 'not-committed', reason: error}),
-    () => resolve({status: 'committed'}));
+    error => {
+      if (timedOut) return;
+      const classification = classifySqliteTransactionFailure(error);
+      if (classification.kind === 'not-committed') {
+        resolveOnce({status: 'not-committed', reason: error});
+        return;
+      }
+      rejectOnce(new SqliteTransactionFatalError(classification.kind, error));
+    },
+    () => resolveOnce({status: 'committed'}));
   });
 }
 
