@@ -1,4 +1,4 @@
-import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, markSpeechDbFatalState, SpItem, SpItemResult} from './speechDb';
+import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, registerSpeechDbRuntime, SpItem, SpItemResult} from './speechDb';
 import {SQLiteDatabase} from 'react-native-sqlite-storage';
 import type {TDiagramPeriodName} from '../helpers/statistics';
 import type {LearnTask} from '../helpers/getNextItemUid';
@@ -798,8 +798,7 @@ trainingRuntime = createTrainingCommandRuntime(
   publishRecoveredSnapshot,
 );
 
-// A fatal runtime transition also closes the shared SQLite entry point.
-trainingRuntime.subscribeFatalState(state => markSpeechDbFatalState(state.reason));
+registerSpeechDbRuntime(trainingRuntime);
 
 export function runTaskTrainingCommand<T>(
   command: string,

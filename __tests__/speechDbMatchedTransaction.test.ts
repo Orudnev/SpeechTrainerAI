@@ -190,11 +190,12 @@ describe('persistMatchedOperationTransaction', () => {
       const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
       await tick();
       expect(transaction).toHaveBeenCalledTimes(1);
-      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
-      await expect(saving).rejects.toMatchObject({
+      const timeout = expect(saving).rejects.toMatchObject({
         name: 'SqliteTransactionFatalError',
         kind: 'callback-timeout',
       });
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await timeout;
     } finally {
       transaction.mockRestore();
       jest.useRealTimers();
@@ -211,11 +212,12 @@ describe('persistMatchedOperationTransaction', () => {
       take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
       take(cleanup).finish([ok({rowsAffected: 0})]);
       const commit = take('COMMIT');
-      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
-      await expect(saving).rejects.toMatchObject({
+      const timeout = expect(saving).rejects.toMatchObject({
         name: 'SqliteTransactionFatalError',
         kind: 'callback-timeout',
       });
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await timeout;
       // The DB may already have committed. A late success must not revive the
       // operation's Promise or permit publication in the current process.
       commit.finish([ok()]);
@@ -231,11 +233,12 @@ describe('persistMatchedOperationTransaction', () => {
     try {
       const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
       await started;
-      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
-      await expect(saving).rejects.toMatchObject({
+      const timeout = expect(saving).rejects.toMatchObject({
         name: 'SqliteTransactionFatalError',
         kind: 'callback-timeout',
       });
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await timeout;
       take('BEGIN', 'SELECT 1').finish([ok(), ok()]);
       take('SELECT RAISE').finish([failure]);
       take('ROLLBACK').finish([ok()]);
@@ -245,55 +248,53 @@ describe('persistMatchedOperationTransaction', () => {
     }
   });
 
-
-;
-
-// Older Node releases supported by this project lack the built-in SQLite engine.
-const sqlite: typeof import('node:sqlite') | undefined = require('process').getBuiltinModule?.('node:sqlite');
-const sqliteTest = sqlite ? it : it.skip;
-sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON appSettings',
-  'DELETE ON appSettings', 'missing insertId'])('SQLite in memory: %s', async scenario => {
-  const db = new sqlite!.DatabaseSync(':memory:');
-  const commands: string[] = [];
-  NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
-    ({executes}: Pick<Batch, 'executes'>, finish: Batch['finish']) => {
-      finish(executes.map(({sql, params}) => {
-        commands.push(sql);
-        try {
-          const {changes, lastInsertRowid} = db.prepare(sql).run(...params);
-          const insertId = sql.startsWith('INSERT') && !(scenario === 'missing insertId' && sql.startsWith(insert))
-            ? Number(lastInsertRowid) : undefined;
-          return ok({rowsAffected: Number(changes), insertId});
-        } catch (error) {
-          return {type: 'error', result: {message: String(error)}};
-        }
-      }));
-    },
-  );
-  try {
-    await initSpeechDb();
-    db.exec(`
-      INSERT INTO phrases(uid, topic, q, a) VALUES ('phrase-a', 'topic', 'q', 'a');
-      INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older candidate');
-    `);
-    if (scenario.includes(' ON ')) {
-      db.exec(`CREATE TEMP TRIGGER fail_statement BEFORE ${scenario}
-        BEGIN SELECT RAISE(ABORT, 'injected statement failure'); END;`);
+  // Older Node releases supported by this project lack the built-in SQLite engine.
+  const sqlite: typeof import('node:sqlite') | undefined = require('process').getBuiltinModule?.('node:sqlite');
+  const sqliteTest = sqlite ? it : it.skip;
+  sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON appSettings',
+    'DELETE ON appSettings', 'missing insertId'])('SQLite in memory: %s', async scenario => {
+    const db = new sqlite!.DatabaseSync(':memory:');
+    const commands: string[] = [];
+    NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+      ({executes}: Pick<Batch, 'executes'>, finish: Batch['finish']) => {
+        finish(executes.map(({sql, params}) => {
+          commands.push(sql);
+          try {
+            const {changes, lastInsertRowid} = db.prepare(sql).run(...params);
+            const insertId = sql.startsWith('INSERT') && !(scenario === 'missing insertId' && sql.startsWith(insert))
+              ? Number(lastInsertRowid) : undefined;
+            return ok({rowsAffected: Number(changes), insertId});
+          } catch (error) {
+            return {type: 'error', result: {message: String(error)}};
+          }
+        }));
+      },
+    );
+    try {
+      await initSpeechDb();
+      db.exec(`
+        INSERT INTO phrases(uid, topic, q, a) VALUES ('phrase-a', 'topic', 'q', 'a');
+        INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older candidate');
+      `);
+      if (scenario.includes(' ON ')) {
+        db.exec(`CREATE TEMP TRIGGER fail_statement BEFORE ${scenario}
+          BEGIN SELECT RAISE(ABORT, 'injected statement failure'); END;`);
+      }
+      const rows = () => db.prepare('SELECT rowid, settings FROM appSettings ORDER BY rowid').all();
+      const before = rows();
+      const payload = {taskList: [{name: 'Practice', indf: 1}]};
+      const outcome = await persistMatchedOperationTransaction(item, result, payload);
+      const committed = scenario === 'commit';
+      expect(outcome.status).toBe(committed ? 'committed' : 'not-committed');
+      expect(commands.filter(sql => sql === 'BEGIN')).toHaveLength(1);
+      expect(commands[commands.length - 1]).toBe(committed ? 'COMMIT' : 'ROLLBACK');
+      expect(db.prepare('SELECT cntf FROM phrases').get()).toEqual({cntf: committed ? 1 : 0});
+      expect(db.prepare('SELECT uid FROM result').all()).toEqual(committed ? [{uid: item.uid}] : []);
+      expect(rows()).toEqual(committed ? [{rowid: 72, settings: JSON.stringify(payload)}] : before);
+    } finally {
+      db.close();
     }
-    const rows = () => db.prepare('SELECT rowid, settings FROM appSettings ORDER BY rowid').all();
-    const before = rows();
-    const payload = {taskList: [{name: 'Practice', indf: 1}]};
-    const outcome = await persistMatchedOperationTransaction(item, result, payload);
-    const committed = scenario === 'commit';
-    expect(outcome.status).toBe(committed ? 'committed' : 'not-committed');
-    expect(commands.filter(sql => sql === 'BEGIN')).toHaveLength(1);
-    expect(commands[commands.length - 1]).toBe(committed ? 'COMMIT' : 'ROLLBACK');
-    expect(db.prepare('SELECT cntf FROM phrases').get()).toEqual({cntf: committed ? 1 : 0});
-    expect(db.prepare('SELECT uid FROM result').all()).toEqual(committed ? [{uid: item.uid}] : []);
-    expect(rows()).toEqual(committed ? [{rowid: 72, settings: JSON.stringify(payload)}] : before);
-  } finally {
-    db.close();
-  }
+  });
 
   it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
     const db = await openSpeechDb();

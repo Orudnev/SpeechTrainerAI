@@ -20,7 +20,7 @@ jest.mock('react-native-paper', () => {
       ReactModule.createElement(Native.Text, {testID: 'active-route'}, route.key),
       renderScene({route, jumpTo: jest.fn()}));
   };
-  return {BottomNavigation, MD3DarkTheme: {}, PaperProvider: ({children}: any) => children};
+  return {BottomNavigation, Text: Native.Text, MD3DarkTheme: {}, PaperProvider: ({children}: any) => children};
 });
 jest.mock('../src/components/SpeechTrainerPhrase', () => ({__esModule: true, default: () => null}));
 jest.mock('../src/components/Settings', () => ({Settings: () => null}));
@@ -29,6 +29,9 @@ jest.mock('../src/components/TaskEditor', () => ({TaskEditor: () => null}));
 jest.mock('../src/debug/registerDebugApi', () => ({registerDebugApi: jest.fn()}));
 jest.mock('../src/speech/asr/AsrService', () => ({AsrService: {initAllEngines: (...args: unknown[]) => mockInitAllEngines(...args)}}));
 jest.mock('../src/db/settings', () => ({
+  getTaskTrainingFatalState: () => null,
+  subscribeTaskTrainingFatalState: () => () => undefined,
+  enterTaskTrainingFatalState: (reason: unknown) => { throw reason; },
   clearPendingTrainingCommands: (...args: unknown[]) => mockClearPendingTrainingCommands(...args),
   runTaskTrainingCommand: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({})),
   saveAppSettingsToDb: jest.fn((beforeRelease?: () => void) => new Promise<void>(resolve => {
@@ -80,7 +83,8 @@ describe('App navigation lifecycle', () => {
   });
 
   it('clears waiting training commands before direct entry into TaskEditor', async () => {
-    const tree = renderer.create(<App />);
+    let tree: any;
+    await act(async () => { tree = renderer.create(<App />); });
     await act(async () => { tree.root.findByProps({testID: 'nav-task'}).props.onPress(); });
 
     expect(mockClearPendingTrainingCommands).toHaveBeenCalledTimes(1);
@@ -91,7 +95,8 @@ describe('App navigation lifecycle', () => {
   it('clears waiting training commands as the settings save command releases before entering TaskEditor', async () => {
     const saveStarted = deferred<void>();
     mockSettingsSaveStarted = () => saveStarted.resolve();
-    const tree = renderer.create(<App />);
+    let tree: any;
+    await act(async () => { tree = renderer.create(<App />); });
 
     await act(async () => { tree.root.findByProps({testID: 'nav-settings'}).props.onPress(); });
     await act(async () => {

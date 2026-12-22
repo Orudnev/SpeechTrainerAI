@@ -1,6 +1,7 @@
 import SQLite, { SQLiteDatabase, SQLiteTransaction } from "react-native-sqlite-storage";
 import {classifySqliteTransactionFailure} from './sqliteTransactionOutcome';
-import { reseedDb } from "../debug/debugCommands";
+import { dataRows } from "../debug/testPhraseData";
+import type {TrainingCommandRuntime} from '../application/TrainingCommandQueue';
 import { getTaskMss } from "../tasks/taskScoring";
 
 SQLite.enablePromise(true);
@@ -70,49 +71,101 @@ export type SpItemResult = Pick<
   "cntf" | "cntr" | "df" | "dr" | "dwf" | "dwr" | "tsf" | "tsr" | "correctf" | "correctr" | "streakf" | "streakr" | "intf" | "intr"
 >;
 
-let db: SQLiteDatabase | null = null;
-let speechDbFatal = false;
-let speechDbFatalReason: unknown = null;
+export const MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS = 60_000;
 
-/** Permanently blocks new database access for the lifetime of this JS process. */
-export function markSpeechDbFatalState(reason: unknown): void {
-  if (speechDbFatal) return;
-  speechDbFatal = true;
-  speechDbFatalReason = reason;
+type FatalRuntime = Pick<TrainingCommandRuntime, 'getFatalState' | 'enterFatalState' | 'subscribeFatalState'>;
+let runtime: FatalRuntime | undefined;
+let db: SQLiteDatabase | null = null;
+let openingDb: Promise<SQLiteDatabase> | undefined;
+
+export function registerSpeechDbRuntime(owner: FatalRuntime): void {
+  if (runtime && runtime !== owner) throw new Error('SQLite runtime already registered');
+  runtime = owner;
 }
 
-function assertSpeechDbOperational(): void {
-  if (speechDbFatal) {
-    throw speechDbFatalReason;
+function operationalRuntime(): FatalRuntime {
+  if (!runtime) throw new Error('SQLite runtime is not registered');
+  const fatal = runtime.getFatalState();
+  if (fatal) throw fatal.reason;
+  return runtime;
+}
+
+export class SqliteCallbackTimeoutError extends Error {
+  readonly requiresFatalShutdown = true;
+  readonly kind = 'callback-timeout';
+
+  constructor(readonly operation: 'openDatabase' | 'executeSql') {
+    super(`SQLite ${operation} outcome unknown after ${MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS} ms`);
+    this.name = 'SqliteCallbackTimeoutError';
   }
 }
 
-/**
- * Open database
- */
-export async function openSpeechDb() {
-  assertSpeechDbOperational();
-  if (db) return db;
+// Start the deadline before dispatch, including time spent in the driver queue.
+// A fatal transition rejects all outstanding waits. It cannot cancel native SQL.
+function watchSqlite<T>(
+  operation: SqliteCallbackTimeoutError['operation'],
+  dispatch: () => Promise<T>,
+): Promise<T> {
+  const owner = operationalRuntime();
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) owner.enterFatalState(new SqliteCallbackTimeoutError(operation));
+    }, MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+    const unsubscribe = owner.subscribeFatalState(state => fail(state.reason));
 
-  const nativeDb = await SQLite.openDatabase({
-    name: "speechtrainer.db",
-    location: "default",
+    function finish(): boolean {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe();
+      return true;
+    }
+    function fail(error: unknown) {
+      if (finish()) reject(error);
+    }
+    try {
+      dispatch().then(value => {
+        if (finish()) resolve(value);
+      }, fail);
+    } catch (error) {
+      fail(error);
+    }
   });
+}
 
-  // Every call is guarded, including callers that retained this handle before
-  // the fatal transition. This closes the shared entry point synchronously.
-  db = {
-    executeSql: (statement, params) => {
-      assertSpeechDbOperational();
-      return nativeDb.executeSql(statement, params);
-    },
-    transaction: (callback, error, success) => {
-      assertSpeechDbOperational();
-      return nativeDb.transaction(callback, error, success);
-    },
-  };
+function openNativeDb(): Promise<SQLiteDatabase> {
+  // 6.0.1 resolves the Promise with a handle before native open succeeds.
+  // Only the explicit callbacks confirm open. Also observe setup rejections.
+  return new Promise((resolve, reject) => {
+    SQLite.openDatabase({name: 'speechtrainer.db', location: 'default'}, resolve, reject)
+      .catch(reject);
+  });
+}
 
-  return db;
+export function openSpeechDb(): Promise<SQLiteDatabase> {
+  try {
+    operationalRuntime();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  if (db) return Promise.resolve(db);
+  if (openingDb) return openingDb;
+
+  openingDb = watchSqlite('openDatabase', openNativeDb).then(nativeDb => {
+    operationalRuntime();
+    const handle: SQLiteDatabase = {
+      executeSql: (statement, params) =>
+        watchSqlite('executeSql', () => nativeDb.executeSql(statement, params)),
+      transaction: (callback, error, success) => {
+        operationalRuntime();
+        return nativeDb.transaction(callback, error, success);
+      },
+    };
+    db = handle;
+    return handle;
+  }).finally(() => { openingDb = undefined; });
+  return openingDb;
 }
 
 /**
@@ -249,8 +302,6 @@ export async function saveResult(
   );
   console.log(`saveResult() : ${newResultRow.a} \r\nmssf:${MSS(newResultRow, false)}, ${MSS(newResultRow, true)}`);
 }
-
-export const MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS = 60_000;
 
 export type SqliteTransactionFatalKind =
   | 'commit-outcome-unknown'
@@ -498,6 +549,28 @@ export function toReverse(item: SpItem): SpItem {
   };
 }
 
+
+export async function dropPhrasesTable() {
+  const db = await openSpeechDb();
+
+  await db.executeSql("DROP TABLE IF EXISTS phrases;");
+
+  console.log("💥 Table phrases dropped");
+}
+
+export async function reseedDb() {
+  await dropPhrasesTable();
+  await initSpeechDb();
+  const db = await openSpeechDb();
+  for (const item of dataRows.data) {
+    await db.executeSql(
+      `INSERT INTO phrases(uid, topic, q, a)
+         VALUES(?, ?, ?, ?);`,
+      [item.Uid, item.SheetName, item.Ru, item.En]
+    );
+  }
+  console.log("🌱 Database reseeded");
+}
 
 export async function seedSpeechDbIfEmpty() {
   const db = await openSpeechDb();

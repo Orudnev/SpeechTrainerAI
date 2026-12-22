@@ -28,7 +28,9 @@ declare module "react-native-sqlite-storage" {
   export function enablePromise(value: boolean): void;
 
   export function openDatabase(
-    params: OpenDatabaseParams
+    params: OpenDatabaseParams,
+    success?: (db: SQLiteDatabase) => void,
+    error?: (error: unknown) => void,
   ): Promise<SQLiteDatabase>;
 
   const SQLite: {

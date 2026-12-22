@@ -5,6 +5,7 @@ jest.mock('../src/db/speechDb', () => {
   return {
     initSpeechDb: jest.fn(async () => undefined),
     openSpeechDb: jest.fn(async () => mockDb),
+    registerSpeechDbRuntime: jest.fn(),
     __mockDb: mockDb,
   };
 });
