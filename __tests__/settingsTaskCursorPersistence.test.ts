@@ -190,7 +190,7 @@ describe('task cursor settings persistence', () => {
     control.resolve();
     await expect(applying).resolves.toMatchObject({status: 'applied-mirror-publication-failed'});
     expect(store.getTaskSnapshot()).toBe(candidate);
-    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(db.transaction).not.toHaveBeenCalled();
     expect(queries.map(query => query.sql)).toEqual([
       'INSERT INTO appSettings(settings) VALUES(?);', 'DELETE FROM appSettings WHERE rowid <> ?;',
     ]);
@@ -394,12 +394,15 @@ describe('task cursor settings persistence', () => {
 
   test('failed reverseMode persistence restores the actual previous persisted setting', async () => {
     const previous = getAppSettingValue<boolean>('reverseMode');
-    db.executeSql.mockResolvedValueOnce([{
-      rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: previous})})},
-    }]);
+    db.executeSql
+      .mockRejectedValueOnce(new Error('native INSERT outcome uncertain'))
+      .mockResolvedValueOnce([{
+        rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({
+          taskList: [{...task}], selectedTaskName: task.name, reverseMode: previous,
+        })})},
+      }]);
     const update = persistReverseModeForTest(!previous);
     await new Promise<void>(resolve => setImmediate(resolve));
-    control.reject(new Error('native transaction outcome uncertain'));
     await expect(update).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
@@ -416,14 +419,15 @@ describe('task cursor settings persistence', () => {
     control.resolve();
     await confirmedSave;
 
-    db.executeSql.mockResolvedValueOnce([{
-      rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({
-        taskList: [{...task}], selectedTaskName: task.name, reverseMode: false, fullAccess: true,
-      })})},
-    }]);
+    db.executeSql
+      .mockRejectedValueOnce(new Error('native INSERT outcome uncertain'))
+      .mockResolvedValueOnce([{
+        rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({
+          taskList: [{...task}], selectedTaskName: task.name, reverseMode: false, fullAccess: true,
+        })})},
+      }]);
     const reverseUpdate = persistReverseModeForTest(true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    control.reject(new Error('native transaction outcome uncertain'));
     await expect(reverseUpdate).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
     await flushAsyncQueueMicrotasks();
 
