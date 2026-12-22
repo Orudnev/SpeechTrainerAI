@@ -823,3 +823,15 @@ export function retryTaskTrainingReconciliation(): Promise<void> {
 export function cancelTaskTrainingReconciliation(): void {
   trainingRuntime.cancelActiveReconciliation();
 }
+
+export function enterTaskTrainingFatalState(reason: unknown): void {
+  trainingRuntime.enterFatalState(reason);
+}
+
+export function getTaskTrainingFatalState() {
+  return trainingRuntime.getFatalState();
+}
+
+export function subscribeTaskTrainingFatalState(listener: (state: import('../application/TrainingCommandQueue').TrainingFatalState) => void) {
+  return trainingRuntime.subscribeFatalState(listener);
+}
