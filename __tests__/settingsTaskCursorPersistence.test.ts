@@ -53,7 +53,7 @@ function confirmedTaskState(taskList: readonly LearnTask[] = [task], selectedTas
 
 function mockPersistedSettingsSnapshot(snapshot: Record<string, unknown>): void {
   db.executeSql.mockResolvedValueOnce([{
-    rows: {length: 1, item: () => ({settings: JSON.stringify(snapshot)})},
+    rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify(snapshot)})},
   }]);
 }
 
@@ -143,7 +143,7 @@ describe('task cursor settings persistence', () => {
     const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, context));
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
-    const insert = queries[1];
+    const insert = queries[0];
     expect(insert.sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
     const payload = JSON.parse(String(insert.params[0]));
     expect(payload.taskList[0].indf).toBe(1);
@@ -173,7 +173,7 @@ describe('task cursor settings persistence', () => {
     const candidate = preparation.value;
     expect(store.getTaskSnapshot()).toBe(original);
     queries[0].success?.(tx, {});
-    const payload = JSON.parse(String(queries[1].params[0]));
+    const payload = JSON.parse(String(queries[0].params[0]));
     expect(payload.taskList).toEqual(candidate.taskList);
     expect(payload.selectedTaskName).toBe(candidate.selectedTaskName);
     expect(payload.reverseMode).toBe(reverseMode);
@@ -218,7 +218,7 @@ describe('task cursor settings persistence', () => {
     const applying = apply.execute(projection);
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
-    const applyInsert = queries[1];
+    const applyInsert = queries[0];
     const applyPayload = JSON.parse(String(applyInsert.params[0]));
     expect(applyPayload).toMatchObject({selectedTaskName: taskB.name, taskList: [taskA, {
       ...taskB, selectedTopics: ['new-topic'], plannedDayItemCount: 4, itemUids: ['b-new'], indf: 0, indr: 0,
@@ -239,7 +239,7 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[saveStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    const savedPayload = JSON.parse(String(queries[saveStart + 1].params[0]));
+    const savedPayload = JSON.parse(String(queries[saveStart].params[0]));
     expect(savedPayload.selectedTaskName).toBe(taskB.name);
     expect(savedPayload.taskList.find((value: LearnTask) => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
     queries[saveStart + 1].success?.(tx, {});
@@ -490,7 +490,7 @@ describe('task cursor settings persistence', () => {
     expect(queries[queryStart].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     queries[queryStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    const nextSnapshot = JSON.parse(String(queries[queryStart + 1].params[0]));
+    const nextSnapshot = JSON.parse(String(queries[queryStart].params[0]));
     expect(nextSnapshot).toMatchObject({reverseMode: true, fullAccess: true});
     queries[queryStart + 1].success?.(tx, {});
     control.resolve();
@@ -516,7 +516,7 @@ describe('task cursor settings persistence', () => {
     await flushAsyncQueueMicrotasks();
     queries[queryStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
-    expect(JSON.parse(String(queries[queryStart + 1].params[0])).asrModelType).toBe('openai');
+    expect(JSON.parse(String(queries[queryStart].params[0])).asrModelType).toBe('openai');
     queries[queryStart + 1].success?.(tx, {});
     control.resolve();
     await nextSave;
@@ -535,7 +535,7 @@ describe('task cursor settings persistence', () => {
     await blocker;
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
-    const replacementSnapshot = JSON.parse(String(queries[1].params[0]));
+    const replacementSnapshot = JSON.parse(String(queries[0].params[0]));
     expect(replacementSnapshot.groupingPeriod).toBe('1 minute');
     queries[1].success?.(tx, {});
     control.resolve();
@@ -567,7 +567,7 @@ describe('task cursor settings persistence', () => {
       };
       callback(transaction);
       rollbackQueries[0].success?.(transaction, {});
-      const rollbackInsert = rollbackQueries[1];
+      const rollbackInsert = rollbackQueries[0];
       expect(JSON.parse(String(rollbackInsert.params[0])).taskList).toEqual([confirmedTask]);
       expect(JSON.parse(String(rollbackInsert.params[0]))).toMatchObject({selectedTaskName: 'Confirmed task', reverseMode: true});
       rollbackInsert.success?.(transaction, {});
@@ -614,7 +614,7 @@ describe('task cursor settings persistence', () => {
       callback(transaction);
       expect(compensationQueries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
       compensationQueries[0].success?.(transaction, {});
-      expect(JSON.parse(String(compensationQueries[1].params[0])).taskList[0].indf).toBe(0);
+      expect(JSON.parse(String(compensationQueries[0].params[0])).taskList[0].indf).toBe(0);
       return Promise.reject(new Error('compensating settings write failed'));
     });
 
