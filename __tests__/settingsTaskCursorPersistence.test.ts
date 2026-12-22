@@ -75,23 +75,29 @@ describe('task cursor settings persistence', () => {
         queries.push({sql, params, success});
       }),
     };
-    db.transaction.mockImplementation((callback: (transaction: any) => void, onError: (error: unknown) => void, onSuccess: () => void) => {
-      let resolvePromise!: () => void;
+    let nextRowId = 10;
+    db.executeSql.mockImplementation((sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('SELECT')) {
+        return Promise.resolve([{
+          rows: {length: 1, item: () => ({rowid: 1, settings: JSON.stringify({
+            taskList: [{...task}], selectedTaskName: task.name, reverseMode: false,
+          })})},
+        }]);
+      }
+      let resolvePromise!: (value: any) => void;
       let rejectPromise!: (error: unknown) => void;
-      const promise = new Promise<void>((resolve, reject) => {
+      const promise = new Promise<any>((resolve, reject) => {
         resolvePromise = resolve;
         rejectPromise = reject;
       });
-      callback(tx);
+      const query: Query = {sql, params, success: () => resolvePromise([{insertId: nextRowId++, rowsAffected: 1}])};
+      queries.push(query);
       control = {
-        resolve: () => { onSuccess?.(); resolvePromise(); },
-        reject: error => { onError?.(error); rejectPromise(error); },
+        resolve: () => resolvePromise([{insertId: nextRowId++, rowsAffected: 1}]),
+        reject: error => rejectPromise(error),
       };
       return promise;
     });
-    db.executeSql.mockResolvedValue([{
-      rows: {length: 1, item: () => ({settings: JSON.stringify({taskList: [{...task}], selectedTaskName: task.name, reverseMode: false})})},
-    }]);
     await setAppSettingValue('fullAccess', false);
     await setAppSettingValue('groupingPeriod', '1 minute');
     await setAppSettingValue('groupingScope', 'Phrase');
@@ -107,10 +113,10 @@ describe('task cursor settings persistence', () => {
     const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
     await new Promise<void>(resolve => setImmediate(resolve));
 
-    expect(queries[0].sql).toBe('DELETE FROM appSettings;');
+    expect(queries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     cancelled = true;
     queries[0].success?.(tx, {});
-    expect(queries[1].sql).toContain('__cancelled_task_cursor_write__');
+    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
     expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
     control.reject(new Error('transaction rolled back'));
 
@@ -124,10 +130,10 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
 
     queries[0].success?.(tx, {});
-    expect(queries[1].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
+    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
     cancelled = true;
     queries[1].success?.(tx, {});
-    expect(queries[2].sql).toContain('__cancelled_task_cursor_write__');
+    expect(queries[2].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
     control.reject(new Error('transaction rolled back'));
 
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
@@ -138,7 +144,7 @@ describe('task cursor settings persistence', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     queries[0].success?.(tx, {});
     const insert = queries[1];
-    expect(insert.sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
+    expect(insert.sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
     const payload = JSON.parse(String(insert.params[0]));
     expect(payload.taskList[0].indf).toBe(1);
     insert.success?.(tx, {});
@@ -178,7 +184,7 @@ describe('task cursor settings persistence', () => {
     expect(store.getTaskSnapshot()).toBe(candidate);
     expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(queries.map(query => query.sql)).toEqual([
-      'DELETE FROM appSettings;', 'INSERT INTO appSettings(settings) VALUES(?);',
+      'INSERT INTO appSettings(settings) VALUES(?);', 'DELETE FROM appSettings WHERE rowid <> ?;',
     ]);
     expect(db.executeSql).not.toHaveBeenCalled();
   });
@@ -481,7 +487,7 @@ describe('task cursor settings persistence', () => {
     const queryStart = queries.length;
     const nextSave = saveAppSettingsToDb();
     await flushAsyncQueueMicrotasks();
-    expect(queries[queryStart].sql).toBe('DELETE FROM appSettings;');
+    expect(queries[queryStart].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
     queries[queryStart].success?.(tx, {});
     await flushAsyncQueueMicrotasks();
     const nextSnapshot = JSON.parse(String(queries[queryStart + 1].params[0]));
@@ -606,7 +612,7 @@ describe('task cursor settings persistence', () => {
         },
       };
       callback(transaction);
-      expect(compensationQueries[0].sql).toBe('DELETE FROM appSettings;');
+      expect(compensationQueries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
       compensationQueries[0].success?.(transaction, {});
       expect(JSON.parse(String(compensationQueries[1].params[0])).taskList[0].indf).toBe(0);
       return Promise.reject(new Error('compensating settings write failed'));
