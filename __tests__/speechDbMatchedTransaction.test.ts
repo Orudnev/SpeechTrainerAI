@@ -296,6 +296,7 @@ sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON a
   }
 
   it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
+    const db = await openSpeechDb();
     const {app, before, published, saving} = matched();
     const waiting = jest.fn();
     const queued = runTaskTrainingCommand('must-not-run-after-commit-error', waiting);
@@ -311,6 +312,7 @@ sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON a
     expect(app.getTaskSnapshot()).toBe(before);
     expect(published).not.toHaveBeenCalled();
     await expect(openSpeechDb()).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+    expect(() => db.executeSql('SELECT 1')).toThrow(SqliteTransactionFatalError);
   });
 
 });
