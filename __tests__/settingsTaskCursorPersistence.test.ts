@@ -14,6 +14,7 @@ import {
   clearPendingTrainingCommands,
   getAppSettingValue,
   publishTaskSettings,
+  readTaskSettingsSnapshot,
   runTaskTrainingCommand,
   saveAppSettingsToDb,
   setAppSettingValue,
@@ -617,4 +618,64 @@ describe('task cursor settings persistence', () => {
     control.reject(new Error('candidate cleanup failed'));
     await expect(saving).resolves.toMatchObject({status: 'unknown'});
   });
+
+  test('DELETE error with old and candidate rows removes only candidate and returns not-committed', async () => {
+    db.executeSql
+      .mockResolvedValueOnce([{insertId: 2}])
+      .mockRejectedValueOnce(new Error('DELETE callback failed'))
+      .mockResolvedValueOnce([{
+        rows: {length: 2, item: (index: number) => ({rowid: index + 1})},
+      }])
+      .mockResolvedValueOnce([{rowsAffected: 1}]);
+
+    const outcome = await runTaskTrainingCommand('test-delete-error-with-old-row', context =>
+      saveTaskSettingsProjectionToDb([{...task, indf: 1}], task.name, context));
+    expect(outcome).toMatchObject({status: 'not-committed'});
+    expect(db.executeSql.mock.calls.map((call: unknown[]) => call[0])).toEqual([
+      'INSERT INTO appSettings(settings) VALUES(?);',
+      'DELETE FROM appSettings WHERE rowid <> ?;',
+      'SELECT rowid FROM appSettings ORDER BY rowid ASC;',
+      'DELETE FROM appSettings WHERE rowid = ?;',
+    ]);
+  });
+
+  test('DELETE error after actual cleanup is recognized as committed', async () => {
+    db.executeSql
+      .mockResolvedValueOnce([{insertId: 2}])
+      .mockRejectedValueOnce(new Error('completion callback lost'))
+      .mockResolvedValueOnce([{
+        rows: {length: 1, item: () => ({rowid: 2})},
+      }]);
+
+    const outcome = await runTaskTrainingCommand('test-delete-error-after-actual-delete', context =>
+      saveTaskSettingsProjectionToDb([{...task, indf: 1}], task.name, context));
+    expect(outcome).toEqual({status: 'committed'});
+    expect(db.executeSql).toHaveBeenCalledTimes(3);
+  });
+
+  test('startup snapshot read cleans duplicate rows before returning confirmed settings', async () => {
+    const confirmed = {taskList: [{...task, indf: 0}], selectedTaskName: task.name, reverseMode: false};
+    const candidate = {taskList: [{...task, indf: 1}], selectedTaskName: task.name, reverseMode: true};
+    db.executeSql
+      .mockResolvedValueOnce([{
+        rows: {
+          length: 2,
+          item: (index: number) => index === 0
+            ? {rowid: 4, settings: JSON.stringify(confirmed)}
+            : {rowid: 5, settings: JSON.stringify(candidate)},
+        },
+      }])
+      .mockResolvedValueOnce([{rowsAffected: 1}]);
+
+    const snapshot = await runTaskTrainingCommand('test-read-with-duplicates', context =>
+      readTaskSettingsSnapshot(context));
+    expect(snapshot).toMatchObject({taskList: confirmed.taskList, selectedTaskName: task.name, reverseMode: false});
+    expect(db.executeSql.mock.calls.map((call: unknown[]) => call[0])).toEqual([
+      'SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;',
+      'DELETE FROM appSettings WHERE rowid <> ?;',
+    ]);
+    expect(db.executeSql.mock.calls[1][1]).toEqual([4]);
+  });
+
+
 });
