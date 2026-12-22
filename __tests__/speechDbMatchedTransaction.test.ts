@@ -182,6 +182,25 @@ describe('persistMatchedOperationTransaction', () => {
   });
 
 
+  it('times out if the transaction never leaves the driver queue', async () => {
+    jest.useFakeTimers({doNotFake: ['setImmediate']});
+    const db = await openSpeechDb();
+    const transaction = jest.spyOn(db, 'transaction').mockImplementation(() => undefined as any);
+    try {
+      const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+      await tick();
+      expect(transaction).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await expect(saving).rejects.toMatchObject({
+        name: 'SqliteTransactionFatalError',
+        kind: 'callback-timeout',
+      });
+    } finally {
+      transaction.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
   it('fails closed when the COMMIT callback is missing, even if it arrives late as success', async () => {
     jest.useFakeTimers({doNotFake: ['setImmediate']});
     try {
