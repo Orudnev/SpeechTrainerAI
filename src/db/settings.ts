@@ -542,55 +542,95 @@ export function assertActiveTaskTrainingCommandContext(context: CommandContext):
   assertTrainingCommandOwnership('Confirmed task publication', context);
 }
 
+type AppSettingsRowId = {rowid: number};
+
+async function readAppSettingsRowIds(db: SQLiteDatabase): Promise<number[]> {
+  const result = await db.executeSql('SELECT rowid FROM appSettings ORDER BY rowid ASC;');
+  const rows = result[0].rows;
+  const rowIds: number[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows.item(index) as AppSettingsRowId;
+    if (!Number.isSafeInteger(row.rowid) || row.rowid <= 0) {
+      throw new Error('appSettings contains an invalid rowid');
+    }
+    rowIds.push(row.rowid);
+  }
+  return rowIds;
+}
+
+async function deleteAppSettingsExcept(db: SQLiteDatabase, rowId: number): Promise<void> {
+  await db.executeSql('DELETE FROM appSettings WHERE rowid <> ?;', [rowId]);
+}
+
+function cancellationOutcome(isOwnerActive: () => boolean): PersistenceOutcome {
+  return isOwnerActive()
+    ? {status: 'not-committed', reason: 'cancelled-before-commit'}
+    : {status: 'not-committed', reason: 'command-context-expired'};
+}
+
+/**
+ * Ordinary settings write protocol:
+ * preserve the confirmed row until the candidate has been inserted, then
+ * atomically remove every row except that candidate.
+ */
 async function writeSettingsSnapshot(
   db: SQLiteDatabase,
   payload: Record<TSettingName, any>,
   isCancelled: () => boolean = () => false,
   isOwnerActive: () => boolean = () => true,
 ): Promise<PersistenceOutcome> {
-  let abortedForCancellation = false;
-  let abortedForOwnershipLoss = false;
-  const abortForCancellation = (transaction: SQLiteTransaction) => {
-    abortedForCancellation = true;
-    transaction.executeSql(CANCELLED_SETTINGS_TRANSACTION_QUERY);
-  };
-  const abortForOwnershipLoss = (transaction: SQLiteTransaction) => {
-    abortedForOwnershipLoss = true;
-    transaction.executeSql(CANCELLED_SETTINGS_TRANSACTION_QUERY);
-  };
+  if (isCancelled() || !isOwnerActive()) return cancellationOutcome(isOwnerActive);
 
+  let candidateRowId: number;
   try {
-    await db.transaction(transaction => {
-      if (isCancelled() || !isOwnerActive()) {
-        if (!isOwnerActive()) abortForOwnershipLoss(transaction);
-        else abortForCancellation(transaction);
-        return;
-      }
-      transaction.executeSql('DELETE FROM appSettings;', [], currentTransaction => {
-        if (isCancelled() || !isOwnerActive()) {
-          if (!isOwnerActive()) abortForOwnershipLoss(currentTransaction);
-          else abortForCancellation(currentTransaction);
-          return;
-        }
-        currentTransaction.executeSql(
-          'INSERT INTO appSettings(settings) VALUES(?);',
-          [JSON.stringify(payload)],
-          insertedTransaction => {
-            if (isCancelled() || !isOwnerActive()) {
-              if (!isOwnerActive()) abortForOwnershipLoss(insertedTransaction);
-              else abortForCancellation(insertedTransaction);
-            }
-          },
-        );
-      });
-    });
+    const inserted = await db.executeSql(
+      'INSERT INTO appSettings(settings) VALUES(?);',
+      [JSON.stringify(payload)],
+    );
+    candidateRowId = inserted[0]?.insertId;
+    if (!Number.isSafeInteger(candidateRowId) || candidateRowId <= 0) {
+      return {status: 'unknown', error: new Error('SQLite INSERT did not return a valid appSettings rowid')};
+    }
   } catch (error) {
-    if (abortedForOwnershipLoss) return {status: 'not-committed', reason: 'command-context-expired'};
-    if (abortedForCancellation) return {status: 'not-committed', reason: 'cancelled-before-commit'};
+    // A rejected bridge promise does not prove that SQLite did not execute INSERT.
     return {status: 'unknown', error};
   }
 
-  return {status: 'committed'};
+  if (isCancelled() || !isOwnerActive()) {
+    try {
+      await db.executeSql('DELETE FROM appSettings WHERE rowid = ?;', [candidateRowId]);
+      return cancellationOutcome(isOwnerActive);
+    } catch (error) {
+      return {status: 'unknown', error};
+    }
+  }
+
+  try {
+    await deleteAppSettingsExcept(db, candidateRowId);
+    return {status: 'committed'};
+  } catch (deleteError) {
+    // The native statement may have succeeded even if its JS completion signal was lost.
+    // Never delete the candidate until the table proves the previous row still exists.
+    try {
+      const remainingRowIds = await readAppSettingsRowIds(db);
+      if (remainingRowIds.length === 1 && remainingRowIds[0] === candidateRowId) {
+        return {status: 'committed'};
+      }
+
+      if (remainingRowIds.length >= 2 && remainingRowIds.includes(candidateRowId)) {
+        const previousRowIds = remainingRowIds.filter(rowId => rowId !== candidateRowId);
+        if (previousRowIds.length !== 1) {
+          return {status: 'unknown', error: deleteError};
+        }
+        await db.executeSql('DELETE FROM appSettings WHERE rowid = ?;', [candidateRowId]);
+        return {status: 'not-committed', reason: deleteError};
+      }
+
+      return {status: 'unknown', error: deleteError};
+    } catch (recoveryError) {
+      return {status: 'unknown', error: recoveryError};
+    }
+  }
 }
 
 /** Saves a projected task cursor without changing the in-memory settings first. */
@@ -673,13 +713,30 @@ export async function saveTaskSettingsProjectionToDb(
 async function readPersistedSettingsSnapshot(): Promise<Record<TSettingName, any>> {
   await initSpeechDb();
   const db = await openSpeechDb();
-  const result = await db.executeSql('SELECT settings FROM appSettings ORDER BY rowid DESC LIMIT 1;');
-  if (result[0].rows.length === 0) return normalizeSettingsObject({});
-  const row = result[0].rows.item(0);
-  let parsed: Record<string, any> = {};
-  if (typeof row?.settings === 'string') {
+  const result = await db.executeSql('SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;');
+  const rows = result[0].rows;
+  if (rows.length === 0) return normalizeSettingsObject({});
+
+  const confirmedRow = rows.item(0);
+  if (!Number.isSafeInteger(confirmedRow?.rowid) || confirmedRow.rowid <= 0) {
+    throw new SettingsSnapshotOutcomeUnknownError(new Error('appSettings contains an invalid rowid'));
+  }
+
+  // A crash between candidate INSERT and old-row cleanup leaves duplicates.
+  // The lowest rowid is the previously confirmed snapshot; do not publish until
+  // all newer candidates have been removed successfully.
+  if (rows.length > 1) {
     try {
-      parsed = JSON.parse(row.settings);
+      await deleteAppSettingsExcept(db, confirmedRow.rowid);
+    } catch (error) {
+      throw new SettingsSnapshotOutcomeUnknownError(error);
+    }
+  }
+
+  let parsed: Record<string, any> = {};
+  if (typeof confirmedRow?.settings === 'string') {
+    try {
+      parsed = JSON.parse(confirmedRow.settings);
     } catch (error) {
       throw new Error(`Persisted app settings are not valid JSON: ${String(error)}`);
     }
