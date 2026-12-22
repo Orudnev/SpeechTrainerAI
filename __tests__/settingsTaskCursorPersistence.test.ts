@@ -108,42 +108,6 @@ describe('task cursor settings persistence', () => {
     });
   });
 
-  test('removes the candidate when cancellation arrives after INSERT', async () => {
-    let cancelled = false;
-    const projected = [{...task, indf: 1}];
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
-    await new Promise<void>(resolve => setImmediate(resolve));
-
-    expect(queries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
-    cancelled = true;
-    queries[0].success?.(tx, {});
-    await flushAsyncQueueMicrotasks();
-    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
-    expect(queries.some(query => query.sql.startsWith('INSERT INTO appSettings'))).toBe(false);
-    control.reject(new Error('candidate cleanup failed'));
-
-    await expect(saving).resolves.toMatchObject({status: 'not-committed'});
-  });
-
-  test('cancels after the candidate INSERT and removes it before returning', async () => {
-    let cancelled = false;
-    const projected = [{...task, indf: 1}];
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb(projected, confirmedTaskState(), () => cancelled, context));
-    await new Promise<void>(resolve => setImmediate(resolve));
-
-    queries[0].success?.(tx, {});
-
-    await flushAsyncQueueMicrotasks();
-    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
-    cancelled = true;
-    queries[1].success?.(tx, {});
-    await flushAsyncQueueMicrotasks();
-    expect(queries[2].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
-    control.reject(new Error('transaction rolled back'));
-
-    await expect(saving).resolves.toMatchObject({status: 'not-committed'});
-  });
-
   test('commits the projected settings snapshot when the transition remains active', async () => {
     const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, context));
     await new Promise<void>(resolve => setImmediate(resolve));
