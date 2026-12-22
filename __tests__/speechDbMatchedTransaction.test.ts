@@ -1,6 +1,6 @@
 ﻿import {beforeEach, describe, expect, it, jest} from '@jest/globals';
 import {NativeModules} from 'react-native';
-import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction} from '../src/db/speechDb';
+import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS, SqliteTransactionFatalError} from '../src/db/speechDb';
 import {AppContextStore} from '../src/application/AppContext';
 import {TaskManager} from '../src/application/TaskManager';
 import {TrainingController} from '../src/application/TrainingController';
@@ -148,7 +148,7 @@ describe('persistMatchedOperationTransaction', () => {
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
   });
 
-  it.each([true, false])('publishes only after successful COMMIT (success: %s)', async success => {
+  it('publishes only after successful COMMIT', async () => {
     const {app, before, published, saving} = matched();
     const waiting = jest.fn();
     const queued = runTaskTrainingCommand('after-matched', waiting);
@@ -162,13 +162,68 @@ describe('persistMatchedOperationTransaction', () => {
     expect(app.getTaskSnapshot()).toBe(before);
     expect(published).not.toHaveBeenCalled();
     expect(waiting).not.toHaveBeenCalled();
-    commit.finish([success ? ok() : failure]);
-    await expect(saving).resolves.toMatchObject({status: success ? 'committed' : 'not-committed'});
+    commit.finish([ok()]);
+    await expect(saving).resolves.toMatchObject({status: 'committed'});
     await queued;
     expect(waiting).toHaveBeenCalledTimes(1);
-    expect(published).toHaveBeenCalledTimes(success ? 1 : 0);
-    if (success) expect(app.getTaskSnapshot()).toMatchObject({phraseUid: 'phrase-b', taskList: [{indf: 1}]});
-    else expect(app.getTaskSnapshot()).toBe(before);
+    expect(published).toHaveBeenCalledTimes(1);
+    expect(app.getTaskSnapshot()).toMatchObject({phraseUid: 'phrase-b', taskList: [{indf: 1}]});
+  });
+
+  it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
+    const {app, before, published, saving} = matched();
+    const waiting = jest.fn();
+    const queued = runTaskTrainingCommand('must-not-run-after-commit-error', waiting);
+    await begin();
+    take(update).finish([ok({rowsAffected: 1})]);
+    take(history).finish([ok({rowsAffected: 1})]);
+    take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
+    take(cleanup).finish([ok({rowsAffected: 0})]);
+    take('COMMIT').finish([failure]);
+    await expect(saving).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+    await expect(queued).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+    expect(waiting).not.toHaveBeenCalled();
+    expect(app.getTaskSnapshot()).toBe(before);
+    expect(published).not.toHaveBeenCalled();
+  });
+
+  it('enters fatal shutdown when ROLLBACK fails after a statement error', async () => {
+    const {app, before, published, saving} = matched();
+    await begin();
+    take(update).finish([failure]);
+    take('ROLLBACK').finish([{type: 'error', result: {message: 'rollback I/O error'}}]);
+    await expect(saving).rejects.toMatchObject({
+      name: 'SqliteTransactionFatalError',
+      kind: 'rollback-outcome-unknown',
+    });
+    expect(app.getTaskSnapshot()).toBe(before);
+    expect(published).not.toHaveBeenCalled();
+    await expect(runTaskTrainingCommand('must-not-run-after-rollback-error', () => {
+      throw new Error('must not execute');
+    })).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+  });
+
+  it('times out a missing native callback and aborts a late callback before it can enqueue writes', async () => {
+    jest.useFakeTimers({doNotFake: ['setImmediate']});
+    try {
+      const {app, before, published, saving} = matched();
+      await started;
+      await jest.advanceTimersByTimeAsync(MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS);
+      await expect(saving).rejects.toMatchObject({
+        name: 'SqliteTransactionFatalError',
+        kind: 'callback-timeout',
+      });
+      take('BEGIN', 'SELECT 1').finish([ok(), ok()]);
+      take('SELECT RAISE').finish([failure]);
+      take('ROLLBACK').finish([ok()]);
+      expect(batches).toHaveLength(0);
+      expect(app.getTaskSnapshot()).toBe(before);
+      expect(published).not.toHaveBeenCalled();
+      await expect(runTaskTrainingCommand('must-not-run-after-timeout', () => undefined))
+        .rejects.toMatchObject({name: 'SqliteTransactionFatalError'});
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
