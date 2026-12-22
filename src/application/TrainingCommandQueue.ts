@@ -31,6 +31,7 @@ export type TrainingCommandRuntime = {
   run<T>(command: string, execute: (context: CommandContext) => Promise<T> | T, signal?: AbortSignal, kind?: TrainingCommandKind): Promise<T>;
   clearPendingTrainingCommands(reason?: unknown): number;
   assertActiveContext(context: CommandContext): void;
+  reportUnknownPersistence(context: CommandContext, cause: unknown): void;
   isActiveContext(context: CommandContext): boolean;
   getActiveBarrier(): Readonly<ReconciliationBarrier> | null;
   getReconciliationDiagnostics(): ReconciliationDiagnostic[];
@@ -40,6 +41,7 @@ export type TrainingCommandRuntime = {
 };
 
 type QueueEntry = {
+  unknownPersistence?: {cause: unknown};
   command: string;
   generation: number;
   execute: (context: CommandContext) => Promise<unknown> | unknown;
@@ -64,7 +66,7 @@ export function createTrainingCommandRuntime<S>(
   publishRecoveredSnapshot: ReconciliationPublish<S>,
 ): TrainingCommandRuntime {
   const pending: QueueEntry[] = [];
-  const activeContexts = new WeakSet<object>();
+  const activeContexts = new WeakMap<object, QueueEntry>();
   let running = false;
   let closed = false;
   let nextCommandId = 1;
@@ -117,7 +119,7 @@ export function createTrainingCommandRuntime<S>(
           generation: entry.generation,
           command: entry.command,
         }) as CommandContext;
-        activeContexts.add(context as object);
+        activeContexts.set(context, entry);
         try {
           const result = await entry.execute(context);
           if (isUnknownOutcome(result)) establishBarrier(entry, result.error);
@@ -127,6 +129,7 @@ export function createTrainingCommandRuntime<S>(
           if (requiresReconciliation(error)) establishBarrier(entry, error);
         } finally {
           activeContexts.delete(context as object);
+          if (entry.unknownPersistence) establishBarrier(entry, entry.unknownPersistence.cause);
         }
       }
     } finally {
@@ -170,6 +173,14 @@ export function createTrainingCommandRuntime<S>(
 
   return {
     run,
+    // A use case can translate an unknown SQLite outcome into a domain result
+    // before pump sees it. Retire that context before starting recovery.
+    reportUnknownPersistence(context, cause) {
+      const entry = activeContexts.get(context);
+      if (!entry) return;
+      activeContexts.delete(context);
+      entry.unknownPersistence = {cause};
+    },
     clearPendingTrainingCommands: (reason?: unknown) => {
       const queuedTraining = pending.filter(entry => entry.kind === 'training');
       for (const entry of queuedTraining) {

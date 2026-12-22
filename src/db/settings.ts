@@ -556,8 +556,18 @@ async function readAppSettingsRowIds(db: SQLiteDatabase): Promise<number[]> {
   return rowIds;
 }
 
-async function deleteAppSettingsExcept(db: SQLiteDatabase, rowId: number): Promise<void> {
-  await db.executeSql('DELETE FROM appSettings WHERE rowid <> ?;', [rowId]);
+async function deleteAppSettingsExcept(db: SQLiteDatabase, rowId: number, expected?: number): Promise<void> {
+  const [result] = await db.executeSql('DELETE FROM appSettings WHERE rowid <> ?;', [rowId]);
+  const count = result?.rowsAffected;
+  // Zero is possible on the first write. Verify the surviving row before confirming it.
+  if (!Number.isSafeInteger(count) || count <= 0 || (expected !== undefined && count !== expected)) {
+    throw new Error('Unconfirmed appSettings cleanup');
+  }
+}
+
+async function discardCandidate(db: SQLiteDatabase, rowId: number): Promise<void> {
+  const [result] = await db.executeSql('DELETE FROM appSettings WHERE rowid = ?;', [rowId]);
+  if (result?.rowsAffected !== 1) throw new Error('Unconfirmed appSettings candidate removal');
 }
 
 function cancellationOutcome(isOwnerActive: () => boolean): PersistenceOutcome {
@@ -596,7 +606,7 @@ async function writeSettingsSnapshot(
 
   if (isCancelled() || !isOwnerActive()) {
     try {
-      await db.executeSql('DELETE FROM appSettings WHERE rowid = ?;', [candidateRowId]);
+      await discardCandidate(db, candidateRowId);
       return cancellationOutcome(isOwnerActive);
     } catch (error) {
       return {status: 'unknown', error};
@@ -620,7 +630,7 @@ async function writeSettingsSnapshot(
         if (previousRowIds.length !== 1) {
           return {status: 'unknown', error: deleteError};
         }
-        await db.executeSql('DELETE FROM appSettings WHERE rowid = ?;', [candidateRowId]);
+        await discardCandidate(db, candidateRowId);
         return {status: 'not-committed', reason: deleteError};
       }
 
@@ -635,7 +645,7 @@ async function writeSettingsSnapshot(
 export async function saveTaskCursorProjectionToDb(
   projectedTaskList: LearnTask[],
   previousConfirmedState: {
-    taskList: readonly LearnTask[];
+    taskList: SharedTaskSnapshot['taskList'];
     selectedTaskName: string;
     reverseMode: boolean;
   },
@@ -665,11 +675,14 @@ export async function saveTaskCursorProjectionToDb(
   const isOwnerActive = () => trainingRuntime.isActiveContext(context);
   if (!isOwnerActive()) return {status: 'not-committed', reason: 'command-context-expired'};
   const result = await writeSettingsSnapshot(db, projectedPayload, isCancelled, isOwnerActive);
-  if (result.status === 'unknown') return result;
+  if (result.status === 'unknown') {
+    trainingRuntime.reportUnknownPersistence(context, result.error);
+    return result;
+  }
   if (isCancelled()) {
     if (result.status === 'committed') {
-      // Cancellation raced the native COMMIT callback. Restore the still-current
-      // in-memory cursor before returning so the cancelled transition stays old.
+      // Cancellation raced the final DELETE. Only a confirmed compensation
+      // restores the previous cursor. A definite non-commit leaves the projection committed.
       try {
         const compensation = await writeSettingsSnapshot(
           db, previousPayload, () => false, isOwnerActive,
@@ -705,30 +718,39 @@ export async function saveTaskSettingsProjectionToDb(
   const payload = reverseMode === undefined
     ? buildSettingsObjectFromMemory(taskList, selectedTaskName)
     : buildSettingsPayload(taskList, selectedTaskName, reverseMode);
-  return writeSettingsSnapshot(db, payload, () => false, isOwnerActive);
+  const result = await writeSettingsSnapshot(db, payload, () => false, isOwnerActive);
+  if (result.status === 'unknown') trainingRuntime.reportUnknownPersistence(context, result.error);
+  return result;
 }
 
-async function readPersistedSettingsSnapshot(): Promise<Record<TSettingName, any>> {
+async function readPersistedSettingsSnapshot(signal?: AbortSignal): Promise<Record<TSettingName, any>> {
+  try {
+    return await readAndCleanSettings(signal);
+  } catch (error) {
+    throw new SettingsSnapshotOutcomeUnknownError(error);
+  }
+}
+
+async function readAndCleanSettings(signal?: AbortSignal): Promise<Record<TSettingName, any>> {
   await initSpeechDb();
   const db = await openSpeechDb();
+  if (signal?.aborted) throw new Error('Settings recovery cancelled');
   const result = await db.executeSql('SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;');
+  // A retry may already have released the barrier while this SELECT was pending.
+  if (signal?.aborted) throw new Error('Settings recovery cancelled');
   const rows = result[0].rows;
   if (rows.length === 0) return normalizeSettingsObject({});
 
   const confirmedRow = rows.item(0);
   if (!Number.isSafeInteger(confirmedRow?.rowid) || confirmedRow.rowid <= 0) {
-    throw new SettingsSnapshotOutcomeUnknownError(new Error('appSettings contains an invalid rowid'));
+    throw new Error('appSettings contains an invalid rowid');
   }
 
   // A crash between candidate INSERT and old-row cleanup leaves duplicates.
   // The lowest rowid is the previously confirmed snapshot; do not publish until
   // all newer candidates have been removed successfully.
   if (rows.length > 1) {
-    try {
-      await deleteAppSettingsExcept(db, confirmedRow.rowid);
-    } catch (error) {
-      throw new SettingsSnapshotOutcomeUnknownError(error);
-    }
+    await deleteAppSettingsExcept(db, confirmedRow.rowid, rows.length - 1);
   }
 
   let parsed: Record<string, any> = {};
@@ -767,12 +789,11 @@ export function publishConfirmedTaskSettings(taskList: LearnTask[], selectedTask
 }
 
 trainingRuntime = createTrainingCommandRuntime(
-  async (_token, _signal) => {
+  async (token, signal) => {
     // Reconciliation reads outside the FIFO because the barrier blocks commands.
     // The generation is recorded before the async read so older reads go stale.
-    const token = _token;
     latestRecoveryGeneration = Math.max(latestRecoveryGeneration, token.recoveryGeneration);
-    return readPersistedSettingsSnapshot();
+    return readPersistedSettingsSnapshot(signal);
   },
   publishRecoveredSnapshot,
 );
