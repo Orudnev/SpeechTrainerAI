@@ -16,6 +16,8 @@ export type AppContextType = {
   trainingController: TrainingController;
   matchedOperation: MatchedOperationUseCase;
   setTrainingDirection: SetTrainingDirectionUseCase;
+  reportTrainerDataReady: () => void;
+  reportStartupFailure: (reason: unknown) => void;
 };
 
 export const AppContext = createContext<AppContextType | null>(null);
