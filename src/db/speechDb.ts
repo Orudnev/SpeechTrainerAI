@@ -1,4 +1,5 @@
 import SQLite, { SQLiteDatabase, SQLiteTransaction } from "react-native-sqlite-storage";
+import {classifySqliteTransactionFailure} from './sqliteTransactionOutcome';
 import { reseedDb } from "../debug/debugCommands";
 import { getTaskMss } from "../tasks/taskScoring";
 
@@ -219,8 +220,6 @@ export async function saveResult(
   );
   console.log(`saveResult() : ${newResultRow.a} \r\nmssf:${MSS(newResultRow, false)}, ${MSS(newResultRow, true)}`);
 }
-
-import {classifySqliteTransactionFailure} from './sqliteTransactionOutcome';
 
 export const MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS = 60_000;
 
