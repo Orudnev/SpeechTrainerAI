@@ -11,6 +11,7 @@ import {
 import LinearGradient from 'react-native-linear-gradient';
 
 import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
+import { trainerLog, type TrainerDiag } from '../speech/trainerDiag';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
 import { AsrService } from '../speech/asr/AsrService';
@@ -59,7 +60,22 @@ export type VariantStat = {
 
 type ComparisonInput = Pick<AsrResultEvent, 'type' | 'text'> & Partial<Pick<AsrResultEvent, 'engineId' | 'sessionId' | 'sessionRole'>>;
 
+let nextComponentId = 0;
+let nextRunId = 0;
+
 export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpItem[]}) {
+  const instanceRef = useRef<number | null>(null);
+  if (instanceRef.current === null) instanceRef.current = ++nextComponentId;
+  const componentInstanceId = instanceRef.current;
+  const latestRunRef = useRef<number | null>(null);
+  const currentDiag = (source?: string): TrainerDiag => ({
+    componentInstanceId, trainerLoopRunId: latestRunRef.current, source,
+  });
+  useEffect(() => {
+    trainerLog(currentDiag(), 'SpeechTrainerPhrase MOUNT');
+    return () => trainerLog(currentDiag(), 'SpeechTrainerPhrase UNMOUNT');
+  }, []);
+
   const ctx = useContext(AppContext);
   const initialTaskSnapshot = ctx?.taskState.getTaskSnapshot();
   const trainerPageActive = ctx?.currPage === 'main' && ctx.startupStatus === 'ready';
@@ -90,6 +106,9 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   const [phase, setPhase] = useState<'speaking' | 'listening' | 'idle'>('idle');
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  useEffect(() => {
+    trainerLog(currentDiag(), 'PHASE', {phase, phraseIndex});
+  }, [phase, phraseIndex]);
   const trainerSelectionReadyRef = useRef(phraseIndex >= 0);
   const [reverseMode, setReverseMode] = useState(() => initialTaskSnapshot?.reverseMode ?? false);
   const trainingEngineId = initialTaskSnapshot
@@ -114,9 +133,10 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     trainerSelectionReadyRef.current = false;
     setPhraseIndex(-1);
     setListeningStartedAt(null);
+    trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'noSelection'});
     setPhase('idle');
     void commandSessionManagerRef.current?.deactivate();
-    void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS without selected phrase', err));
+    void TtsCoordinator.stop(currentDiag('noSelection')).catch(err => console.warn('Failed to stop TTS without selected phrase', err));
     void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR without selected phrase', err));
     void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture without selected phrase', err));
   }
@@ -134,6 +154,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     trainerSelectionReadyRef.current = false;
     setPhraseIndex(-1);
     setListeningStartedAt(null);
+    trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'activateCurrentTaskItem'});
     setPhase('idle');
     const result = await ctx.trainingController.selectCurrentPhrase();
     if (!isCurrentActivation()) return;
@@ -205,12 +226,14 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   const trainerActionsRef = useRef<TrainerActions | null>(null);
   if (!trainerActionsRef.current) trainerActionsRef.current = createTrainerActions({
     getCurrentQuestion: () => currentQuestionRef.current,
+    repeatQuestion: (question, engineId, isCancelled) =>
+      speakAndListen(question, engineId, isCancelled, currentDiag('repeatQuestion')),
     suggestCurrentWord: async isCancelled => {
       if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return;
       const word = compareEngineRef.current.getCurrentWord();
       if (!word) return;
       const isCurrentActivation = captureTrainerActivationGuard();
-      await speakAndListen(word, getConfirmedTrainingEngineId(), () => isCancelled() || !isCurrentActivation());
+      await speakAndListen(word, getConfirmedTrainingEngineId(), () => isCancelled() || !isCurrentActivation(), currentDiag('suggestWord'));
     },
     getTrainingEngineId: getConfirmedTrainingEngineId,
     isActive: canTrain,
@@ -249,6 +272,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       const directionChanged = snapshot.reverseMode !== reverseMode;
       if (directionChanged) {
         setListeningStartedAt(null);
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'directionChanged'});
         setPhase('idle');
         void commandSessionManagerRef.current?.deactivate();
         void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR after direction change', err));
@@ -291,7 +315,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     trainerActiveRef.current = false;
     void commandSessionManagerRef.current?.deactivate();
     if (wasTrainerActive) {
-      void TtsCoordinator.stop().catch(err => console.warn('Failed to stop TTS on trainer exit', err));
+      void TtsCoordinator.stop(currentDiag('trainerExit')).catch(err => console.warn('Failed to stop TTS on trainer exit', err));
     }
     void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR on trainer exit', err));
     void AsrService.stopAudioCapture().catch(err => console.warn('Failed to stop audio capture on trainer exit', err));
@@ -309,6 +333,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         trainerSelectionReadyRef.current = false;
         setPhraseIndex(-1);
         setListeningStartedAt(null);
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'outsideTrainer'});
         setPhase('idle');
       }
       void AsrService.stopSession().catch(err => console.warn('Failed to stop ASR outside trainer', err));
@@ -344,6 +369,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
               });
           },
           onError: () => {
+            trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'trainingAsrError'});
             setPhase('idle');
             setListeningStartedAt(null);
           },
@@ -435,13 +461,27 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   // Trainer loop
   // ============================================================
   useEffect(() => {
-    if (!canStartTrainerSpeech({
+    const diag = {componentInstanceId, trainerLoopRunId: ++nextRunId};
+    latestRunRef.current = diag.trainerLoopRunId;
+    const gate = {
       startupReady: canTrain(),
       hasSelectedPhrase,
       trainerActive: trainerPageActive,
       activationReady: trainerSelectionReadyRef.current,
-    })) {
-      if (!hasSelectedPhrase && ctx?.currPage === 'main') setPhase('idle');
+    };
+    const allowed = canStartTrainerSpeech(gate);
+    const state = {
+      phraseIndex, currentQuestion, hasSelectedPhrase, trainerPageActive,
+      trainerSelectionReady: gate.activationReady, canTrain: gate.startupReady,
+      canStartTrainerSpeech: allowed, currPage: ctx?.currPage, startupStatus: ctx?.startupStatus,
+    };
+    trainerLog(diag, '[TrainerLoop] EFFECT', state);
+    if (!allowed) {
+      trainerLog(diag, '[TrainerLoop] START BLOCKED', state);
+      if (!hasSelectedPhrase && ctx?.currPage === 'main') {
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'startBlocked'});
+        setPhase('idle');
+      }
       return;
     }
 
@@ -449,7 +489,9 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     const isCurrentTrainerActivation = captureTrainerActivationGuard();
     const isCancelled = () => cancelled || !isCurrentTrainerActivation();
     const timerId = setTimeout(() => {
+      trainerLog(diag, '[TrainerLoop] TIMER FIRED', {phraseIndex, cancelled});
       void runTrainerSpeechStep({
+        diag,
         question: currentQuestion,
         engineId: getConfirmedTrainingEngineId(),
         isCancelled,
@@ -463,19 +505,25 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         onError: error => {
           console.warn('Failed to run speak/listen step', error);
           setListeningStartedAt(null);
+          trainerLog(diag, 'IDLE_REQUEST', {source: 'speechStepError'});
           setPhase('idle');
         },
         onCommandSessionError: error => console.warn('Failed to start Command ASR', error),
       });
     }, 300);
+    trainerLog(diag, '[TrainerLoop] START SCHEDULED', {phraseIndex, delayMs: 300});
 
     return () => {
       cancelled = true;
       clearTimeout(timerId);
+      trainerLog(diag, '[TrainerLoop] EFFECT CLEANUP', {
+        phraseIndex: phraseIndexRef.current, scheduledPhraseIndex: phraseIndex,
+        cancelled, trainerActive: trainerActiveRef.current,
+      });
       // Let an utterance finish when leaving for TaskEditor. The cancellation
       // predicate above prevents its continuation from allocating training ASR.
       if (trainerActiveRef.current) {
-        void TtsCoordinator.stop().catch(err => console.warn('Failed to cancel trainer TTS', err));
+        void TtsCoordinator.stop({...diag, source: 'effectCleanup'}).catch(err => console.warn('Failed to cancel trainer TTS', err));
       }
     };
   }, [phraseIndex, hasSelectedPhrase, currentQuestion, ctx?.currPage, ctx?.startupStatus]);
@@ -522,6 +570,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       return;
     }
     handlingMatchRef.current = true;
+    const matchedDiag = currentDiag('confirmation');
 
     try {
       setPhase('speaking');
@@ -555,6 +604,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       setListeningStartedAt(null);
       const currTask = result.snapshot.taskList.find(task => task.name === result.snapshot.selectedTaskName);
       if (!currTask) {
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'missingTask'});
         setPhase('idle');
         return;
       }
@@ -566,6 +616,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         console.warn('[PhraseMatch] Next phrase not found in loaded items', {
           nextUid: result.snapshot.phraseUid,
         });
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'nextPhraseMissing'});
         setPhase('idle');
         await AsrService.stopAudioCapture();
         return;
@@ -578,13 +629,14 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         console.log('✅ Phrase complete!');
         console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
         if (!isCurrentTrainerActivation()) return;
-        await TtsCoordinator.speakAndWait('Correct!');
+        await TtsCoordinator.speakAndWait('Correct!', matchedDiag);
         console.log('[PhraseMatch] Confirmation TTS finished');
       }
         },
       );
       if (!isCurrentTrainerActivation()) return;
       if (!result || result.status !== 'committed') {
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'notCommitted'});
         setPhase('idle');
         if (result?.status === 'not-committed') console.warn('Matched operation was not committed', result.reason);
         return;
@@ -597,6 +649,9 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     } finally {
       handlingMatchRef.current = false;
       console.log('[PhraseMatch] handleMatched finished');
+      trainerLog(matchedDiag, 'MATCHED_FINISHED', {
+        phraseIndex: phraseIndexRef.current, phase: phaseRef.current, latestRun: latestRunRef.current,
+      });
     }
   }
 
@@ -663,7 +718,10 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         .catch(err => console.warn('Failed to start Command ASR', err));
       setListeningStartedAt(Date.now());
     } catch (e) {
-      if (isCurrentTrainerActivation()) setPhase('idle');
+      if (isCurrentTrainerActivation()) {
+        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'manualListenError'});
+        setPhase('idle');
+      }
       console.warn('Failed to start ASR session manually', e);
     }
   }
@@ -737,7 +795,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           onPress={async () => { 
             const isCurrentTrainerActivation = captureTrainerActivationGuard();
             if(currentItem && isCurrentTrainerActivation()){
-              await speakAndListen(currentItem.a, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation());
+              await speakAndListen(currentItem.a, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation(), currentDiag('answer'));
             }
           }}
           />
