@@ -40,17 +40,38 @@ describe('Trainer task snapshot subscription', () => {
     expect(isCurrentActivation()).toBe(false);
   });
 
-  it('reactivates only for a new task revision, so phrase-only publication cannot loop', () => {
+  it('tracks same-revision selection and direction without reactivating on confirmed cursor publications', () => {
     const state = new AppContextStore();
     state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-a', revision: 1, commandGeneration: 1});
     const activate = jest.fn();
     const unsubscribe = subscribeToTrainerTaskRevisionChanges(state, activate);
-    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-a', revision: 2, commandGeneration: 2});
+    const advanced = {...task, indf: 1};
+    state.publishTaskSnapshot({taskList: [advanced], selectedTaskName: 'Practice', phraseUid: 'phrase-b', revision: 2, commandGeneration: 2});
+    state.publishTrainingDirection(2, true, 'phrase-a');
+    state.publishTaskSnapshot({taskList: [{...advanced, indr: 1}], selectedTaskName: 'Practice',
+      phraseUid: 'phrase-b', revision: 3, commandGeneration: 3});
+    expect(activate).not.toHaveBeenCalled();
+    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: null, revision: 4, commandGeneration: 4});
+    state.publishPhraseSelection(4, 'phrase-a');
+    state.publishTaskSnapshot({taskList: [{...task, indr: 1}], selectedTaskName: 'Practice',
+      phraseUid: 'phrase-b', revision: 5, commandGeneration: 5});
     expect(activate).toHaveBeenCalledTimes(1);
-    state.publishPhraseSelection(2, 'phrase-b');
+    unsubscribe();
+  });
+
+  it.each([
+    {selectedTopics: ['other']}, {maxFreshItemCount: 0}, {plannedDayItemCount: 3},
+    {itemUids: ['phrase-a', 'phrase-c', 'phrase-b']},
+  ])('reactivates on active configuration changes even with the same UID: %j', change => {
+    const state = new AppContextStore();
+    const initial = {taskList: [task], selectedTaskName: task.name, phraseUid: 'phrase-a', revision: 1, commandGeneration: 1};
+    state.publishTaskSnapshot(initial);
+    const activate = jest.fn();
+    const unsubscribe = subscribeToTrainerTaskRevisionChanges(state, activate);
+    state.publishTaskSnapshot({...initial, revision: 2, taskList: [task, {...task, name: 'Other'}]});
+    expect(activate).not.toHaveBeenCalled();
+    state.publishTaskSnapshot({...initial, revision: 3, taskList: [{...task, ...change}]});
     expect(activate).toHaveBeenCalledTimes(1);
-    state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'Practice', phraseUid: 'phrase-c', revision: 3, commandGeneration: 3});
-    expect(activate).toHaveBeenCalledTimes(2);
     unsubscribe();
   });
 

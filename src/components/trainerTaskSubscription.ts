@@ -1,4 +1,5 @@
 import type {AppContextStore, SharedTaskSnapshot} from '../application/AppContext';
+import {resolvePhraseSelection} from '../application/TrainingController';
 
 /** Projects the confirmed active UID onto loaded Trainer rows without choosing a fallback row. */
 export function findTrainerPhraseRowIndex(items: readonly {uid: string}[], phraseUid: string | null): number {
@@ -31,15 +32,36 @@ export function captureTrainerActivationGuard(
   return () => isActive() && getLifecycle() === lifecycle;
 }
 
-/** Retriggers activation only for a new confirmed task revision, not phrase-only publication. */
+function sameValues(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function hasConfirmedSelection(snapshot: SharedTaskSnapshot): boolean {
+  const selection = resolvePhraseSelection(snapshot, snapshot.reverseMode ? 'reverse' : 'forward');
+  return selection.status === 'selected' && selection.phraseUid === snapshot.phraseUid;
+}
+
+/** Cursor commits also increment revision. Only reuse an already resolved, unchanged task. */
+function canKeepActivation(previous: SharedTaskSnapshot, next: SharedTaskSnapshot): boolean {
+  if (previous.selectedTaskName !== next.selectedTaskName || previous.reverseMode !== next.reverseMode ||
+      !hasConfirmedSelection(previous) || !hasConfirmedSelection(next)) return false;
+  const before = previous.taskList.find(task => task.name === previous.selectedTaskName)!;
+  const after = next.taskList.find(task => task.name === next.selectedTaskName)!;
+  return before.plannedDayItemCount === after.plannedDayItemCount &&
+    before.maxFreshItemCount === after.maxFreshItemCount &&
+    sameValues(before.selectedTopics, after.selectedTopics) &&
+    sameValues(before.itemUids, after.itemUids);
+}
+
 export function subscribeToTrainerTaskRevisionChanges(
   taskState: AppContextStore,
   onRevisionChanged: () => void,
 ): () => void {
-  let previousRevision = taskState.getTaskSnapshot()?.revision ?? null;
+  let previous = taskState.getTaskSnapshot();
   return taskState.subscribeTask(snapshot => {
-    if (snapshot.revision === previousRevision) return;
-    previousRevision = snapshot.revision;
+    const prior = previous;
+    previous = snapshot;
+    if (prior && (snapshot.revision === prior.revision || canKeepActivation(prior, snapshot))) return;
     onRevisionChanged();
   });
 }
