@@ -101,7 +101,7 @@ Responsibilities:
 - Coordinating training navigation against the shared active-task values.
 - Applying direction-dependent training behavior through the direction application contract.
 - Coordinating cancellation of the current speech operation.
-- Performing required training operations after confirmed Apply state is published.
+- Performing required training operations after the Apply runtime state is published.
 - Processing late speech events through the existing ASR routing/comparison behavior; Apply adds no special invalidation policy.
 
 `TrainingController` must not:
@@ -137,7 +137,7 @@ SpeechOrchestrator does not own task state, training navigation, or task persist
 
 ### 3.4 ApplyTaskUseCase
 
-`ApplyTaskUseCase` coordinates applying a task, publishing its confirmed values into AppContext, and performing required training/runtime operations.
+`ApplyTaskUseCase` coordinates applying a task, publishing its resulting runtime values into AppContext, enqueueing the corresponding immutable persistence payload, and performing required training/runtime operations.
 
 It is an application-level use case that coordinates TaskManager and TrainingController through their public contracts.
 
@@ -206,8 +206,8 @@ The following rules apply:
 
 The current source inventory identifies the following multi-consumer state for the target AppContext:
 
-- Task list, selected task/active task view, `itemUids`, and persisted `indf`/`indr`: read through settings/helpers by TaskEditor, SpeechTrainerPhrase, Score, debug selectors, and task operations. TaskManager owns task and cursor operations; AppContext stores the single confirmed values.
-- `reverseMode`: read by Settings, SpeechTrainerPhrase, Score, result computation, and ASR engine selection. The direction application operation persists and coordinates the resulting training/speech behavior; AppContext stores the confirmed direction.
+- Task list, selected task/active task view, `itemUids`, and persisted `indf`/`indr`: read through settings/helpers by TaskEditor, SpeechTrainerPhrase, Score, debug selectors, and task operations. TaskManager owns task and cursor operations; AppContext stores the single current runtime values.
+- `reverseMode`: read by Settings, SpeechTrainerPhrase, Score, result computation, and ASR engine selection. The direction application operation publishes the resulting runtime direction and coordinates training/speech behavior, then enqueues its immutable persistence payload; AppContext stores the current direction.
 - Current phrase identity (`phraseUid` or equivalent): required shared state for training operations and UI. Current code derives phrase identity through local `phraseIndex` and settings rather than exposing a shared `phraseUid`.
 - `asrModelType` and `openAiApiKey`: read by Settings and `AsrService`.
 - `groupingPeriod` and `groupingScope`: edited in BarChart and read by statistics helpers.
@@ -243,7 +243,7 @@ Each payload must contain enough immutable data to persist the exact operation a
 
 ### 4.4 Idempotent Shared-State Operations and Speech Effects
 
-Repeated publication of the same confirmed shared state must not create an additional state transition or another authoritative copy.
+Repeated publication of the same shared runtime state must not create an additional state transition or another authoritative copy.
 
 This does not make speech side effects idempotent. Starting TTS/ASR is a separate effect; do not assume repeating speech startup is harmless because AppContext already contains the same task.
 
@@ -511,7 +511,7 @@ Implementation stages must include tests for the relevant contracts, particularl
 - Apply success and failure semantics.
 - Cursor persistence success, failure, and cancellation.
 - Direction changes and independent cursors.
-- Matched-operation atomicity and confirmed-state publication; no receipt-based duplicate-delivery tests are required.
+- Matched-operation atomicity, runtime-state publication, and durable-payload retry; no receipt-based duplicate-delivery tests are required.
 - FIFO execution and barrier behavior.
 - Reconciliation and recovery.
 - Speech-operation lifecycle and existing ASR event routing; do not add an Apply-specific late-event filter.
@@ -575,7 +575,7 @@ Once a matched intent has been accepted and its operation is executing, navigati
 - A later transaction failure does not restore the previous AppContext snapshot; PersistenceCoordinator retries the same payload and enters fatal shutdown after retry exhaustion.
 - After the user leaves the trainer, suppress trainer-only continuation effects, including success/next-phrase TTS. Suppressing those effects does not cancel or undo an already accepted persistence operation.
 
-A stale TaskEditor draft must not silently overwrite a newer confirmed shared state. The existing draft revision/stale-draft protection remains responsible for requiring reload/review when the shared revision changes before Apply.
+A stale TaskEditor draft must not silently overwrite a newer published shared runtime state. The existing draft revision/stale-draft protection remains responsible for requiring reload/review when the shared revision changes before Apply.
 
 #### Shared-state publication and UI observation
 
