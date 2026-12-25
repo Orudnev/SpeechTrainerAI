@@ -1,3 +1,7 @@
+> **Historical implementation audit — pre-Stage04 contract.** This document's code observations remain a point-in-time record. Its normative statement that Matched publishes only after commit is superseded: Stage 04 requires publishing the Matched runtime transition to AppContext first, then enqueueing one immutable payload containing the same three atomic SQLite effects (phrase statistics, result/history, task cursor). PersistenceCoordinator retries that payload without repeating business effects; ErrorItems remains excluded and no receipt/operationId is introduced. See `ArchitectureDecisionRecord.md` §§8 and 12 and `TaskManagerContract.md` §7. Do not use this audit's former publication-order language as implementation guidance.
+
+---
+
 # Stage 5.6C.6 — Remaining Legacy Task-State Consumers Audit
 
 ## 1. Scope and method
