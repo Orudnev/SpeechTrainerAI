@@ -496,7 +496,7 @@ Training commands may conflict when executed concurrently. Durable persistence i
 
 ### 10.1 TrainingCommandQueue
 
-`TrainingCommandQueue` is the single owner of business-command FIFO execution and its existing barrier mechanics.
+`TrainingCommandQueue` is the single owner of business-command FIFO execution and its existing barrier mechanics for separately specified reconciliation scenarios. Ordinary PersistenceCoordinator write failures use its bounded retry/fatal policy and do not establish a TrainingCommandQueue recovery barrier.
 
 Responsibilities:
 
