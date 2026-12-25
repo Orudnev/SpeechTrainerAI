@@ -1,3 +1,11 @@
+> **Historical implementation/contract audit — Stage 04 supersedes its old publication-order conclusions.** This document records analysis of the pre-Stage04 ADR/code. Preserve factual transaction, driver, queue, and recovery observations as historical evidence, but do not use its pre-Stage04 normative conclusions. Current target: publish the runtime transition atomically to AppContext first, enqueue an immutable payload in PersistenceCoordinator, retry the same payload in FIFO without rerunning business effects, and enter fatal shutdown only after bounded retries are exhausted. Ordinary durable-write retries are not TrainingReconciliationCoordinator's responsibility. See `ArchitectureDecisionRecord.md` §12 and `TaskManagerContract.md`. Current production conformance remains unverified until separately implemented and audited.
+
+---
+
+The low-level driver findings remain useful for designing safe transaction retries, but they do not reinstate publish-after-persist. A retry design must use the same immutable logical payload and prevent repeated business effects; Stage 04 leaves the exact adapter/type/retry details for implementation design.
+
+---
+
 # Stage 5.6C.19A — SQLite Transaction Outcome Audit
 
 ## 1. Executive Summary

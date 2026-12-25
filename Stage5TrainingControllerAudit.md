@@ -1,3 +1,7 @@
+> **Historical implementation snapshot — not a current normative contract.** This audit records repository/code behavior and recommendations from before Stage 04. Preserve its code observations only as facts about the audited revision. Any recommendation or exit criterion that requires persistence-before-publication, suppresses AppContext publication on SQLite failure, or uses reconciliation as the ordinary write-retry owner is superseded. Current target: atomically publish runtime state to AppContext, enqueue the exact immutable payload in `PersistenceCoordinator`, retry that payload in FIFO without repeating business effects, and enter fatal shutdown only after bounded retries are exhausted. See `ArchitectureDecisionRecord.md` §12 and `TaskManagerContract.md`. Do not infer current implementation conformance from this audit.
+
+---
+
 # Stage 5 — TrainingController and SpeechTrainerPhrase Audit
 
 **Audit basis:** repository `master` at `9660dcdad5bdb7bc53e2064821f783cf1e33ad49`. This is an audit and implementation proposal only; no production code, tests, or existing architecture documents were changed.

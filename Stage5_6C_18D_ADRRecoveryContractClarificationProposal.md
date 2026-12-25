@@ -1,3 +1,7 @@
+> **Superseded proposal — not implementation guidance.** This proposal predates Stage 04 and relies on the former persistence-before-publication/reconciliation model. Its policy options and normative recommendations are superseded by `ArchitectureDecisionRecord.md` §12 and `TaskManagerContract.md`: AppContext publication precedes enqueueing an immutable payload; PersistenceCoordinator owns FIFO durable writes and bounded retries; business effects are not repeated; retry exhaustion causes fatal shutdown without rolling AppContext back. Preserve only source-code observations that remain factually relevant to the audited revision.
+
+---
+
 # Stage 5.6C.18D — ADR Recovery Contract Clarification Proposal
 
 ## 1. Executive Summary
