@@ -208,7 +208,7 @@ The current source inventory identifies the following multi-consumer state for t
 
 - Task list, selected task/active task view, `itemUids`, and persisted `indf`/`indr`: read through settings/helpers by TaskEditor, SpeechTrainerPhrase, Score, debug selectors, and task operations. TaskManager owns task and cursor operations; AppContext stores the single current runtime values.
 - `reverseMode`: read by Settings, SpeechTrainerPhrase, Score, result computation, and ASR engine selection. The direction application operation publishes the resulting runtime direction and coordinates training/speech behavior, then enqueues its immutable persistence payload; AppContext stores the current direction.
-- Current phrase identity (`phraseUid` or equivalent): required shared state for training operations and UI. Current code derives phrase identity through local `phraseIndex` and settings rather than exposing a shared `phraseUid`.
+- Current phrase identity (`phraseUid`): `AppContextStore.SharedTaskSnapshot` already includes this field together with `revision`, `commandGeneration`, `reverseMode`, `taskList`, and `selectedTaskName`. UI components may still maintain local presentation indexes; those do not replace the shared phrase identity. This is a current source inventory, not evidence that Stage 04 asynchronous persistence is implemented.
 - `asrModelType` and `openAiApiKey`: read by Settings and `AsrService`.
 - `groupingPeriod` and `groupingScope`: edited in BarChart and read by statistics helpers.
 - `currPage`: already stored in current AppContext and consumed by SpeechTrainerPhrase.
