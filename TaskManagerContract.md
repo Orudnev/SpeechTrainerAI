@@ -60,7 +60,7 @@ PersistenceCoordinator is the sole owner of asynchronous durable writes for the 
 
 It accepts immutable persistence snapshots/deltas after AppContext publication and processes them in strict FIFO order. It executes one SQLite transaction for all related persistent effects belonging to one logical operation. It does not start the next queued item until the current transaction completes successfully.
 
-On a failed or uncertain transaction outcome, it retries the same immutable payload according to a bounded policy. A retry must not rerun the originating business command, rebuild the payload from the latest AppContext state, republish runtime state, repeat phrase comparison, or repeat speech/business effects. It reports durable completion separately from runtime publication.
+Persistence outcome classification is mandatory before retry:\n\n- `committed` means the SQLite transaction is confirmed durable. The payload is complete.\n- `not-committed` means the storage adapter positively confirms that the transaction did not commit (for example, a confirmed rollback or a failure before SQL dispatch). Only this outcome may be retried, using the exact same immutable payload and the bounded retry policy.\n- `unknown` means the adapter cannot establish whether the transaction committed. This outcome is immediately fatal and must never be retried. A rejected bridge promise, timeout, failed COMMIT, failed ROLLBACK, unclassified driver error, or thrown storage exception is `unknown` unless a storage adapter has positively classified it as `not-committed`.\n\nA retry must not rerun the originating business command, rebuild the payload from the latest AppContext state, republish runtime state, repeat phrase comparison, or repeat speech/business effects. It reports durable completion separately from runtime publication. `Matched` is subject to the same rule: an unknown result must not be retried because the transaction may already have inserted a result/history row, and the architecture does not add a receipt or deduplication mechanism.
 
 After bounded retry exhaustion, PersistenceCoordinator reports a terminal failure, the application informs the user and enters fatal shutdown. Normal training and further state-changing commands must not continue with an unresolved write. AppContext is not rolled back to an older snapshot.
 
@@ -116,7 +116,7 @@ For each persisted business-state mutation, the order is:
 
 SQLite transaction completion occurs asynchronously after the business-command boundary. It marks the operation durably saved but does not decide whether the transition is current in the running process.
 
-If persistence fails after publication, the operation does not revert AppContext and must not publish a compensating older state. PersistenceCoordinator retries the same payload. Exhaustion is handled by fatal application shutdown; the application must not continue as if the write succeeded.
+If persistence fails after publication, the operation does not revert AppContext and must not publish a compensating older state. A positively confirmed `not-committed` outcome may retry the same payload. An `unknown` outcome is immediately fatal and is never retried. Exhaustion of retries for confirmed non-commits is also fatal; the application must not continue as if the write succeeded.
 
 A transition affecting multiple shared values publishes the consistent set atomically. Notifications announce state changes; AppContext remains the source of current runtime state. Post-publication speech/runtime effects are handled under their owning lifecycle contract and do not roll back published state.
 
@@ -174,7 +174,7 @@ A cursor transition follows this order:
 
 The transition becomes current in the running process at AppContext publication. SQLite completion later establishes durability.
 
-If SQLite persistence fails after publication, keep the published cursor/phrase as the current runtime state and retry the immutable payload. Do not compensate by reverting the cursor or republishing the prior phrase. Retry exhaustion is a fatal persistence failure; training must not continue normally.
+If SQLite persistence fails after publication, keep the published cursor/phrase as the current runtime state. Retry the immutable payload only when the storage adapter positively confirms `not-committed`; an `unknown` outcome is immediately fatal and must not be retried. Do not compensate by reverting the cursor or republishing the prior phrase. Exhausting retries for confirmed non-commits is also fatal; training must not continue normally.
 
 Cancellation before AppContext publication may abort the candidate. Once published and queued, the persistence payload must remain in FIFO and cannot be cancelled merely because the originating component unmounted or the trainer page changed.
 
@@ -200,7 +200,7 @@ A matched operation publishes its complete resulting runtime state (including th
 
 These effects are committed together in one SQLite transaction. ErrorItems is excluded from the transaction and target matched flow. The `Can't Remember` matched path must not update it. A matched operation must not call a standalone cursor persistence operation as a separate write.
 
-If the transaction fails or its outcome is uncertain, AppContext remains on the already-published runtime state. PersistenceCoordinator retries the same immutable payload and must not rerun comparison, matched business logic, state publication, or speech effects. On retry exhaustion, use the fatal shutdown behavior. Do not add a receipt table, `matched_operation`, `operationId`, receipt/historical lookup, identity uniqueness constraints, or another matched-event deduplication mechanism. Do not alter the accepted repeated-token comparison behavior to add deduplication (ADR §§8.3–8.4 and §8.6).
+If the transaction is confirmed `not-committed`, AppContext remains on the already-published runtime state and PersistenceCoordinator may retry the same immutable payload. If the transaction outcome is `unknown`, enter fatal state immediately and do not retry: the transaction may already have inserted the result/history row, and repeating it could create a duplicate. In either case, never rerun comparison, matched business logic, state publication, or speech effects. Exhausting retries for confirmed non-commits also invokes fatal shutdown. Do not add a receipt table, `matched_operation`, `operationId`, receipt/historical lookup, identity uniqueness constraints, or another matched-event deduplication mechanism. Do not alter the accepted repeated-token comparison behavior to add deduplication (ADR §§8.3–8.4 and §8.6).
 
 Once an accepted matched intent is executing, navigating to TaskEditor does not cancel its persistence obligation. After leaving the trainer, suppress trainer-only continuation effects, but do not undo the already-published runtime state or discard its immutable payload. A stale TaskEditor draft must not silently overwrite a newer published revision (ADR §8.6).
 
@@ -232,7 +232,7 @@ Conformance requires that:
 - Conflicting business changes use the one TrainingCommandQueue; durable writes use the one PersistenceCoordinator; no second queue is introduced.
 - Every persisted shared business-state transition publishes its complete candidate to AppContext before enqueueing an immutable payload.
 - A business-command slot ends after atomic publication and payload acceptance, not after SQLite commit.
-- A persistence failure does not roll AppContext back; the same payload is retried, and retry exhaustion invokes fatal shutdown.
+- A persistence failure does not roll AppContext back. Retry the same payload only after a positively confirmed non-commit; an unknown transaction outcome is immediately fatal and is never retried. Retry exhaustion for confirmed non-commits is also fatal.
 - Apply, Save as, Reload, deletion, Next, direction changes, matched processing, activation, and separately defined recovery follow the boundaries above and ADR §§5–12.
 - The matched transaction contains exactly phrase statistics, result/history, and task cursor; excludes ErrorItems; no receipt/operation ID/deduplication path is added.
 - No code path treats legacy ErrorItems as a matched or target Task/Training responsibility.
@@ -264,7 +264,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 - Reload is read-only over the latest AppContext runtime snapshot; startup hydration remains SQLite read/normalize followed by AppContext initialization.
 - Cursor success, cancellation-before-publication, persistence retry, FIFO ordering, and phrase selection obey §§5–6 and ADR §6.
 - Direction publication updates `reverseMode` and `phraseUid` atomically before its persistence payload is enqueued.
-- Matched runtime publication precedes persistence; SQLite persistence is one atomic transaction with exactly phrase statistics, result/history, and cursor; retry does not repeat business effects; no ErrorItems effect or receipt/operation ID/dedup path exists.
+- Matched runtime publication precedes persistence; SQLite persistence is one atomic transaction with exactly phrase statistics, result/history, and cursor; only positively confirmed non-commits may retry the same payload; unknown outcomes are immediately fatal and never retried; no ErrorItems effect or receipt/operation ID/dedup path exists.
 - Accepted matched work and its persistence payload survive TaskEditor navigation; trainer-only continuation is suppressed after leaving the trainer.
 - TrainingCommandQueue and PersistenceCoordinator each have one owner and distinct responsibilities; reconciliation does not become a second persistence retry queue.
 - External replacement and generic settings changes do not bypass the shared task-state owner or overwrite a newer AppContext snapshot.
