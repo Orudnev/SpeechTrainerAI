@@ -214,6 +214,42 @@ function normalizeSelectedTask(value: any, taskList: SharedTaskSnapshot['taskLis
   return taskList.some(task => task.name === value) ? value : defaultValue;
 }
 
+// statistics imports settings at runtime. Keep this list exhaustive without a cycle.
+const diagramScopes: Record<TDiagramScopeName, true> = {
+  Phrase: true,
+  'Current Topic': true,
+  'All Selected': true,
+};
+
+function meetsSettingConstraints(name: TSettingName, value: unknown): boolean {
+  switch (name) {
+    case 'asrModelType':
+      return value === 'vosk' || value === 'openai' || value === 'android';
+    case 'groupingScope':
+      return (
+        typeof value === 'string' &&
+        Object.prototype.hasOwnProperty.call(diagramScopes, value)
+      );
+    case 'synonyms':
+      if (!Array.isArray(value)) {
+        return false;
+      }
+      for (const group of value) {
+        if (!Array.isArray(group)) {
+          return false;
+        }
+        for (const word of group) {
+          if (typeof word !== 'string') {
+            return false;
+          }
+        }
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
 function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingName, any> {
   const defaultTaskList = getAppSettingOrFail('taskList').defaultValue;
   const legacySelectedTopics = Array.isArray(payload.selectedTopics)
@@ -241,7 +277,10 @@ function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingN
       continue;
     }
 
-    normalized[item.name] = clonePlainSettingValue(payload[item.name] ?? item.defaultValue);
+    const value = payload[item.name] ?? item.defaultValue;
+    normalized[item.name] = clonePlainSettingValue(
+      meetsSettingConstraints(item.name, value) ? value : item.defaultValue,
+    );
   }
   return normalized;
 }
@@ -355,9 +394,14 @@ export function setAppSettingValue<K extends TSettingName>(
   if (name === 'taskList' || name === 'selectedTaskName' || name === 'reverseMode') {
     throw new Error(`${name} must be published through its queue-owned state API`);
   }
+  if (!meetsSettingConstraints(name, value)) {
+    throw new TypeError(`Invalid value for setting: ${name}`);
+  }
+  // Isolate validated arrays before the caller can mutate them while queued.
+  const pendingValue = clonePlainSettingValue(value);
   return runTaskTrainingCommand(`set-app-setting-${name}`, () => {
     const setting = getAppSettingOrFail(name);
-    setting.value = clonePlainSettingValue(value);
+    setting.value = pendingValue;
   });
 }
 

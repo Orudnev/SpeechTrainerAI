@@ -20,6 +20,7 @@ import {
   applyAppSettingsPayload,
   clearPendingTrainingCommands,
   getAppSettingValue,
+  loadAppSettingsFromDb,
   publishTaskSettings,
   readTaskSettingsSnapshot,
   runTaskTrainingCommand,
@@ -75,7 +76,7 @@ describe('task cursor settings persistence', () => {
   let table: Row[];
   const published = jest.fn();
 
-  function mockPersistedSettingsSnapshot(snapshot: Record<string, unknown>) {
+  function mockPersistedSettingsSnapshot(snapshot: unknown) {
     table = [{rowid: 1, settings: JSON.stringify(snapshot)}];
   }
 
@@ -90,6 +91,14 @@ describe('task cursor settings persistence', () => {
   async function readSnapshot() {
     (await next(select)).resolve();
     await tick();
+  }
+
+  async function applyAndReadSavedSettings(payload: unknown) {
+    const pending = applyAppSettingsPayload(payload);
+    (await next(insertSql)).resolve();
+    (await next(cleanup)).resolve();
+    await pending;
+    return JSON.parse(String(table[0].settings));
   }
 
   beforeEach(async () => {
@@ -134,8 +143,97 @@ describe('task cursor settings persistence', () => {
     await setAppSettingValue('groupingPeriod', '1 minute');
     await setAppSettingValue('groupingScope', 'Phrase');
     await setAppSettingValue('asrModelType', 'vosk');
+    await setAppSettingValue('synonyms', [["he's", 'he is']]);
     await runTaskTrainingCommand('test-seed-task-settings', context => {
       publishTaskSettings([{...task}], task.name, context);
+    });
+  });
+
+  describe('constrained settings', () => {
+    const defaults = {
+      asrModelType: 'vosk',
+      groupingScope: 'Phrase',
+      synonyms: [["he's", 'he is']],
+    };
+
+    test.each(['Phrase', 'Current Topic', 'All Selected'])(
+      'preserves valid settings with scope %s',
+      async groupingScope => {
+        const synonyms = [['one', '1'], [], ['two']];
+        const payload = {asrModelType: 'android', groupingScope, synonyms};
+        expect(await applyAndReadSavedSettings(payload)).toMatchObject(payload);
+        expect(getAppSettingValue('asrModelType')).toBe('android');
+        expect(getAppSettingValue('groupingScope')).toBe(groupingScope);
+        expect(getAppSettingValue('synonyms')).toEqual(synonyms);
+      },
+    );
+
+    test.each([
+      {synonyms: 'one'},
+      {synonyms: [['valid'], 'two']},
+      {synonyms: [['valid'], ['two', 2]]},
+      {synonyms: [['valid', null]]},
+    ])('replaces malformed synonyms in full: %j', async payload => {
+      const valid = {asrModelType: 'openai', groupingScope: 'Current Topic'};
+      expect(await applyAndReadSavedSettings({...valid, ...payload})).toMatchObject({
+        ...valid,
+        synonyms: defaults.synonyms,
+      });
+      expect(getAppSettingValue('synonyms')).toEqual(defaults.synonyms);
+      expect(getAppSettingValue('asrModelType')).toBe('openai');
+      expect(getAppSettingValue('groupingScope')).toBe('Current Topic');
+    });
+
+    const invalid = {
+      asrModelType: 'unknown',
+      groupingScope: 'Current topic',
+      synonyms: [['valid'], [false]],
+      fullAccess: true,
+      groupingPeriod: '5 minutes',
+    };
+    const legacy = Object.entries(invalid).map(([name, value]) => ({name, value}));
+
+    test.each([
+      {format: 'object', payload: invalid},
+      {format: 'legacy array', payload: legacy},
+    ])('normalizes $format on import and database load', async ({payload}) => {
+      const expected = {...defaults, fullAccess: true, groupingPeriod: '5 minutes'};
+      expect(await applyAndReadSavedSettings(payload)).toMatchObject(expected);
+      function checkSettings() {
+        expect(getAppSettingValue('asrModelType')).toBe(defaults.asrModelType);
+        expect(getAppSettingValue('groupingScope')).toBe(defaults.groupingScope);
+        expect(getAppSettingValue('synonyms')).toEqual(defaults.synonyms);
+        expect(getAppSettingValue('fullAccess')).toBe(true);
+        expect(getAppSettingValue('groupingPeriod')).toBe('5 minutes');
+      }
+      checkSettings();
+      await setAppSettingValue('asrModelType', 'android');
+      await setAppSettingValue('groupingScope', 'All Selected');
+      await setAppSettingValue('synonyms', []);
+      await setAppSettingValue('fullAccess', false);
+      mockPersistedSettingsSnapshot(payload);
+      const loading = loadAppSettingsFromDb();
+      await readSnapshot();
+      await loading;
+      checkSettings();
+    });
+
+    test('rejects invalid writes synchronously and keeps previous values', async () => {
+      await setAppSettingValue('asrModelType', 'openai');
+      await setAppSettingValue('groupingScope', 'All Selected');
+      const words = [['one']];
+      const pending = setAppSettingValue('synonyms', words);
+      words[0].push('late');
+      await pending;
+      // @ts-expect-error Simulate an untyped caller.
+      expect(() => setAppSettingValue('asrModelType', 'bad')).toThrow(TypeError);
+      // @ts-expect-error Inherited object keys are not scopes.
+      expect(() => setAppSettingValue('groupingScope', 'toString')).toThrow(TypeError);
+      // @ts-expect-error Simulate a malformed nested array.
+      expect(() => setAppSettingValue('synonyms', [[null]])).toThrow(TypeError);
+      expect(getAppSettingValue('asrModelType')).toBe('openai');
+      expect(getAppSettingValue('groupingScope')).toBe('All Selected');
+      expect(getAppSettingValue('synonyms')).toEqual([['one']]);
     });
   });
 
