@@ -1,3 +1,7 @@
+> **Historical / superseded target proposal — Stage 04 takes precedence.** This document was written under the earlier persistence-before-publication model. Its diagrams, proposed contracts, and recommendations about waiting for SQLite before publishing AppContext (or keeping the prior AppContext snapshot on a write failure) are no longer normative. The accepted target is AppContext-first publication followed by enqueueing an immutable payload to the FIFO `PersistenceCoordinator`; persistence retries do not rerun business logic, and retry exhaustion triggers fatal shutdown without rolling AppContext back. Use `ArchitectureDecisionRecord.md` §§4, 5–8, 10 and 12 and `TaskManagerContract.md` as the current contract. Stage 04 is a target architecture; verify current production code independently.
+
+---
+
 # Apply Semantics and Shared AppContext State
 
 **Status:** Revised target contract following the Apply/AppContext decision. Documentation only; the current implementation does not yet satisfy this contract.
