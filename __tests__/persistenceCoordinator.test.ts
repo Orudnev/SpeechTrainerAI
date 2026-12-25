@@ -25,7 +25,7 @@ describe('PersistenceCoordinator', () => {
     const firstWrite = deferred<PersistenceAttemptOutcome>();
     const order: number[] = [];
     const coordinator = new PersistenceCoordinator<{value: number}>({
-      write: jest.fn(async payload => {
+      write: jest.fn(async (payload: DeepReadonly<{value: number}>) => {
         order.push(payload.value);
         if (payload.value === 1) return firstWrite.promise;
         return committed;
