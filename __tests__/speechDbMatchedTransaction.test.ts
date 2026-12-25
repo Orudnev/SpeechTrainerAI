@@ -5,7 +5,7 @@ import {AppContextStore} from '../src/application/AppContext';
 import {TaskManager} from '../src/application/TaskManager';
 import {TrainingController} from '../src/application/TrainingController';
 import {MatchedOperationUseCase} from '../src/application/MatchedOperationUseCase';
-import {runTaskTrainingCommand} from '../src/db/settings';
+import {getAppSettingValue, runTaskTrainingCommand, setAppSettingValue} from '../src/db/settings';
 
 // Exercise the installed driver's Promise wrappers, batch scheduling and
 // transaction callbacks. Only the native bridge is replaced.
@@ -149,13 +149,20 @@ describe('persistMatchedOperationTransaction', () => {
   });
 
   it('publishes only after successful COMMIT', async () => {
+    const original = getAppSettingValue('mssIntervalTable');
+    const updated = original.map(row => ({...row, intervalDays: row.intervalDays + 1}));
+    const setting = setAppSettingValue('mssIntervalTable', updated);
     const {app, before, published, saving} = matched();
+    const restore = setAppSettingValue('mssIntervalTable', original);
     const waiting = jest.fn();
     const queued = runTaskTrainingCommand('after-matched', waiting);
+    await setting;
     await begin();
     take(update).finish([ok({rowsAffected: 1})]);
     take(history).finish([ok({rowsAffected: 1})]);
-    take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
+    const candidate = take(insert);
+    expect(JSON.parse(String(candidate.executes[0].params[0])).mssIntervalTable).toEqual(updated);
+    candidate.finish([ok({rowsAffected: 1, insertId: 73})]);
     take(cleanup).finish([ok({rowsAffected: 0})]);
     const commit = take('COMMIT');
     await tick();
@@ -164,6 +171,7 @@ describe('persistMatchedOperationTransaction', () => {
     expect(waiting).not.toHaveBeenCalled();
     commit.finish([ok()]);
     await expect(saving).resolves.toMatchObject({status: 'committed'});
+    await restore;
     await queued;
     expect(waiting).toHaveBeenCalledTimes(1);
     expect(published).toHaveBeenCalledTimes(1);

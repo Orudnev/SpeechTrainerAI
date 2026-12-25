@@ -20,6 +20,8 @@ import {
   applyAppSettingsPayload,
   clearPendingTrainingCommands,
   getAppSettingValue,
+  getAppSettingsSnapshot,
+  MssIntervalTable,
   loadAppSettingsFromDb,
   publishTaskSettings,
   readTaskSettingsSnapshot,
@@ -146,6 +148,126 @@ describe('task cursor settings persistence', () => {
     await setAppSettingValue('synonyms', [["he's", 'he is']]);
     await runTaskTrainingCommand('test-seed-task-settings', context => {
       publishTaskSettings([{...task}], task.name, context);
+    });
+  });
+
+  describe('mssIntervalTable', () => {
+    const defaults: MssIntervalTable = [
+      {minMss: 0, maxMss: 19, intervalDays: 1},
+      {minMss: 20, maxMss: 39, intervalDays: 7},
+      {minMss: 40, maxMss: 59, intervalDays: 21},
+      {minMss: 60, maxMss: 79, intervalDays: 45},
+      {minMss: 80, maxMss: 100, intervalDays: 90},
+    ];
+    const maxDays = Math.floor(Number.MAX_SAFE_INTEGER / 86400000);
+    const custom: MssIntervalTable = [
+      {minMss: 0, maxMss: 0, intervalDays: maxDays},
+      {minMss: 1, maxMss: 30, intervalDays: 2},
+      {minMss: 31, maxMss: 70, intervalDays: 2},
+      {minMss: 71, maxMss: 99, intervalDays: 6},
+      {minMss: 100, maxMss: 100, intervalDays: 1},
+    ];
+    const read = () => getAppSettingValue('mssIntervalTable');
+    const snapshot = () => getAppSettingsSnapshot().find(item => item.name === 'mssIntervalTable');
+    const replaceSecond = (row: unknown) => [custom[0], row, ...custom.slice(2)];
+    const changeSecond = (fields: object) => replaceSecond({...custom[1], ...fields});
+
+    test('registers the exact default and isolates readers of legacy settings', async () => {
+      const loading = loadAppSettingsFromDb();
+      await readSnapshot();
+      await loading;
+      expect(snapshot()?.defaultValue).toEqual(defaults);
+      read()[0].intervalDays = 99;
+      expect(read()).toEqual(defaults);
+      await setAppSettingValue('mssIntervalTable', defaults);
+      expect(read()).toEqual(defaults);
+    });
+
+    test('copies the accepted table before FIFO execution and isolates subsequent reads', async () => {
+      const blocker = saveAppSettingsToDb();
+      const input = custom.map(row => ({...row}));
+      const pending = setAppSettingValue('mssIntervalTable', input);
+      input[0].intervalDays = 3;
+      input.pop();
+      await readSnapshot();
+      (await next(insertSql)).resolve();
+      (await next(cleanup)).resolve();
+      await blocker;
+      await pending;
+      read()[1].maxMss = 1;
+      expect(read()).toEqual(custom);
+      expect(snapshot()?.value).toEqual(custom);
+    });
+
+    const invalid: [string, unknown][] = [
+      ['non-array', {}],
+      ['four rows', custom.slice(1)],
+      ['six rows', [...custom, custom[0]]],
+      ['null row', replaceSecond(null)],
+      ['non-plain row', replaceSecond(Object.assign(new Date(), custom[1]))],
+      ['missing minMss', replaceSecond({maxMss: 30, intervalDays: 2})],
+      ['missing maxMss', replaceSecond({minMss: 1, intervalDays: 2})],
+      ['missing intervalDays', replaceSecond({minMss: 1, maxMss: 30})],
+      ['extra field', changeSecond({extra: true})],
+      ['string minMss', changeSecond({minMss: '1'})],
+      ['string maxMss', changeSecond({maxMss: '30'})],
+      ['string days', changeSecond({intervalDays: '2'})],
+      ['fractional minMss', changeSecond({minMss: 1.5})],
+      ['fractional maxMss', changeSecond({maxMss: 30.5})],
+      ['negative minMss', changeSecond({minMss: -1})],
+      ['negative maxMss', changeSecond({maxMss: -1})],
+      ['large minMss', changeSecond({minMss: 101})],
+      ['large maxMss', changeSecond({maxMss: 101})],
+      ['inverted range', [custom[0], {...custom[1], maxMss: 0}, {...custom[2], minMss: 1}, ...custom.slice(3)]],
+      ['wrong start', [{...defaults[0], minMss: 1}, ...defaults.slice(1)]],
+      ['wrong end', [...defaults.slice(0, 4), {...defaults[4], maxMss: 99}]],
+      ['overlap', changeSecond({minMss: 0})],
+      ['gap', changeSecond({minMss: 2})],
+      ['wrong order', [custom[0], custom[2], custom[1], ...custom.slice(3)]],
+      ['zero days', changeSecond({intervalDays: 0})],
+      ['negative days', changeSecond({intervalDays: -1})],
+      ['fractional days', changeSecond({intervalDays: 1.5})],
+      ['unsafe milliseconds', changeSecond({intervalDays: maxDays + 1})],
+    ];
+
+    test.each(invalid)('rejects %s synchronously before FIFO admission', async (_, value) => {
+      const generation = () => runTaskTrainingCommand('probe', context => context.generation);
+      const before = await generation();
+      expect(() => setAppSettingValue('mssIntervalTable', value as MssIntervalTable)).toThrow(TypeError);
+      expect(await generation()).toBe(before + 1);
+    });
+
+    test('replaces the whole invalid table on import and reload while retaining other settings', async () => {
+      const malformed = changeSecond({intervalDays: 0});
+      const saved = await applyAndReadSavedSettings([
+        {name: 'mssIntervalTable', value: malformed},
+        {name: 'asrModelType', value: 'android'},
+      ]);
+      expect(saved).toMatchObject({mssIntervalTable: defaults, asrModelType: 'android'});
+      expect(read()).toEqual(defaults);
+      await setAppSettingValue('mssIntervalTable', custom);
+      mockPersistedSettingsSnapshot({mssIntervalTable: malformed, groupingScope: 'All Selected'});
+      const loading = loadAppSettingsFromDb();
+      await readSnapshot();
+      await loading;
+      expect(read()).toEqual(defaults);
+      expect(getAppSettingValue('groupingScope')).toBe('All Selected');
+    });
+
+    test('round trips a custom table through ordinary settings JSON', async () => {
+      await setAppSettingValue('mssIntervalTable', custom);
+      const saving = saveAppSettingsToDb();
+      await readSnapshot();
+      const insert = await next(insertSql);
+      expect(JSON.parse(String(insert.params[0])).mssIntervalTable).toEqual(custom);
+      insert.resolve();
+      (await next(cleanup)).resolve();
+      await saving;
+      await setAppSettingValue('mssIntervalTable', defaults);
+      const loading = loadAppSettingsFromDb();
+      await readSnapshot();
+      await loading;
+      expect(read()).toEqual(custom);
     });
   });
 

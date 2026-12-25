@@ -25,6 +25,22 @@ const defaultTaskItemUids = dataRows.data
   .map(row => row.Uid)
   .filter((uid): uid is string => typeof uid === 'string' && !!uid);
 
+export type MssIntervalRange = {
+  minMss: number;
+  maxMss: number;
+  intervalDays: number;
+};
+
+export type MssIntervalTable = MssIntervalRange[];
+
+const defaultMssIntervalTable: MssIntervalTable = [
+  {minMss: 0, maxMss: 19, intervalDays: 1},
+  {minMss: 20, maxMss: 39, intervalDays: 7},
+  {minMss: 40, maxMss: 59, intervalDays: 21},
+  {minMss: 60, maxMss: 79, intervalDays: 45},
+  {minMss: 80, maxMss: 100, intervalDays: 90},
+];
+
 export type AppSettingValueMap = {
   fullAccess: boolean;
   asrModelType: 'vosk' | 'openai' | 'android';
@@ -36,6 +52,7 @@ export type AppSettingValueMap = {
   taskList: LearnTask[];
   selectedTaskName: string;
   synonyms: string[][];
+  mssIntervalTable: MssIntervalTable;
 };
 
 export type TSettingName = keyof AppSettingValueMap;
@@ -105,7 +122,11 @@ const AppSettings: TsettingsItem[] = [
   {
     name: 'synonyms',
     defaultValue:[["he's", "he is"]]
-  }
+  },
+  {
+    name: 'mssIntervalTable',
+    defaultValue: defaultMssIntervalTable,
+  },
 ];
 
 let confirmedTaskSettingsRevision = 0;
@@ -221,8 +242,34 @@ const diagramScopes: Record<TDiagramScopeName, true> = {
   'All Selected': true,
 };
 
+function isMssIntervalTable(value: unknown): value is MssIntervalTable {
+  if (!Array.isArray(value) || value.length !== 5) return false;
+
+  let expectedMin = 0;
+  for (const row of value) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+    const prototype = Object.getPrototypeOf(row);
+    if (prototype !== Object.prototype && prototype !== null) return false;
+    if (Reflect.ownKeys(row).length !== 3 ||
+        !['minMss', 'maxMss', 'intervalDays'].every(key =>
+          Object.prototype.propertyIsEnumerable.call(row, key))) return false;
+
+    const {minMss, maxMss, intervalDays} = row;
+    if (!Number.isInteger(minMss) || minMss !== expectedMin ||
+        !Number.isInteger(maxMss) || maxMss < minMss || maxMss > 100 ||
+        !Number.isInteger(intervalDays) || intervalDays <= 0 ||
+        !Number.isSafeInteger(intervalDays * 86400000)) {
+      return false;
+    }
+    expectedMin = maxMss + 1;
+  }
+  return expectedMin === 101;
+}
+
 function meetsSettingConstraints(name: TSettingName, value: unknown): boolean {
   switch (name) {
+    case 'mssIntervalTable':
+      return isMssIntervalTable(value);
     case 'asrModelType':
       return value === 'vosk' || value === 'openai' || value === 'android';
     case 'groupingScope':
