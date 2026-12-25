@@ -418,6 +418,70 @@ Do not add an `operationId` solely for matched-operation idempotency. Do not ext
 
 This decision can be revisited only if implementation or production evidence demonstrates a concrete failure mode that the existing comparison flow and transactional persistence do not address.
 
+### 8.6 Discussion Resolution — Matched Operation Semantics
+
+The following decisions were explicitly reviewed and approved during the Stage 4B architecture discussion.
+
+#### Transaction completion and failure
+
+A matched operation uses one SQLite transaction for all persistent effects that remain in scope.
+
+- A successful `COMMIT` result means the payload is durably saved.
+- If `COMMIT` returns an error, the persistence adapter classifies the transaction outcome and attempts `ROLLBACK` if the transaction is still active.
+- A failed or uncertain transaction does not undo or delay the runtime state already published to AppContext.
+- PersistenceCoordinator retries the same immutable payload according to its bounded policy. It must not rerun the matched business operation, repeat phrase comparison, republish the state, or create additional business effects.
+- If the configured attempts are exhausted, the application enters the fatal shutdown path in §12.5; it does not continue training with the write unresolved.
+- A failure occurring after a successful `COMMIT` is a separate post-commit application failure and must not be treated as a failed transaction.
+
+The matched transaction scope remains exactly the in-scope persistent effects in §8.2. The generic queue/reconciliation mechanisms do not replace PersistenceCoordinator's write FIFO and retry ownership.
+ 
+#### ASR identity and phrase capture
+
+For an ASR-originated matched intent, preserve the identity tuple:
+
+`engineId + sessionId + sessionRole + phraseUid`
+
+The ASR identity fields come from the actual event that caused the comparison. `phraseUid` is captured immediately before `SpeechCompareEngine.process()`; if that call returns `matched`, the captured UID is passed into the application layer. Do not reread the current phrase UID from AppContext after comparison.
+
+No separate native `eventId` is required. This tuple describes the source context of the matched intent; it is not a durable idempotency key.
+
+The existing comparison flow remains responsible for ordinary repeated ASR recognition. The previously discussed repeated-token edge case in `SpeechCompareEngine` is accepted and must not be changed as part of Stage 4B. Do not introduce additional event deduplication.
+
+#### No durable receipt or operation ID
+
+A separate `matched_operation` table is not required and will not be implemented in Stage 4B.
+
+- Do not generate or persist an `operationId` solely to deduplicate matched operations.
+- Do not add receipt lookup, receipt validation, `already-committed` handling, or identity uniqueness constraints.
+- Do not extend the `result` table for idempotency.
+- The existing comparison behavior and the single SQLite transaction are the mechanisms in scope.
+
+This decision avoids introducing a second deduplication mechanism without a demonstrated failure mode that requires it. It may be revisited only if concrete implementation or production evidence establishes such a need.
+
+#### Transition to TaskEditor while matched is executing
+
+Once a matched intent has been accepted and its operation is executing, navigating to TaskEditor does not cancel that operation.
+
+- The matched runtime transition is published to AppContext before the immutable persistence payload is queued, even if TaskEditor becomes active after the matched command has been accepted.
+- A later transaction failure does not restore the previous AppContext snapshot; PersistenceCoordinator retries the same payload and enters fatal shutdown after retry exhaustion.
+- After the user leaves the trainer, suppress trainer-only continuation effects, including success/next-phrase TTS. Suppressing those effects does not cancel or undo an already accepted persistence operation.
+
+A stale TaskEditor draft must not silently overwrite a newer published shared runtime state. The existing draft revision/stale-draft protection remains responsible for requiring reload/review when the shared revision changes before Apply.
+
+#### Shared-state publication and UI observation
+
+AppContext remains the single source of truth for shared task/training state.
+
+The application use case coordinates the matched transition, publishes the resulting shared runtime state atomically to AppContext, and submits its immutable persistence payload to PersistenceCoordinator. Publication is not delayed until SQLite commit. TrainingController must not imperatively update local React component state.
+
+`SpeechTrainerPhrase` observes the published state through its AppContext subscription and the ordinary React update mechanism. No additional direct synchronization channel from TrainingController to the component is introduced.
+
+#### ErrorItems scope
+
+ErrorItems is planned for removal. It is excluded from further architectural elaboration in this matched-operation discussion; no additional subsystem, compatibility mechanism, or dedicated design work should be introduced for it. Its eventual removal can be handled as a separate cleanup/refactoring task.
+
+---
+
 ## 9. ErrorItems Legacy Cleanup
 
 `ErrorItems` is excluded from the target Task/Training architecture and from Stage 4B matched processing. The new architecture is not required to preserve, support, synchronize, migrate, or update `ErrorItems`. The `Can't Remember` matched path must not update `ErrorItems`.
@@ -526,70 +590,6 @@ Implementation documents, audits, and technical designs may provide additional d
 
 If implementation reveals a need to change an accepted decision, the change must be explicitly reviewed and recorded in an updated ADR.
 
-
-### 8.6 Discussion Resolution — Matched Operation Semantics
-
-The following decisions were explicitly reviewed and approved during the Stage 4B architecture discussion.
-
-#### Transaction completion and failure
-
-A matched operation uses one SQLite transaction for all persistent effects that remain in scope.
-
-- A successful `COMMIT` result means the payload is durably saved.
-- If `COMMIT` returns an error, the persistence adapter classifies the transaction outcome and attempts `ROLLBACK` if the transaction is still active.
-- A failed or uncertain transaction does not undo or delay the runtime state already published to AppContext.
-- PersistenceCoordinator retries the same immutable payload according to its bounded policy. It must not rerun the matched business operation, repeat phrase comparison, republish the state, or create additional business effects.
-- If the configured attempts are exhausted, the application enters the fatal shutdown path in §12.5; it does not continue training with the write unresolved.
-- A failure occurring after a successful `COMMIT` is a separate post-commit application failure and must not be treated as a failed transaction.
-
-The matched transaction scope remains exactly the in-scope persistent effects in §8.2. The generic queue/reconciliation mechanisms do not replace PersistenceCoordinator's write FIFO and retry ownership.
- 
-#### ASR identity and phrase capture
-
-For an ASR-originated matched intent, preserve the identity tuple:
-
-`engineId + sessionId + sessionRole + phraseUid`
-
-The ASR identity fields come from the actual event that caused the comparison. `phraseUid` is captured immediately before `SpeechCompareEngine.process()`; if that call returns `matched`, the captured UID is passed into the application layer. Do not reread the current phrase UID from AppContext after comparison.
-
-No separate native `eventId` is required. This tuple describes the source context of the matched intent; it is not a durable idempotency key.
-
-The existing comparison flow remains responsible for ordinary repeated ASR recognition. The previously discussed repeated-token edge case in `SpeechCompareEngine` is accepted and must not be changed as part of Stage 4B. Do not introduce additional event deduplication.
-
-#### No durable receipt or operation ID
-
-A separate `matched_operation` table is not required and will not be implemented in Stage 4B.
-
-- Do not generate or persist an `operationId` solely to deduplicate matched operations.
-- Do not add receipt lookup, receipt validation, `already-committed` handling, or identity uniqueness constraints.
-- Do not extend the `result` table for idempotency.
-- The existing comparison behavior and the single SQLite transaction are the mechanisms in scope.
-
-This decision avoids introducing a second deduplication mechanism without a demonstrated failure mode that requires it. It may be revisited only if concrete implementation or production evidence establishes such a need.
-
-#### Transition to TaskEditor while matched is executing
-
-Once a matched intent has been accepted and its operation is executing, navigating to TaskEditor does not cancel that operation.
-
-- The matched runtime transition is published to AppContext before the immutable persistence payload is queued, even if TaskEditor becomes active after the matched command has been accepted.
-- A later transaction failure does not restore the previous AppContext snapshot; PersistenceCoordinator retries the same payload and enters fatal shutdown after retry exhaustion.
-- After the user leaves the trainer, suppress trainer-only continuation effects, including success/next-phrase TTS. Suppressing those effects does not cancel or undo an already accepted persistence operation.
-
-A stale TaskEditor draft must not silently overwrite a newer published shared runtime state. The existing draft revision/stale-draft protection remains responsible for requiring reload/review when the shared revision changes before Apply.
-
-#### Shared-state publication and UI observation
-
-AppContext remains the single source of truth for shared task/training state.
-
-The application use case coordinates the matched transition, publishes the resulting shared runtime state atomically to AppContext, and submits its immutable persistence payload to PersistenceCoordinator. Publication is not delayed until SQLite commit. TrainingController must not imperatively update local React component state.
-
-`SpeechTrainerPhrase` observes the published state through its AppContext subscription and the ordinary React update mechanism. No additional direct synchronization channel from TrainingController to the component is introduced.
-
-#### ErrorItems scope
-
-ErrorItems is planned for removal. It is excluded from further architectural elaboration in this matched-operation discussion; no additional subsystem, compatibility mechanism, or dedicated design work should be introduced for it. Its eventual removal can be handled as a separate cleanup/refactoring task.
-
----
 
 ## 12. Stage 04 — AppContext-first publication and asynchronous persistence
 
