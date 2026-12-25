@@ -296,8 +296,8 @@ export const BarChart: React.FC<TBarChartProps> = ({
         Math.max(width, chartWidth);
 
     // STATES    
-    const [groupingPeriod, setGroupingPeriod] = useState<TDiagramPeriodName>(getAppSettingValue('groupingPeriod'));
-    const [groupingScope, setGroupingScope] = useState<TDiagramScopeName>(getAppSettingValue('groupingScope'));
+    const [groupingPeriod, setGroupingPeriod] = useState(getAppSettingValue('groupingPeriod'));
+    const [groupingScope, setGroupingScope] = useState(getAppSettingValue('groupingScope'));
     useEffect(() => {
         async function loadSettings() {
             await loadAppSettingsFromDb();
@@ -340,9 +340,9 @@ export const BarChart: React.FC<TBarChartProps> = ({
                     status={groupingScope === pn ? 'checked' : 'unchecked'}
                     onPress={async () => {
                         await setAppSettingValue('groupingScope', pn);
-                        setGroupingScope(pn as TDiagramScopeName);
+                        setGroupingScope(pn);
                         await saveAppSettingsToDb()
-                        onScopeSelected(pn as TDiagramScopeName);
+                        onScopeSelected(pn);
                     }}
                 />
             );
@@ -402,7 +402,7 @@ export const BarChart: React.FC<TBarChartProps> = ({
                                     (selItemName) => {
                                         setGroupingScope(selItemName);
                                         close();
-                                        onGroupingsChanged(groupingPeriod,selItemName);
+                                        onGroupingsChanged(groupingPeriod as TDiagramPeriodName,selItemName);
                                     }
                                 )}
                             </View>

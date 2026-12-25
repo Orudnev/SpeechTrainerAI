@@ -168,7 +168,7 @@ describe('task cursor settings persistence', () => {
 
   test('Apply persists B with its own direction and never rewrites it after a mirror error', async () => {
     const store = new AppContextStore();
-    const reverseMode = !getAppSettingValue<boolean>('reverseMode');
+    const reverseMode = !getAppSettingValue('reverseMode');
     const original = store.publishTaskSnapshot({taskList: [{...task, indf: 1, indr: 1}], selectedTaskName: task.name,
       phraseUid: 'second', revision: 8, commandGeneration: 4, reverseMode});
     const manager = new TaskManager(store);
@@ -215,7 +215,7 @@ describe('task cursor settings persistence', () => {
     const apply = new ApplyTaskUseCase(taskManager, appContext, trainingController);
     let mirrorAtAppContextPublication: LearnTask[] | undefined;
     appContext.subscribeTask(() => {
-      mirrorAtAppContextPublication = getAppSettingValue<LearnTask[]>('taskList');
+      mirrorAtAppContextPublication = getAppSettingValue('taskList');
     });
     const projection = {
       baseRevision: 1,
@@ -240,10 +240,12 @@ describe('task cursor settings persistence', () => {
     await expect(applying).resolves.toMatchObject({status: 'applied'});
 
     expect(mirrorAtAppContextPublication?.find(value => value.name === taskB.name)?.itemUids).toEqual(['b-old']);
+    const copy: LearnTask[] = getAppSettingValue('taskList');
+    copy[1].itemUids.push('local-only');
     expect(appContext.getTaskSnapshot()).toMatchObject({selectedTaskName: taskB.name});
     expect(appContext.getTaskSnapshot()?.taskList.find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
-    expect(getAppSettingValue<string>('selectedTaskName')).toBe(taskB.name);
-    expect(getAppSettingValue<LearnTask[]>('taskList').find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
+    expect(getAppSettingValue('selectedTaskName')).toBe(taskB.name);
+    expect(getAppSettingValue('taskList').find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
 
     const saveStart = queries.length + 1;
     const saving = saveAppSettingsToDb();
@@ -257,9 +259,9 @@ describe('task cursor settings persistence', () => {
     await saving;
   });
 
-  test.each<['groupingPeriod', '5 minutes'] | ['groupingScope', 'Current topic']>([
+  test.each<['groupingPeriod', '5 minutes'] | ['groupingScope', 'Current Topic']>([
     ['groupingPeriod', '5 minutes'],
-    ['groupingScope', 'Current topic'],
+    ['groupingScope', 'Current Topic'],
   ])('ordinary %s save preserves the persisted task projection when the legacy mirror is stale', async (setting, value) => {
     const confirmedTask: LearnTask = {...task, name: 'Confirmed task', indf: 1, indr: 1};
     const staleTask: LearnTask = {...task, name: 'Legacy stale task', indf: 0, indr: 0};
@@ -285,7 +287,7 @@ describe('task cursor settings persistence', () => {
     expect(payload).toMatchObject({
       taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true, [setting]: value,
     });
-    expect(getAppSettingValue<LearnTask[]>('taskList')).toEqual([staleTask]);
+    expect(getAppSettingValue('taskList')).toEqual([staleTask]);
     expect(appContext.getTaskSnapshot()).toBe(confirmedSnapshot);
     expect(notifications).toEqual([]);
 
@@ -318,7 +320,7 @@ describe('task cursor settings persistence', () => {
     const saving = runTaskTrainingCommand('test-settings-write', context => saveTaskSettingsProjectionToDb([{...task, indf: 1}], 'Cursor task', context));
     await tick();
 
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
     queries[0].resolve();
     await tick();
     const insert = queries[0];
@@ -327,7 +329,7 @@ describe('task cursor settings persistence', () => {
     expect(payload.selectedTaskName).toBe('Cursor task');
     queries[1].resolve();
     await expect(saving).resolves.toEqual({status: 'committed'});
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
   });
 
   test('task snapshot persistence and publication reject callers outside the shared queue', async () => {
@@ -338,18 +340,22 @@ describe('task cursor settings persistence', () => {
     expect(queries).toHaveLength(0);
   });
 
+  test('rejects direct selected task changes', () => {
+    expect(() => setAppSettingValue('selectedTaskName', 'other')).toThrow('queue-owned state API');
+  });
+
   test('public settings getter returns isolated task and nested-array snapshots', () => {
-    const first = getAppSettingValue<LearnTask[]>('taskList');
+    const first = getAppSettingValue('taskList');
     first.push({...task, name: 'injected'});
     first[0].itemUids.push('injected');
     first[0].selectedTopics.push('injected');
     first[0].indf = 99;
     first[0].indr = 99;
 
-    const second = getAppSettingValue<LearnTask[]>('taskList');
+    const second = getAppSettingValue('taskList');
     expect(second).toHaveLength(1);
     expect(second[0]).toMatchObject({indf: 0, indr: 0, itemUids: ['first', 'second'], selectedTopics: []});
-    expect(getAppSettingValue<string[][]>('synonyms')[0]).toEqual(["he's", 'he is']);
+    expect(getAppSettingValue('synonyms')[0]).toEqual(["he's", 'he is']);
   });
 
   test('external callers cannot mutate or persist task state while an owned command is suspended', async () => {
@@ -361,25 +367,25 @@ describe('task cursor settings persistence', () => {
     await tick();
     expect(() => setAppSettingValue('taskList', [{...task, indf: 99}])).toThrow();
     await expect(saveTaskCursorProjectionToDb([{...task, indf: 99}], confirmedTaskState(), () => false, undefined as never)).rejects.toThrow();
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
     release();
     await command;
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(1);
   });
 
   test('direct reverseMode mutation is rejected and a queued write persists before publication', async () => {
-    const previous = getAppSettingValue<boolean>('reverseMode');
+    const previous = getAppSettingValue('reverseMode');
     expect(() => setAppSettingValue('reverseMode', !previous)).toThrow('queue-owned state API');
     const update = persistReverseModeForTest(!previous);
     await tick();
-    expect(getAppSettingValue<boolean>('reverseMode')).toBe(previous);
+    expect(getAppSettingValue('reverseMode')).toBe(previous);
     queries[0].resolve();
     await tick();
     const payload = JSON.parse(String(queries[0].params[0]));
     expect(payload.reverseMode).toBe(!previous);
     queries[1].resolve();
     await update;
-    expect(getAppSettingValue<boolean>('reverseMode')).toBe(!previous);
+    expect(getAppSettingValue('reverseMode')).toBe(!previous);
   });
   test('failed reverseMode INSERT preserves the previous persisted setting', async () => {
     const update = persistReverseModeForTest(true);
@@ -404,12 +410,12 @@ describe('task cursor settings persistence', () => {
     await expect(reverseUpdate).rejects.toBeInstanceOf(SettingsSnapshotOutcomeUnknownError);
     await readSnapshot();
 
-    expect(getAppSettingValue<boolean>('fullAccess')).toBe(true);
-    expect(getAppSettingValue<boolean>('reverseMode')).toBe(false);
+    expect(getAppSettingValue('fullAccess')).toBe(true);
+    expect(getAppSettingValue('reverseMode')).toBe(false);
   });
 
   test('full settings snapshot save is ordered after a pending reverseMode update', async () => {
-    const previous = getAppSettingValue<boolean>('reverseMode');
+    const previous = getAppSettingValue('reverseMode');
     const update = persistReverseModeForTest(!previous);
     const genericSave = saveAppSettingsToDb();
     await tick();
@@ -470,7 +476,7 @@ describe('task cursor settings persistence', () => {
       independentUpdateFinished = true;
     });
     expect(independentUpdateFinished).toBe(false);
-    expect(getAppSettingValue<boolean>('fullAccess')).toBe(false);
+    expect(getAppSettingValue('fullAccess')).toBe(false);
 
     queries[0].resolve();
 
@@ -478,8 +484,8 @@ describe('task cursor settings persistence', () => {
     queries[1].resolve();
     await reverseUpdate;
     await independentUpdate;
-    expect(getAppSettingValue<boolean>('reverseMode')).toBe(true);
-    expect(getAppSettingValue<boolean>('fullAccess')).toBe(true);
+    expect(getAppSettingValue('reverseMode')).toBe(true);
+    expect(getAppSettingValue('fullAccess')).toBe(true);
 
     const queryStart = queries.length + 1;
     const nextSave = saveAppSettingsToDb();
@@ -497,7 +503,7 @@ describe('task cursor settings persistence', () => {
     const reverseUpdate = persistReverseModeForTest(true);
     await tick();
     const independentUpdate = setAppSettingValue('asrModelType', 'openai');
-    expect(getAppSettingValue<string>('asrModelType')).toBe('vosk');
+    expect(getAppSettingValue('asrModelType')).toBe('vosk');
 
     queries[0].resolve();
 
@@ -505,7 +511,7 @@ describe('task cursor settings persistence', () => {
     queries[1].resolve();
     await reverseUpdate;
     await independentUpdate;
-    expect(getAppSettingValue<string>('asrModelType')).toBe('openai');
+    expect(getAppSettingValue('asrModelType')).toBe('openai');
 
     const queryStart = queries.length + 1;
     const nextSave = saveAppSettingsToDb();
@@ -524,7 +530,7 @@ describe('task cursor settings persistence', () => {
     const replacement = applyAppSettingsPayload({taskList: [{...task, indf: 1}], selectedTaskName: 'Cursor task'});
     await Promise.resolve();
     expect(queries).toHaveLength(0);
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
 
     release();
     await blocker;
@@ -535,9 +541,9 @@ describe('task cursor settings persistence', () => {
     expect(replacementSnapshot.groupingPeriod).toBe('1 minute');
     queries[1].resolve();
     await replacement;
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
-    expect(getAppSettingValue<string>('selectedTaskName')).toBe('Cursor task');
-    expect(getAppSettingValue<string>('groupingPeriod')).toBe('1 minute');
+    expect(getAppSettingValue('taskList')[0].indf).toBe(1);
+    expect(getAppSettingValue('selectedTaskName')).toBe('Cursor task');
+    expect(getAppSettingValue('groupingPeriod')).toBe('1 minute');
   });
 
   test('cancellation after candidate INSERT removes only that candidate', async () => {
@@ -609,7 +615,7 @@ describe('task cursor settings persistence', () => {
     expect(failed.error).toBeInstanceOf(SettingsSnapshotOutcomeUnknownError);
     expect(queries.map(q => q.sql)).toEqual([select, cleanup, select, cleanup]);
     expect(getAppSettingValue('fullAccess')).toBe(false);
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(0);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
     const retry = retryTaskTrainingReconciliation();
     await readSnapshot();
     expect(published).not.toHaveBeenCalled();
@@ -800,7 +806,7 @@ describe('task cursor settings persistence', () => {
     await queued;
     expect(diagnostic().state).toBe('succeeded');
     expect(table).toEqual([projected]);
-    expect(getAppSettingValue<LearnTask[]>('taskList')[0].indf).toBe(1);
+    expect(getAppSettingValue('taskList')[0].indf).toBe(1);
   });
 
   test('an invalid insertId never authorizes deleting the confirmed row', async () => {

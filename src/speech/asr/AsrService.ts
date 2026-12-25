@@ -16,7 +16,7 @@ function isAsrEngineId(value: unknown): value is AsrEngineId {
 
 
 export function getAsrEngineId(reverseMode: boolean): AsrEngineId {
-  const asrModelType = getAppSettingValue<string>('asrModelType');
+  const asrModelType = getAppSettingValue('asrModelType');
 
   if (asrModelType === 'vosk') {
     return reverseMode ? 'vosk-ru' : 'vosk-en';
@@ -34,7 +34,7 @@ export type AsrConfiguration = {engineId: AsrEngineId; apiKey?: string};
 export function readAsrConfiguration(reverseMode: boolean): AsrConfiguration {
   const engineId = getAsrEngineId(reverseMode);
   return engineId.startsWith('openai-')
-    ? {engineId, apiKey: getAppSettingValue<string>('openAiApiKey').trim()}
+    ? {engineId, apiKey: getAppSettingValue('openAiApiKey').trim()}
     : {engineId};
 }
 
@@ -129,7 +129,7 @@ export class AsrServiceImpl {
 
   // AIR03: Configure credentials/model and select the native ASR engine.
   async prepareEngine(engineId: AsrEngineId) {
-    const apiKey = engineId.startsWith('openai-') ? getAppSettingValue<string>('openAiApiKey').trim() : undefined;
+    const apiKey = engineId.startsWith('openai-') ? getAppSettingValue('openAiApiKey').trim() : undefined;
     await this.configureEngine({engineId, apiKey}, false);
   }
 

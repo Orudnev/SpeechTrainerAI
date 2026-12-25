@@ -24,7 +24,7 @@ export function getDiagramPeriodValue(period:TDiagramPeriodName){
 }
 
 export type TDiagramScopeName = "Phrase"|"Current Topic"|"All Selected";
-export const AllDiagramScopes = '"Phrase"|"Current Topic"|"All Selected"'.replace(/"/g,"").split("|");
+export const AllDiagramScopes: TDiagramScopeName[] = ['Phrase', 'Current Topic', 'All Selected'];
 
 export type TResultData = {
     uid:string,
@@ -37,7 +37,7 @@ export async function getDataForBarDiagram(isReverse: boolean,currItem?: SpItem)
     const ts = isReverse ? "tsr" : "tsf";
     const mss = isReverse ? "mssr" : "mssf";
     const periodName = getAppSettingValue('groupingPeriod') as TDiagramPeriodName;
-    const scopeName = getAppSettingValue('groupingScope') as TDiagramScopeName;
+    const scopeName = getAppSettingValue('groupingScope');
     const period = getDiagramPeriodValue(periodName);
     let sqlQuery = "";
     if(scopeName === 'Phrase' && currItem){

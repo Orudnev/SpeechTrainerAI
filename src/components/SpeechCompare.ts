@@ -113,7 +113,7 @@ export class SpeechCompareEngine {
   }
 
   private checkSynonyms(): TsynonymSearchResult {
-    const synonyms = getAppSettingValue<Array<Array<string>>>('synonyms');
+    const synonyms = getAppSettingValue('synonyms');
     const notMatchedEtlWords = this.etalonWords.filter((wrd, index) => index >= this.currIndex);
     const notMatchedEtlStr = notMatchedEtlWords.join(" ");
     const asrStr = normalizeText(this.asrResult);

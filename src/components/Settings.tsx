@@ -29,9 +29,9 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const [hasData, setHasData] = useState(Boolean(onContinue));
     const [, setSettingsVersion] = useState(0);
     const [commandStage, setCommandStage] = useState<'idle' | 'processing'>('idle');
-    const [asrModelType, setAsrModelType] = useState(getAppSettingValue<string>('asrModelType'));
-    const [openAiApiKeyDraft, setOpenAiApiKeyDraft] = useState(getAppSettingValue<string>('openAiApiKey'));
-    const [rowsCloudDataSourceDraft, setRowsCloudDataSourceDraft] = useState(getAppSettingValue<string>('rowsCloudDataSource'));
+    const [asrModelType, setAsrModelType] = useState(getAppSettingValue('asrModelType'));
+    const [openAiApiKeyDraft, setOpenAiApiKeyDraft] = useState(getAppSettingValue('openAiApiKey'));
+    const [rowsCloudDataSourceDraft, setRowsCloudDataSourceDraft] = useState(getAppSettingValue('rowsCloudDataSource'));
     useEffect(() => {
         const taskState = app?.taskState;
         if (!taskState) {
@@ -50,8 +50,8 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
         async function load() {
             await initSpeechDb();
             await loadAppSettingsFromDb();
-            setOpenAiApiKeyDraft(getAppSettingValue<string>('openAiApiKey'));
-            setRowsCloudDataSourceDraft(getAppSettingValue<string>('rowsCloudDataSource'));
+            setOpenAiApiKeyDraft(getAppSettingValue('openAiApiKey'));
+            setRowsCloudDataSourceDraft(getAppSettingValue('rowsCloudDataSource'));
             setHasData(true);
             setSettingsVersion(prev => prev + 1);
         }
@@ -59,7 +59,7 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
         load();
     }, []);
 
-    const fullAccess = getAppSettingValue<boolean>('fullAccess');
+    const fullAccess = getAppSettingValue('fullAccess');
 
     return (
         <View style={[styles.settingsRoot, { width: screenSize.width }]}>
@@ -77,6 +77,9 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                 style={{ width: 300 }}
                                 value={asrModelType}
                                 onValueChange={(newValue) => {
+                                    if (newValue !== 'vosk' && newValue !== 'openai' && newValue !== 'android') {
+                                        return;
+                                    }
                                     void setAppSettingValue('asrModelType', newValue).then(() => {
                                         setAsrModelType(newValue);
                                     }).catch(error => {

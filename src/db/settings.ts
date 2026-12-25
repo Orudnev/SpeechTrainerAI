@@ -1,6 +1,6 @@
 import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, registerSpeechDbRuntime, seedSpeechDbIfEmpty, SpItem, SpItemResult} from './speechDb';
 import {SQLiteDatabase} from 'react-native-sqlite-storage';
-import type {TDiagramPeriodName} from '../helpers/statistics';
+import type {TDiagramScopeName} from '../helpers/statistics';
 import type {LearnTask} from '../helpers/getNextItemUid';
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import { dataRows } from '../debug/testPhraseData';
@@ -25,26 +25,34 @@ const defaultTaskItemUids = dataRows.data
   .map(row => row.Uid)
   .filter((uid): uid is string => typeof uid === 'string' && !!uid);
 
-export type TSettingName =
-  | 'fullAccess'
-  | 'asrModelType'
-  | 'openAiApiKey'
-  | 'reverseMode'
-  | 'rowsCloudDataSource'
-  | 'groupingPeriod' 
-  | 'groupingScope' // phrase|current topic|all selected topics  grouping for statistics diagram
-  | 'taskList'
-  | 'selectedTaskName'
-  | 'synonyms'
+export type AppSettingValueMap = {
+  fullAccess: boolean;
+  asrModelType: 'vosk' | 'openai' | 'android';
+  openAiApiKey: string;
+  reverseMode: boolean;
+  rowsCloudDataSource: string;
+  groupingPeriod: string;
+  groupingScope: TDiagramScopeName;
+  taskList: LearnTask[];
+  selectedTaskName: string;
+  synonyms: string[][];
+};
+
+export type TSettingName = keyof AppSettingValueMap;
 export type TServiceCommandName = 'downloadRowsFromCloud' | 'uploadRowsToCloud';
 
+type StoredAppSettingValue<K extends TSettingName> =
+  | AppSettingValueMap[K]
+  | (K extends 'taskList' ? SharedTaskSnapshot['taskList'] : never);
 
-export type TsettingsItem = {
-  name: TSettingName;
-  value?: any;
-  defaultValue: any;
-  needAdvancedRights?: boolean;
-};
+export type TsettingsItem<K extends TSettingName = TSettingName> = {
+  [P in TSettingName]: {
+    name: P;
+    value?: StoredAppSettingValue<P>;
+    defaultValue: AppSettingValueMap[P];
+    needAdvancedRights?: boolean;
+  };
+}[K];
 
 const AppSettings: TsettingsItem[] = [
   {
@@ -88,7 +96,7 @@ const AppSettings: TsettingsItem[] = [
       maxFreshItemCount: 10,
       indf:0,
       indr:0
-    }] as LearnTask [],
+    }],
   },
   {
     name: 'selectedTaskName',
@@ -138,8 +146,8 @@ function cloneTaskList(taskList: LearnTask[]): LearnTask[] {
   }));
 }
 
-function getAppSettingOrFail(name: TSettingName): TsettingsItem {
-  const found = AppSettings.find(setting => setting.name === name);
+function getAppSettingOrFail<K extends TSettingName>(name: K): TsettingsItem<K> {
+  const found = AppSettings.find((setting): setting is TsettingsItem<K> => setting.name === name);
   if (!found) {
     throw new Error(`Unknown setting: ${name}`);
   }
@@ -207,7 +215,7 @@ function normalizeSelectedTask(value: any, taskList: SharedTaskSnapshot['taskLis
 }
 
 function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingName, any> {
-  const defaultTaskList = getAppSettingOrFail('taskList').defaultValue as LearnTask[];
+  const defaultTaskList = getAppSettingOrFail('taskList').defaultValue;
   const legacySelectedTopics = Array.isArray(payload.selectedTopics)
     ? payload.selectedTopics.filter((topic: unknown) => typeof topic === 'string')
     : [];
@@ -304,10 +312,10 @@ function publishRecoveredSnapshot(
   return true;
 }
 
-function normalizeSettingValueByDefaultValue(
-  value: any,
-  defaultValue: any,
-): any {
+function normalizeSettingValueByDefaultValue<T>(
+  value: T | undefined,
+  defaultValue: T,
+): T {
   if (value == null) {
     return defaultValue;
   }
@@ -328,16 +336,22 @@ function normalizeSettingValueByDefaultValue(
   return value;
 }
 
-export function getAppSettingValue<T = any>(name: TSettingName): T {  
+export function getAppSettingValue<K extends TSettingName>(
+  name: K,
+): AppSettingValueMap[K] {
   const setting = getAppSettingOrFail(name);
-  const result = normalizeSettingValueByDefaultValue(
+  const result = normalizeSettingValueByDefaultValue<StoredAppSettingValue<K>>(
     setting.value,
     setting.defaultValue,
   );
-  return clonePlainSettingValue(result) as T;
+  // Only the deep copy of a stored readonly task list is mutable.
+  return clonePlainSettingValue(result) as AppSettingValueMap[K];
 }
 
-export function setAppSettingValue(name: TSettingName, value: any): Promise<void> {
+export function setAppSettingValue<K extends TSettingName>(
+  name: K,
+  value: AppSettingValueMap[K],
+): Promise<void> {
   if (name === 'taskList' || name === 'selectedTaskName' || name === 'reverseMode') {
     throw new Error(`${name} must be published through its queue-owned state API`);
   }
@@ -349,11 +363,12 @@ export function setAppSettingValue(name: TSettingName, value: any): Promise<void
 
 /** Read-only serializable settings metadata for export/backup consumers. */
 export function getAppSettingsSnapshot(): TsettingsItem[] {
-  return AppSettings.map(item => ({
-    ...item,
-    value: clonePlainSettingValue(item.value),
-    defaultValue: clonePlainSettingValue(item.defaultValue),
-  }));
+  return AppSettings.map(item => {
+    const copy = {...item};
+    copy.value = clonePlainSettingValue(item.value);
+    copy.defaultValue = clonePlainSettingValue(item.defaultValue);
+    return copy;
+  });
 }
 
 function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> {
@@ -406,7 +421,7 @@ function buildSettingsObjectFromMemory(
   const taskListSetting = getAppSettingOrFail('taskList');
   const normalizedTaskList = normalizeTaskList(
     taskListOverride ?? taskListSetting.value,
-    taskListSetting.defaultValue as LearnTask[],
+    taskListSetting.defaultValue,
   );
 
   return buildSettingsPayload(normalizedTaskList, selectedTaskNameOverride, reverseModeOverride);

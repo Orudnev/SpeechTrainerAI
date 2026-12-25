@@ -130,6 +130,8 @@ describe('Settings text input drafts', () => {
     act(() => inputs()[0].props.onChangeText('new-key'));
     expect(mockWrites[0]).toMatchObject({name: 'openAiApiKey', value: 'new-key'});
     const engines = renderer.root.find(instance => (instance.type as unknown) === 'MockSegmentedButtons');
+    act(() => engines.props.onValueChange('unknown'));
+    expect(mockWrites).toHaveLength(1);
     act(() => engines.props.onValueChange('vosk'));
     await act(async () => { mockWrites.forEach(write => write.resolve()); });
     expect(inputs()).toHaveLength(0);
