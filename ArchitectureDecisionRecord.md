@@ -198,8 +198,8 @@ The following rules apply:
 2. TaskManager owns task identity, revision, task operations and cursor semantics. It publishes each accepted task-state transition to AppContext and submits its immutable persistence payload; it does not retain a second authoritative task copy or own the persistence queue.
 3. TrainingController owns training/navigation operations and lifecycle; it operates on shared values through public contracts and keeps no independent copy of shared task, phrase, or direction state.
 4. SpeechOrchestrator remains the owner of speech-operation coordination.
-5. Cross-component operations use public contracts.
-6. A component must not modify another component's internal state directly.
+5. PersistenceCoordinator owns only asynchronous FIFO durable writes and their bounded retries.
+6. Cross-component operations use public contracts, and a component must not modify another component's internal state directly.
 7. A persisted business-state change is published to AppContext first, then queued for asynchronous persistence. Successful SQLite completion marks the change durable; it is not a prerequisite for runtime publication.
 
 ### 4.1 Shared AppContext State
@@ -215,7 +215,7 @@ The current source inventory identifies the following multi-consumer state for t
 
 `matched` is not currently an independent multi-component state value: matched-word/comparison data is held by `SpeechTrainerPhrase` and its `SpeechCompareEngine`. Treat matched as an operation/result unless multiple consumers are later identified. `synonyms` currently have one comparison-engine consumer. TTS readiness, phrase rows, phrase index, comparison buffers, current word, display counters, and editor draft are currently local to one component or service and are not added to shared state without a demonstrated multi-consumer need. This is a code inventory, not a claim that these values already reside in AppContext.
 
-AppContext is the shared state store and read view. TaskManager owns task/cursor operations and persistence; TrainingController owns navigation/training operations; application use cases coordinate transitions. A transition that changes multiple shared values publishes the consistent set atomically (for Apply: active task, both applied cursors, and phrase identity; include `reverseMode` only if that transition changes it). Do not turn AppContext into a business service. No concrete publication method or additional per-field access restriction is prescribed.
+AppContext is the shared state store and read view. TaskManager owns task/cursor operations and runtime publication; PersistenceCoordinator owns asynchronous persistence; TrainingController owns navigation/training operations; application use cases coordinate transitions. A transition that changes multiple shared values publishes the consistent set atomically (for Apply: active task, both applied cursors, and phrase identity; include `reverseMode` only if that transition changes it). Do not turn AppContext into a business service. No concrete publication method or additional per-field access restriction is prescribed.
 
 ### 4.2 AppContext Snapshot and Persistence Payload
 
@@ -241,7 +241,7 @@ PersistenceCoordinator does not own task identity, revisions, cursors, phrase se
 
 Each payload must contain enough immutable data to persist the exact operation after the live AppContext has advanced. Queue processing must never reconstruct an older operation from the latest mutable AppContext state.
 
-### 4.3 Idempotent Shared-State Operations and Speech Effects
+### 4.4 Idempotent Shared-State Operations and Speech Effects
 
 Repeated publication of the same confirmed shared state must not create an additional state transition or another authoritative copy.
 
@@ -251,7 +251,7 @@ Application operations reject stale commands under their owner contracts. Speech
 
 Any retry of speech lifecycle effects requires separate operation identity/status semantics.
 
-### 4.4 Concurrent Business Commands
+### 4.5 Concurrent Business Commands
 
 Conflicting business commands are serialized in FIFO order by the existing `TrainingCommandQueue` through the command's atomic AppContext publication and successful enqueue of its immutable persistence payload. The command slot does not remain occupied while SQLite performs the asynchronous write. This separation allows business commands to proceed against the latest published AppContext state while PersistenceCoordinator independently preserves durable-write FIFO order.
 
@@ -535,14 +535,15 @@ The following decisions were explicitly reviewed and approved during the Stage 4
 
 A matched operation uses one SQLite transaction for all persistent effects that remain in scope.
 
-- A successful `COMMIT` result means the transaction is committed.
-- If `COMMIT` returns an error, the repository attempts `ROLLBACK` if the transaction is still active. The operation is treated as not committed.
-- A failed transaction must not publish its candidate state to AppContext. The previously confirmed AppContext state remains authoritative.
-- Do not introduce matched-specific unknown-outcome reconciliation for an ordinary SQLite `COMMIT` error.
+- A successful `COMMIT` result means the payload is durably saved.
+- If `COMMIT` returns an error, the persistence adapter classifies the transaction outcome and attempts `ROLLBACK` if the transaction is still active.
+- A failed or uncertain transaction does not undo or delay the runtime state already published to AppContext.
+- PersistenceCoordinator retries the same immutable payload according to its bounded policy. It must not rerun the matched business operation, repeat phrase comparison, republish the state, or create additional business effects.
+- If the configured attempts are exhausted, the application enters the fatal shutdown path in §12.5; it does not continue training with the write unresolved.
 - A failure occurring after a successful `COMMIT` is a separate post-commit application failure and must not be treated as a failed transaction.
 
-The generic queue/reconciliation mechanisms remain available for other operations whose contracts require them; this matched-operation decision does not remove or redesign those mechanisms.
-
+The matched transaction scope remains exactly the in-scope persistent effects in §8.2. The generic queue/reconciliation mechanisms do not replace PersistenceCoordinator's write FIFO and retry ownership.
+ 
 #### ASR identity and phrase capture
 
 For an ASR-originated matched intent, preserve the identity tuple:
@@ -570,8 +571,8 @@ This decision avoids introducing a second deduplication mechanism without a demo
 
 Once a matched intent has been accepted and its operation is executing, navigating to TaskEditor does not cancel that operation.
 
-- If the transaction commits successfully, publish the confirmed shared state to AppContext even if TaskEditor became active while persistence was running.
-- If the transaction fails and is rolled back, retain the previous confirmed AppContext state.
+- The matched runtime transition is published to AppContext before the immutable persistence payload is queued, even if TaskEditor becomes active after the matched command has been accepted.
+- A later transaction failure does not restore the previous AppContext snapshot; PersistenceCoordinator retries the same payload and enters fatal shutdown after retry exhaustion.
 - After the user leaves the trainer, suppress trainer-only continuation effects, including success/next-phrase TTS. Suppressing those effects does not cancel or undo an already accepted persistence operation.
 
 A stale TaskEditor draft must not silently overwrite a newer confirmed shared state. The existing draft revision/stale-draft protection remains responsible for requiring reload/review when the shared revision changes before Apply.
@@ -589,9 +590,6 @@ The application use case coordinates the matched transition, publishes the resul
 ErrorItems is planned for removal. It is excluded from further architectural elaboration in this matched-operation discussion; no additional subsystem, compatibility mechanism, or dedicated design work should be introduced for it. Its eventual removal can be handled as a separate cleanup/refactoring task.
 
 ---
-
-**End of ADR**
-
 
 ## 12. Stage 04 — AppContext-first publication and asynchronous persistence
 
@@ -645,3 +643,7 @@ Startup remains read/normalize from SQLite followed by initialization/publicatio
 ### 12.7 Implementation status
 
 This ADR defines the target contract. It does not claim that the current implementation already has PersistenceCoordinator or follows publish-before-persist for every writer. Current source paths that still await persistence before AppContext publication are migration gaps to be handled in separately authorized implementation stages. No production-code change is authorized by this document update alone.
+
+---
+
+**End of ADR**
