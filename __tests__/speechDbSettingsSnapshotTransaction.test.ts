@@ -1,0 +1,331 @@
+import {beforeEach, describe, expect, it, jest} from '@jest/globals';
+import {NativeModules} from 'react-native';
+import '../src/db/settings';
+import {
+  initSpeechDb,
+  openSpeechDb,
+  MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS,
+} from '../src/db/speechDb';
+import {writeTaskTrainingPersistencePayload as write} from '../src/db/taskTrainingPersistenceWriter';
+
+jest.mock('react-native', () => ({
+  NativeModules: {
+    SQLite: {
+      open: (_options: unknown, opened: () => void) => opened(),
+      backgroundExecuteSqlBatch: jest.fn(),
+    },
+  },
+}));
+
+type Statement = {sql: string; params: (string | number)[]};
+type Result = {
+  rowsAffected?: number;
+  insertId?: number;
+  rows?: unknown[];
+  message?: string;
+};
+type Response = {type: 'success' | 'error'; result: Result};
+type Finish = (responses: Response[]) => void;
+const ok = (result: Result = {}): Response => ({type: 'success', result});
+const failure: Response = {
+  type: 'error',
+  result: {message: 'statement failed'},
+};
+const snapshot = {
+  kind: 'settings-snapshot',
+  settings: {
+    taskList: [{name: 'Practice'}],
+    reverseMode: false,
+    selected: null,
+  },
+} as const;
+const json = JSON.stringify(snapshot.settings);
+const insert = 'INSERT INTO appSettings';
+const cleanup = 'DELETE FROM appSettings';
+const verify = 'SELECT rowid, settings';
+const commands: Statement[] = [];
+let respond: (statement: Statement) => Response;
+
+function success({sql}: Statement): Response {
+  if (sql.startsWith(insert)) {
+    return ok({insertId: 73, rowsAffected: 1});
+  }
+  if (sql.startsWith(verify)) {
+    return ok({rows: [{rowid: 73, settings: json}]});
+  }
+  if (sql.startsWith('SELECT RAISE')) {
+    return failure;
+  }
+  return ok({rowsAffected: 1});
+}
+
+describe('task training persistence writer', () => {
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    commands.length = 0;
+    respond = success;
+    NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+      ({executes}: {executes: Statement[]}, finish: Finish) => {
+        commands.push(...executes);
+        finish(executes.map(respond));
+      },
+    );
+    const db = await openSpeechDb();
+    if (!jest.isMockFunction(db.transaction)) {
+      jest.spyOn(db, 'transaction');
+    }
+  });
+
+  it('replaces and verifies settings in one transaction before acknowledging COMMIT', async () => {
+    const db = await openSpeechDb();
+    await expect(write(snapshot)).resolves.toEqual({status: 'committed'});
+    expect(db.transaction).toHaveBeenCalledTimes(1);
+    expect(commands.map(c => c.sql)).toEqual([
+      'BEGIN',
+      'SELECT 1',
+      'INSERT INTO appSettings(settings) VALUES(?);',
+      'DELETE FROM appSettings WHERE rowid <> ?;',
+      'SELECT rowid, settings FROM appSettings LIMIT 2;',
+      'COMMIT',
+    ]);
+    expect(commands[2].params).toEqual([json]);
+    expect(commands[3].params).toEqual([73]);
+  });
+
+  it.each([
+    {rowsAffected: 1},
+    {rowsAffected: 1, insertId: 0},
+    {rowsAffected: 1, insertId: 1.5},
+    {rowsAffected: 1, insertId: Number.MAX_SAFE_INTEGER + 1},
+    {rowsAffected: 0, insertId: 73},
+    {rowsAffected: 2, insertId: 73},
+  ])('rolls back invalid insert metadata %j before cleanup', async metadata => {
+    respond = statement =>
+      statement.sql.startsWith(insert) ? ok(metadata) : success(statement);
+    await expect(write(snapshot)).resolves.toMatchObject({
+      status: 'not-committed',
+    });
+    expect(commands.slice(3).map(c => c.sql)).toEqual([
+      expect.stringContaining('SELECT RAISE'),
+      'ROLLBACK',
+    ]);
+  });
+
+  it.each([insert, cleanup, verify, 'COMMIT', 'ROLLBACK'])(
+    'classifies a failure at %s',
+    async step => {
+      respond = statement =>
+        statement.sql.startsWith(step) ||
+        (step === 'ROLLBACK' && statement.sql.startsWith(cleanup))
+          ? failure
+          : success(statement);
+      const outcome = await write(snapshot);
+      const uncertain = step === 'COMMIT' || step === 'ROLLBACK';
+      expect(outcome.status).toBe(uncertain ? 'unknown' : 'not-committed');
+      expect(commands[commands.length - 1].sql).toBe(
+        step === 'COMMIT' ? 'COMMIT' : 'ROLLBACK',
+      );
+      expect(commands.filter(c => c.sql === 'BEGIN')).toHaveLength(1);
+    },
+  );
+
+  it('does not treat an arbitrary rejected transaction promise as rollback', async () => {
+    const db = await openSpeechDb();
+    const error = new Error('bridge disconnected');
+    jest.spyOn(db, 'transaction').mockRejectedValueOnce(error);
+    await expect(write(snapshot)).resolves.toMatchObject({
+      status: 'unknown',
+      error: {kind: 'unclassified-outcome'},
+    });
+    expect(commands).toHaveLength(0);
+  });
+
+  it('does not mistake a bridge exception in start() for confirmed rollback', async () => {
+    NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementationOnce(
+      () => {
+        throw new Error('dispatch lost');
+      },
+    );
+    await expect(write(snapshot)).resolves.toMatchObject({
+      status: 'unknown',
+      error: {kind: 'unclassified-outcome'},
+    });
+  });
+
+  it.each(['BEGIN', 'COMMIT', 'ROLLBACK'])(
+    'keeps a missing %s callback unknown after late success',
+    async step => {
+      jest.useFakeTimers({doNotFake: ['setImmediate']});
+      try {
+        let resume!: () => void;
+        let signal!: () => void;
+        const paused = new Promise<void>(resolve => {
+          signal = resolve;
+        });
+        NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+          ({executes}: {executes: Statement[]}, finish: Finish) => {
+            commands.push(...executes);
+            if (executes[0].sql === step) {
+              resume = () => finish(executes.map(success));
+              signal();
+            } else if (
+              step === 'ROLLBACK' &&
+              executes[0].sql.startsWith(insert)
+            ) {
+              finish([failure]);
+            } else {
+              finish(executes.map(success));
+            }
+          },
+        );
+        const saving = write(snapshot);
+        await paused;
+        await jest.advanceTimersByTimeAsync(
+          MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS,
+        );
+        await expect(saving).resolves.toMatchObject({
+          status: 'unknown',
+          error: {kind: 'callback-timeout'},
+        });
+        resume();
+        await expect(saving).resolves.toMatchObject({status: 'unknown'});
+        if (step === 'BEGIN') {
+          expect(commands.map(c => c.sql)).toEqual([
+            'BEGIN',
+            'SELECT 1',
+            expect.stringContaining('SELECT RAISE'),
+            'ROLLBACK',
+          ]);
+        }
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  const sqlite: typeof import('node:sqlite') | undefined =
+    require('process').getBuiltinModule?.('node:sqlite');
+  const sqliteTest = sqlite ? it : it.skip;
+  sqliteTest.each([
+    'commit',
+    'insert failure',
+    'delete failure',
+    'ignored delete',
+    'wrong content',
+    'wrong id',
+    'matched',
+    'matched rollback',
+    'missing phrase',
+  ])('SQLite in memory: %s', async scenario => {
+    const db = new sqlite!.DatabaseSync(':memory:');
+    respond = ({sql, params}) => {
+      try {
+        const statement = db.prepare(sql);
+        if (sql.startsWith('SELECT')) {
+          return ok({rows: statement.all(...params)});
+        }
+        const {changes, lastInsertRowid} = statement.run(...params);
+        return ok({
+          rowsAffected: Number(changes),
+          insertId: scenario === 'wrong id' ? 4 : Number(lastInsertRowid),
+        });
+      } catch (error) {
+        return {type: 'error', result: {message: String(error)}};
+      }
+    };
+    try {
+      await initSpeechDb();
+      commands.length = 0;
+      db.exec(`INSERT INTO appSettings(rowid,settings) VALUES(4,'old'),(71,'older');
+        INSERT INTO phrases(uid,topic,q,a) VALUES('p','t','q','a');`);
+      if (
+        scenario === 'insert failure' ||
+        scenario === 'delete failure' ||
+        scenario === 'matched rollback'
+      ) {
+        const action = scenario === 'insert failure' ? 'INSERT' : 'DELETE';
+        db.exec(
+          `CREATE TEMP TRIGGER fail BEFORE ${action} ON appSettings BEGIN SELECT RAISE(ABORT,'injected'); END;`,
+        );
+      }
+      if (scenario === 'ignored delete') {
+        db.exec(
+          'CREATE TEMP TRIGGER skip BEFORE DELETE ON appSettings BEGIN SELECT RAISE(IGNORE); END;',
+        );
+      }
+      if (scenario === 'wrong content') {
+        db.exec(
+          "CREATE TEMP TRIGGER corrupt AFTER INSERT ON appSettings BEGIN UPDATE appSettings SET settings='wrong' WHERE rowid=NEW.rowid; END;",
+        );
+      }
+      const rows = () =>
+        db
+          .prepare('SELECT rowid,settings FROM appSettings ORDER BY rowid')
+          .all();
+      const before = rows();
+      const matched =
+        scenario.startsWith('matched') || scenario === 'missing phrase';
+      const statistics = {
+        cntf: 1,
+        cntr: 2,
+        df: 3,
+        dr: 4,
+        dwf: 5,
+        dwr: 6,
+        tsf: 7,
+        tsr: 8,
+        correctf: 9,
+        correctr: 10,
+        streakf: 11,
+        streakr: 12,
+        intf: 13,
+        intr: 14,
+      };
+      const result = {tsf: 7, tsr: 8, mssf: 123.25, mssr: 432.5};
+      const outcome = await write(
+        matched
+          ? {
+              kind: 'matched-operation',
+              phraseUid: scenario === 'missing phrase' ? 'absent' : 'p',
+              settings: snapshot.settings,
+              statistics,
+              result,
+            }
+          : snapshot,
+      );
+      const committed = scenario === 'commit' || scenario === 'matched';
+      expect(outcome.status).toBe(committed ? 'committed' : 'not-committed');
+      expect(commands.filter(c => c.sql === 'BEGIN')).toHaveLength(1);
+      expect(commands[commands.length - 1].sql).toBe(
+        committed ? 'COMMIT' : 'ROLLBACK',
+      );
+      expect(rows()).toEqual(
+        committed ? [{rowid: 72, settings: json}] : before,
+      );
+      const saved = scenario === 'matched';
+      expect(db.prepare('SELECT * FROM result').all()).toEqual(
+        saved ? [{uid: 'p', ...result}] : [],
+      );
+      expect(db.prepare('SELECT * FROM phrases').get()).toMatchObject(
+        saved ? statistics : {cntf: 0, tsf: 0},
+      );
+      if (saved) {
+        expect(commands.map(c => c.sql.split(/\s+/)[0])).toEqual([
+          'BEGIN',
+          'SELECT',
+          'UPDATE',
+          'INSERT',
+          'INSERT',
+          'DELETE',
+          'SELECT',
+          'COMMIT',
+        ]);
+        expect(commands.map(c => c.sql).join(' ')).not.toMatch(
+          /ErrorItems|receipt/i,
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
