@@ -20,7 +20,91 @@ const flush = async () => {
 
 const committed = Object.freeze({status: 'committed'} as const);
 
+function expectRejectedPayload(payload: unknown) {
+  const write = jest.fn(async () => committed);
+  const coordinator = new PersistenceCoordinator<unknown>({write});
+
+  expect(() => coordinator.enqueue(payload)).toThrow(TypeError);
+  expect(coordinator.getPendingCount()).toBe(0);
+  expect(write).not.toHaveBeenCalled();
+  expect(coordinator.getFatalState()).toBeNull();
+  expect(coordinator.enqueue(null).sequence).toBe(1);
+}
+
 describe('PersistenceCoordinator', () => {
+  it('preserves an own __proto__ key and JSON without changing the prototype', async () => {
+    const json = '{"__proto__":{"flag":true},"name":"A"}';
+    const write = jest.fn(async (_payload: unknown) => committed);
+    const coordinator = new PersistenceCoordinator<unknown>({write});
+    await coordinator.enqueue(JSON.parse(json)).completion;
+
+    const snapshot = write.mock.calls[0][0];
+    expect(Object.getPrototypeOf(snapshot)).toBe(Object.prototype);
+    const descriptor = Object.getOwnPropertyDescriptor(snapshot, '__proto__');
+    expect(descriptor).toMatchObject({enumerable: true, value: {flag: true}});
+    expect(Object.isFrozen(descriptor?.value)).toBe(true);
+    expect(JSON.stringify(snapshot)).toBe(json);
+  });
+
+  it('accepts shared references across branches and freezes both copies', async () => {
+    const shared = Object.assign(Object.create(null), {value: 1});
+    const original = {left: shared, right: [shared]};
+    const write = jest.fn(
+      async (_payload: DeepReadonly<typeof original>) => committed,
+    );
+    const coordinator = new PersistenceCoordinator<typeof original>({write});
+    const receipt = coordinator.enqueue(original);
+    shared.value = 2;
+    await receipt.completion;
+
+    const snapshot = write.mock.calls[0][0];
+    expect(snapshot).toEqual({left: {value: 1}, right: [{value: 1}]});
+    expect(Object.isFrozen(snapshot.left)).toBe(true);
+    expect(Object.isFrozen(snapshot.right[0])).toBe(true);
+  });
+
+  it.each([
+    {kind: 'object', source: {}, key: 'value'},
+    {kind: 'array', source: [1], key: '0'},
+  ])('rejects an $kind getter without invoking it', ({source, key}) => {
+    const get = jest.fn(() => 1);
+    Object.defineProperty(source, key, {enumerable: true, get});
+    expectRejectedPayload(source);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {kind: 'sparse array', payload: new Array(2)},
+    {
+      kind: 'hole masked by 01',
+      payload: Object.assign(new Array(1), {'01': 1}),
+    },
+    {kind: 'extra array property', payload: Object.assign([1], {extra: true})},
+    {kind: 'array symbol', payload: Object.assign([1], {[Symbol()]: 2})},
+    {kind: 'object symbol', payload: {[Symbol()]: 2}},
+    {kind: 'hidden index', payload: Object.defineProperty([], '0', {value: 1})},
+    {
+      kind: 'hidden property',
+      payload: Object.defineProperty({}, 'x', {value: 1}),
+    },
+    {
+      kind: 'setter',
+      payload: Object.defineProperty({}, 'x', {
+        enumerable: true,
+        set: jest.fn(),
+      }),
+    },
+    {kind: 'class instance', payload: new Date()},
+    {kind: 'undefined', payload: undefined},
+    {kind: 'function', payload: () => 1},
+    {kind: 'symbol', payload: Symbol()},
+    {kind: 'bigint', payload: BigInt(1)},
+    {kind: 'NaN', payload: NaN},
+    {kind: 'infinity', payload: Infinity},
+  ])('rejects $kind synchronously before queue admission', ({payload}) => {
+    expectRejectedPayload(payload);
+  });
+
   it('accepts writes without waiting for SQLite and processes them strictly FIFO', async () => {
     const firstWrite = deferred<PersistenceAttemptOutcome>();
     const order: number[] = [];

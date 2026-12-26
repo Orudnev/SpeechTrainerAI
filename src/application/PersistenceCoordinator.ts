@@ -213,6 +213,16 @@ export class PersistenceCoordinator<TPayload> {
   }
 }
 
+function ownDataValue(source: object, key: string | number): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (!descriptor?.enumerable || !('value' in descriptor)) {
+    throw new TypeError(
+      'Persistence payload properties must be enumerable data properties',
+    );
+  }
+  return descriptor.value;
+}
+
 function cloneAndFreeze<T>(value: T, ancestors = new WeakSet<object>()): DeepReadonly<T> {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
     return value as DeepReadonly<T>;
@@ -231,27 +241,37 @@ function cloneAndFreeze<T>(value: T, ancestors = new WeakSet<object>()): DeepRea
 
   let copy: unknown;
   if (Array.isArray(value)) {
-    const ownKeys = Reflect.ownKeys(value).filter(key => key !== 'length');
-    if (ownKeys.length !== value.length || ownKeys.some(key => typeof key !== 'string' || !/^\d+$/.test(key))) {
-      throw new TypeError('Persistence payload arrays must be dense and have no custom properties');
+    const length = value.length;
+    // Each index is checked below, leaving only the built-in length property.
+    if (
+      Object.getPrototypeOf(value) !== Array.prototype ||
+      Reflect.ownKeys(value).length !== length + 1
+    ) {
+      throw new TypeError(
+        'Persistence payload arrays must be dense and have no custom properties',
+      );
     }
-    copy = value.map(item => cloneAndFreeze(item, ancestors));
+    const target: unknown[] = [];
+    for (let index = 0; index < length; index++) {
+      target.push(cloneAndFreeze(ownDataValue(value, index), ancestors));
+    }
+    copy = target;
   } else {
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
       throw new TypeError('Persistence payload objects must be plain objects');
     }
-    const keys = Reflect.ownKeys(value);
-    if (keys.some(key => typeof key !== 'string')) {
-      throw new TypeError('Persistence payload objects must not contain symbol keys');
-    }
-    const target: Record<string, unknown> = {};
-    for (const key of keys as string[]) {
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
-        throw new TypeError('Persistence payload properties must be enumerable data properties');
+    const target = Object.create(prototype);
+    for (const key of Reflect.ownKeys(value)) {
+      if (typeof key !== 'string') {
+        throw new TypeError(
+          'Persistence payload objects must not contain symbol keys',
+        );
       }
-      target[key] = cloneAndFreeze(descriptor.value, ancestors);
+      Object.defineProperty(target, key, {
+        enumerable: true,
+        value: cloneAndFreeze(ownDataValue(value, key), ancestors),
+      });
     }
     copy = target;
   }
