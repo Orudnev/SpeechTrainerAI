@@ -35,6 +35,12 @@ type Effects =
       kind: 'matched-operation';
       statistics: Bindings;
       history: Bindings;
+    }
+  | {
+      kind: 'phrase-difficulty-update';
+      phraseUid: string;
+      direction: 'forward' | 'reverse';
+      difficulty: 1 | 2 | 3 | 4;
     };
 type Outcome =
   | {status: 'committed'}
@@ -114,6 +120,20 @@ export function runTrainingTransaction(
     }
     if (effects.kind === 'settings-snapshot') {
       return insertSettings(tx);
+    }
+    if (effects.kind === 'phrase-difficulty-update') {
+      const column = effects.direction === 'reverse' ? 'dfcltR' : 'dfcltF';
+      tx.executeSql(
+        `UPDATE phrases SET ${column}=? WHERE uid=?`,
+        [effects.difficulty, effects.phraseUid],
+        (current, update) => {
+          if (settled || update?.rowsAffected !== 1) {
+            return abort(current);
+          }
+          complete = true;
+        },
+      );
+      return;
     }
     tx.executeSql(
       `UPDATE phrases
