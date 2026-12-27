@@ -322,6 +322,8 @@ describe('task training persistence writer', () => {
         CREATE TABLE phrases (
           uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT,
           cntf INTEGER DEFAULT 0, cntr INTEGER DEFAULT 0,
+          dfcltF INTEGER DEFAULT 4, dfcltR INTEGER DEFAULT 4,
+          mssF REAL NULL, mssR REAL NULL,
           df REAL DEFAULT 0, dr REAL DEFAULT 0,
           dwf REAL DEFAULT 0, dwr REAL DEFAULT 0,
           tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
@@ -329,9 +331,10 @@ describe('task training persistence writer', () => {
           streakf INTEGER DEFAULT 0, streakr INTEGER DEFAULT 0,
           intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
         );
-        CREATE TABLE result (
-          uid TEXT, tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
-          mssf REAL DEFAULT 0, mssr REAL DEFAULT 0
+        CREATE TABLE mssHistory (
+          uid TEXT NOT NULL, answeredAt INTEGER NOT NULL, direction TEXT NOT NULL,
+          difficulty INTEGER NOT NULL, mss REAL NOT NULL, hintedWordCount INTEGER NOT NULL,
+          totalWordCount INTEGER NOT NULL, fullPhraseHint INTEGER NOT NULL
         );
         INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older');
         INSERT INTO phrases(uid, topic, q, a) VALUES ('p', 't', 'q', 'a');
@@ -379,8 +382,20 @@ describe('task training persistence writer', () => {
         streakr: 12,
         intf: 13,
         intr: 14,
+        dfcltF: 3,
+        dfcltR: 4,
+        mssF: 42.5,
+        mssR: 21.5,
       };
-      const result = {tsf: 7, tsr: 8, mssf: 123.25, mssr: 432.5};
+      const mssHistory = {
+        answeredAt: 7,
+        direction: 'forward' as const,
+        difficulty: 3 as const,
+        mss: 42.5,
+        hintedWordCount: 1,
+        totalWordCount: 5,
+        fullPhraseHint: false,
+      };
       const outcome = await write(
         matched
           ? {
@@ -388,7 +403,7 @@ describe('task training persistence writer', () => {
               phraseUid: scenario === 'missing phrase' ? 'absent' : 'p',
               settings: snapshot.settings,
               statistics,
-              result,
+              mssHistory,
             }
           : snapshot,
       );
@@ -402,8 +417,8 @@ describe('task training persistence writer', () => {
         committed ? [{rowid: 72, settings: json}] : before,
       );
       const saved = scenario === 'matched';
-      expect(db.prepare('SELECT * FROM result').all()).toEqual(
-        saved ? [{uid: 'p', ...result}] : [],
+      expect(db.prepare('SELECT * FROM mssHistory').all()).toEqual(
+        saved ? [{uid: 'p', ...mssHistory, fullPhraseHint: 0}] : [],
       );
       expect(db.prepare('SELECT * FROM phrases').get()).toMatchObject(
         saved ? statistics : {cntf: 0, tsf: 0},
