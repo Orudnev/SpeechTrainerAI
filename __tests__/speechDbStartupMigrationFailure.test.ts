@@ -104,7 +104,12 @@ describe('startup when SQLite schema migration fails', () => {
       tree = renderer.create(React.createElement(Probe, {manager, controller}));
     });
 
-    expect(mockInjectedFailureCount).toBe(1);
+    expect(mockInjectedFailureCount, JSON.stringify({
+      sqlTrace: mockSqlTrace,
+      fatalReason: String(getTaskTrainingFatalState()?.reason),
+      settingsSnapshotUnchanged: getAppSettingsSnapshot().every((item, index) =>
+        JSON.stringify(item) === JSON.stringify(settingsBefore[index])),
+    })).toBe(1);
     expect(mockSqlTrace.some(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS phrases'))).toBe(true);
     expect(mockSqlTrace.some(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS appSettings'))).toBe(true);
     expect(mockSqlTrace).toContain('ROLLBACK');
