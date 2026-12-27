@@ -333,7 +333,7 @@ describe('persistMatchedOperationTransaction', () => {
           }
         });
         // The native bridge delivers its batch callback asynchronously.
-        setImmediate(() => finish(responses));
+        setTimeout(() => finish(responses), 0);
       },
     );
     try {
