@@ -47,7 +47,7 @@ export function calculateMssIntervalMs(input: Readonly<{
   );
 
   if (!match || !Number.isSafeInteger(match.intervalDays) || match.intervalDays <= 0) {
-    throw new RangeError(\`No valid interval range for MSS \${mss}\`);
+    throw new RangeError(`No valid interval range for MSS ${mss}`);
   }
 
   const intervalMs = match.intervalDays * MILLISECONDS_PER_DAY;
