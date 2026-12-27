@@ -2,7 +2,7 @@ import type {CommandContext} from './TrainingCommandQueue';
 import type {LearnTask} from '../helpers/getNextItemUid';
 import type {SharedTaskSnapshot} from './AppContext';
 import type {PersistenceCoordinator} from './PersistenceCoordinator';
-import type {TaskTrainingPersistencePayload} from './TaskTrainingPersistencePayload';
+import type {DifficultyLevel, MssHistoryRecord, TaskTrainingPersistencePayload} from './TaskTrainingPersistencePayload';
 import {
   assertActiveTaskTrainingCommandContext,
   buildSettingsPayload,
@@ -11,9 +11,14 @@ import {
   publishTaskSettings,
   readTaskSettingsSnapshot,
 } from '../db/settings';
-import {MSS, SpItem, SpItemResult} from '../db/speechDb';
+import type {SpItem, SpItemResult} from '../db/speechDb';
 
-export type MatchedEffects = {item: SpItem; result: SpItemResult};
+export type MatchedEffects = Readonly<{
+  item: SpItem;
+  result: SpItemResult;
+  difficultyAfterAnswer: DifficultyLevel;
+  mssHistory: MssHistoryRecord;
+}>;
 
 /** Capture the exact published task projection alongside the current preferences. */
 export class TaskSnapshotRepository {
@@ -44,34 +49,34 @@ export class TaskSnapshotRepository {
         });
       }
 
-      const {item, result: s} = matched;
-      const row = {...item, ...s};
+      const {item, result: s, difficultyAfterAnswer, mssHistory} = matched;
+      const isForward = mssHistory.direction === 'forward';
+      const statistics = {
+        cntf: s.cntf ?? 0,
+        cntr: s.cntr ?? 0,
+        df: s.df ?? 0,
+        dr: s.dr ?? 0,
+        dwf: s.dwf ?? 0,
+        dwr: s.dwr ?? 0,
+        tsf: s.tsf ?? 0,
+        tsr: s.tsr ?? 0,
+        correctf: s.correctf ?? 0,
+        correctr: s.correctr ?? 0,
+        streakf: s.streakf ?? 0,
+        streakr: s.streakr ?? 0,
+        intf: s.intf ?? 0,
+        intr: s.intr ?? 0,
+        dfcltF: isForward ? difficultyAfterAnswer : item.dfcltF ?? 4,
+        dfcltR: isForward ? item.dfcltR ?? 4 : difficultyAfterAnswer,
+        mssF: isForward ? mssHistory.mss : item.mssF ?? null,
+        mssR: isForward ? item.mssR ?? null : mssHistory.mss,
+      };
       return this.persistence.enqueue({
         kind: 'matched-operation',
         settings,
         phraseUid: item.uid,
-        statistics: {
-          cntf: s.cntf ?? 0,
-          cntr: s.cntr ?? 0,
-          df: s.df ?? 0,
-          dr: s.dr ?? 0,
-          dwf: s.dwf ?? 0,
-          dwr: s.dwr ?? 0,
-          tsf: s.tsf ?? 0,
-          tsr: s.tsr ?? 0,
-          correctf: s.correctf ?? 0,
-          correctr: s.correctr ?? 0,
-          streakf: s.streakf ?? 0,
-          streakr: s.streakr ?? 0,
-          intf: s.intf ?? 0,
-          intr: s.intr ?? 0,
-        },
-        result: {
-          tsf: row.tsf ?? 0,
-          tsr: row.tsr ?? 0,
-          mssf: MSS(row),
-          mssr: MSS(row, true),
-        },
+        statistics,
+        mssHistory,
       });
     } catch (error) {
       // Publication is irrevocable even if synchronous admission fails.
