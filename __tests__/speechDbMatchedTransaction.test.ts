@@ -315,7 +315,7 @@ describe('persistMatchedOperationTransaction', () => {
     const commands: string[] = [];
     NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
       ({executes}: Pick<Batch, 'executes'>, finish: Batch['finish']) => {
-        finish(executes.map(({sql, params}) => {
+        const responses = executes.map(({sql, params}) => {
           commands.push(sql);
           try {
             if (sql === 'PRAGMA user_version;') {
@@ -328,7 +328,11 @@ describe('persistMatchedOperationTransaction', () => {
           } catch (error) {
             return {type: 'error', result: {message: String(error)}};
           }
-        }));
+        });
+        // The native bridge delivers its batch callback asynchronously. Keep
+        // the adapter faithful to that contract so driver queues are not
+        // re-entered while a batch is still being dispatched.
+        setImmediate(() => finish(responses));
       },
     );
     try {
