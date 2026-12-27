@@ -311,12 +311,13 @@ describe('persistMatchedOperationTransaction', () => {
   const sqliteTest = sqlite ? it : it.skip;
   sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON appSettings',
     'DELETE ON appSettings', 'missing insertId'])('SQLite in memory: %s', async scenario => {
+    // react-native-sqlite-storage advances its transaction queue with setImmediate.
+    // Ensure fake timers from neighbouring tests cannot stall that driver queue.
+    jest.useRealTimers();
     const db = new sqlite!.DatabaseSync(':memory:');
     const commands: string[] = [];
-    const bridgeTrace: string[] = [];
     NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
       ({executes}: Pick<Batch, 'executes'>, finish: Batch['finish']) => {
-        bridgeTrace.push(`dispatch: ${executes.map(statement => statement.sql).join(' | ')}`);
         const responses = executes.map(({sql, params}) => {
           commands.push(sql);
           try {
@@ -331,37 +332,12 @@ describe('persistMatchedOperationTransaction', () => {
             return {type: 'error', result: {message: String(error)}};
           }
         });
-        // The native bridge delivers its batch callback asynchronously. Keep
-        // the adapter faithful to that contract so driver queues are not
-        // re-entered while a batch is still being dispatched.
-        setImmediate(() => {
-          bridgeTrace.push(`finish: ${executes.map(statement => statement.sql).join(' | ')}`);
-          finish(responses);
-        });
+        // The native bridge delivers its batch callback asynchronously.
+        setImmediate(() => finish(responses));
       },
     );
     try {
-      let initState = 'pending';
-      const initialization = initSpeechDb().then(
-        () => { initState = 'resolved'; },
-        error => { initState = `rejected: ${String(error)}`; },
-      );
-      for (let tickIndex = 0; tickIndex < 5 && initState === 'pending'; tickIndex++) {
-        await tick();
-      }
-      if (initState === 'pending') {
-        console.error('SQLite migration diagnostic', {
-          scenario,
-          initState,
-          nativeBatchCallCount: NativeModules.SQLite.backgroundExecuteSqlBatch.mock.calls.length,
-          commands,
-          bridgeTrace,
-          transactionState: await openSpeechDb().then(handle => ({
-            transactionMock: jest.isMockFunction(handle.transaction),
-          })),
-        });
-      }
-      await initialization;
+      await initSpeechDb();
       commands.length = 0;
       db.exec(`
         INSERT INTO phrases(uid, topic, q, a) VALUES ('phrase-a', 'topic', 'q', 'a');
