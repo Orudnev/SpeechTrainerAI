@@ -10,7 +10,9 @@ import {
 } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
 
-import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
+import { SpeechCompareEngine, SpeechCompareSnapshot, normalizeText } from './SpeechCompare';
+import { MssHintTracker } from '../tasks/mssHintTracker';
+import type {DifficultyLevel} from '../tasks/mssAlgorithm';
 import { trainerLog, type TrainerDiag } from '../speech/trainerDiag';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
@@ -36,7 +38,7 @@ import {
 import { AnchoredOverlay } from './AnchoredOverlay';
 import { VariantPicker } from './VariantPicker';
 import Toolbar from './Toolbar';
-import { Appbar, FAB, Portal, Modal } from 'react-native-paper';
+import { Appbar, FAB, Portal, Modal, RadioButton } from 'react-native-paper';
 import { AppContext } from '../../App';
 import {
   LearnTask,
@@ -90,6 +92,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   }
   trainerActiveRef.current = trainerPageActive;
   const commandSessionManagerRef = useRef<CommandAsrSessionManager | null>(null);
+  const mssHintTrackerRef = useRef(new MssHintTracker());
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   
@@ -221,6 +224,13 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     return reverseMode ? toReverse(rawItem) : rawItem;
   }, [rawItem, reverseMode]);
   const currentQuestion = currentItem?.q ?? '';
+  const [answerDifficulty, setAnswerDifficulty] = useState<DifficultyLevel>(() =>
+    (reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4,
+  );
+  useEffect(() => {
+    setAnswerDifficulty((reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4);
+    mssHintTrackerRef.current.reset();
+  }, [rawItem?.uid, reverseMode]);
   const currentQuestionRef = useRef(currentQuestion);
   currentQuestionRef.current = currentQuestion;
   const trainerActionsRef = useRef<TrainerActions | null>(null);
@@ -232,6 +242,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return;
       const word = compareEngineRef.current.getCurrentWord();
       if (!word) return;
+      mssHintTrackerRef.current.recordWordHint(normalizeText(word));
       const isCurrentActivation = captureTrainerActivationGuard();
       await speakAndListen(word, getConfirmedTrainingEngineId(), () => isCancelled() || !isCurrentActivation(), currentDiag('suggestWord'));
     },
@@ -578,12 +589,16 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       if (!isCurrentTrainerActivation()) return;
       console.log('[PhraseMatch] Submitting matched intent', { uid: matchedItem.uid });
 
+      const totalWordCount = normalizeText(currentAnswer).split(' ').filter(Boolean).length;
+      const hints = mssHintTrackerRef.current.snapshot(totalWordCount);
       const intent = createMatchedIntent({
         phraseUid: capturedPhraseUid,
         item: matchedItem,
         currentAnswer,
         listeningStartedAt,
         direction: reverseMode ? 'reverse' : 'forward',
+        difficultyAtAnswer: answerDifficulty,
+        hints,
         resetStreakOnError,
         asrEvent: matchedEvent,
       });
@@ -705,6 +720,8 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
 
     try {
       setPhase('listening');
+      mssHintTrackerRef.current.reset();
+      setAnswerDifficulty((reverseMode ? rawItem.dfcltR : rawItem.dfcltF) ?? 4);
       await AsrService.stopSession();
       if (!isCurrentTrainerActivation()) return;
       const trainingSession = await AsrService.startSession({ engineId: getConfirmedTrainingEngineId() });
@@ -783,7 +800,12 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           <View style={styles.questionSection}>
             <GradientPanel label="Current question:" mainText={currentQuestion} counterText={counterText}
 
-            onPress={() => { setShowCurrentItem(true); }} />
+            onPress={() => {
+              if (phaseRef.current === 'listening') {
+                mssHintTrackerRef.current.recordFullPhraseHint();
+              }
+              setShowCurrentItem(true);
+            }} />
           </View>
         </>
       )}
@@ -794,6 +816,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           statusText={compareSnapshot.status}
           onPress={async () => { 
             const isCurrentTrainerActivation = captureTrainerActivationGuard();
+            if (phaseRef.current === 'listening') mssHintTrackerRef.current.recordFullPhraseHint();
             if(currentItem && isCurrentTrainerActivation()){
               await speakAndListen(currentItem.a, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation(), currentDiag('answer'));
             }
@@ -815,9 +838,30 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
             console.warn('Failed to skip phrase', err);
           });
         }} width={isLandscape ? 120 : 150} />
-        <SvgButton title="Can't Remember" iconId='cantRemember' onPress={() => { void handleMatched(true).catch(() => undefined); }} width={isLandscape ? 120 : 150} />
+        {phase === 'listening' && (
+          <RadioButton.Group
+            value={String(answerDifficulty)}
+            onValueChange={value => {
+              if (phaseRef.current !== 'listening') return;
+              if (value === '1' || value === '2' || value === '3' || value === '4') {
+                setAnswerDifficulty(Number(value) as DifficultyLevel);
+              }
+            }}
+          >
+            <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
+              <Text style={{marginRight: 6}}>Difficulty</Text>
+              {([4, 3, 2, 1] as const).map(difficulty => (
+                <View key={difficulty} style={{flexDirection: 'row', alignItems: 'center'}}>
+                  <RadioButton value={String(difficulty)} />
+                  <Text>D{difficulty}</Text>
+                </View>
+              ))}
+            </View>
+          </RadioButton.Group>
+        )}
         <SvgButton title="Open Word" iconId='openWord' onPress={() => {
-          if (!canTrain() || !currentWord) return;
+          if (!canTrain() || !currentWord || phaseRef.current !== 'listening') return;
+          mssHintTrackerRef.current.recordWordHint(normalizeText(currentWord));
           lastAsrResultRoleRef.current = null;
           setLastAsrResult({
             type: 'final',
