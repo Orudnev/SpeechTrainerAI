@@ -39,11 +39,12 @@ export function calculateMssIntervalMs(input: Readonly<{
     throw new TypeError('intervalTable must contain at least one range');
   }
 
+  const intervalMss = Math.floor(mss);
   const match = intervalTable.find(row =>
     Number.isInteger(row.minMss) &&
     Number.isInteger(row.maxMss) &&
-    row.minMss <= mss &&
-    mss <= row.maxMss,
+    row.minMss <= intervalMss &&
+    intervalMss <= row.maxMss,
   );
 
   if (!match || !Number.isSafeInteger(match.intervalDays) || match.intervalDays <= 0) {

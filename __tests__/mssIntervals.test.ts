@@ -14,16 +14,27 @@ const day = 86_400_000;
 describe('calculateMssIntervalMs', () => {
   it.each([
     [0, 1],
+    [0.5, 1],
     [19, 1],
+    [19.5, 1],
+    [19.999, 1],
     [20, 7],
+    [20.5, 7],
     [39, 7],
+    [39.5, 7],
+    [39.999, 7],
     [40, 21],
     [59, 21],
+    [59.5, 21],
+    [59.999, 21],
     [60, 45],
     [79, 45],
+    [79.5, 45],
+    [79.999, 45],
     [80, 90],
+    [99.999, 90],
     [100, 90],
-  ] as const)('maps MSS %i to the configured Difficulty 1 interval', (mss, days) => {
+  ] as const)('maps MSS %f to the configured Difficulty 1 interval', (mss, days) => {
     expect(calculateMssIntervalMs({
       difficultyAtAnswer: 1,
       mss,

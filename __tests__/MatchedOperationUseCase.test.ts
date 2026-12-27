@@ -73,6 +73,31 @@ describe('MatchedOperationUseCase', () => {
     expect(state.runtime.run).toHaveBeenCalledWith('matched-training-operation', expect.any(Function), undefined, 'application');
   });
 
+  it('preserves forward MSS 19.5 and commits the one-day interval for Difficulty 1', async () => {
+    const persistMatched = jest.fn();
+    const state = setup(persistMatched);
+    const useCase = new MatchedOperationUseCase(state.manager, state.controller, state.runtime as any);
+    const result = await useCase.execute({
+      ...intent,
+      item: {...item, mssF: 39},
+      difficultyAtAnswer: 1,
+      hints: {hintedWordCount: 2, totalWordCount: 2, fullPhraseHint: false},
+    });
+
+    expect(result).toMatchObject({
+      status: 'committed',
+      itemPatch: {mssF: 19.5, intf: 86_400_000},
+    });
+    expect(persistMatched).toHaveBeenCalledWith(
+      expect.anything(),
+      state.context,
+      expect.objectContaining({
+        mssHistory: expect.objectContaining({direction: 'forward', difficulty: 1, mss: 19.5}),
+        result: expect.objectContaining({intf: 86_400_000}),
+      }),
+    );
+  });
+
   it('rejects a stale phrase before publication or enqueue', async () => {
     const state = setup(jest.fn());
     const before = state.app.getTaskSnapshot();
