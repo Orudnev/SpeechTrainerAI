@@ -14,6 +14,7 @@ import {
     loadAppSettingsFromDb,
     setAppSettingValue,
 } from '../db/settings';
+import type {MssIntervalTable} from '../db/settings';
 import {AppContext} from '../application/AppReactContext';
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import { initSpeechDb } from '../db/speechDb';
@@ -38,6 +39,9 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const [minimumRepeatIntervalMinutesDraft, setMinimumRepeatIntervalMinutesDraft] = useState(
         String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
     );
+    const [mssIntervalTableDraft, setMssIntervalTableDraft] = useState<MssIntervalTable>(
+        () => getAppSettingValue('mssIntervalTable'),
+    );
     useEffect(() => {
         const taskState = app?.taskState;
         if (!taskState) {
@@ -60,6 +64,7 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
             setRowsCloudDataSourceDraft(getAppSettingValue('rowsCloudDataSource'));
             setAutomaticDifficultyAdjustmentEnabled(getAppSettingValue('automaticDifficultyAdjustmentEnabled'));
             setMinimumRepeatIntervalMinutesDraft(String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000));
+            setMssIntervalTableDraft(getAppSettingValue('mssIntervalTable'));
             setHasData(true);
             setSettingsVersion(prev => prev + 1);
         }
@@ -123,6 +128,45 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                         }}
                                     />
                                 </View>
+                                <Text style={styles.sectionTitle}>Difficulty 1 MSS intervals (days)</Text>
+                                {mssIntervalTableDraft.map((range, index) => (
+                                    <View key={range.minMss} style={styles.intervalRow}>
+                                        <Text style={styles.intervalLabel}>
+                                            MSS {range.minMss}–{range.maxMss}
+                                        </Text>
+                                        <TextInput
+                                            mode="outlined"
+                                            dense
+                                            style={styles.intervalInput}
+                                            value={String(range.intervalDays)}
+                                            keyboardType="numeric"
+                                            onChangeText={text => {
+                                                setMssIntervalTableDraft(current =>
+                                                    current.map((row, rowIndex) => rowIndex === index
+                                                        ? {...row, intervalDays: text === '' ? 0 : Number(text)}
+                                                        : row),
+                                                );
+                                            }}
+                                            onBlur={() => {
+                                                const candidate = mssIntervalTableDraft;
+                                                const valid = candidate.length === 5 && candidate.every(row =>
+                                                    Number.isSafeInteger(row.intervalDays) &&
+                                                    row.intervalDays > 0 &&
+                                                    Number.isSafeInteger(row.intervalDays * 86_400_000),
+                                                );
+                                                if (!valid) {
+                                                    setMssIntervalTableDraft(getAppSettingValue('mssIntervalTable'));
+                                                    Alert.alert('Invalid MSS interval', 'Each interval must be a positive whole number of days.');
+                                                    return;
+                                                }
+                                                void setAppSettingValue('mssIntervalTable', candidate).catch(error => {
+                                                    console.warn('Failed to update MSS interval table', error);
+                                                    setMssIntervalTableDraft(getAppSettingValue('mssIntervalTable'));
+                                                });
+                                            }}
+                                        />
+                                    </View>
+                                ))}
                                 <Text style={styles.sectionTitle}>Minimum repeat interval (minutes)</Text>
                                 <TextInput
                                     mode="outlined"
@@ -287,6 +331,19 @@ const styles = StyleSheet.create({
     sectionTitle: {
         fontSize: 16,
         fontWeight: '600',
+    },
+    intervalRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+    },
+    intervalLabel: {
+        fontSize: 14,
+        flex: 1,
+    },
+    intervalInput: {
+        width: 110,
     },
     actionsRow: {
         marginTop: 8,
