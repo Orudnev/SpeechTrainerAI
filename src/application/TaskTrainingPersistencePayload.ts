@@ -40,4 +40,10 @@ export type TaskTrainingPersistencePayload =
       phraseUid: string;
       statistics: PhraseStatistics;
       mssHistory: MssHistoryRecord;
+    }>
+  | Readonly<{
+      kind: 'phrase-difficulty-update';
+      phraseUid: string;
+      direction: 'forward' | 'reverse';
+      difficulty: DifficultyLevel;
     }>;
