@@ -7,6 +7,7 @@ import {
   Image,
   ImageBackground,
   TouchableOpacity,
+  Alert,
 } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
 
@@ -224,9 +225,52 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     return reverseMode ? toReverse(rawItem) : rawItem;
   }, [rawItem, reverseMode]);
   const currentQuestion = currentItem?.q ?? '';
+  const updateAnswerDifficulty = async (difficulty: DifficultyLevel) => {
+    if (
+      !ctx ||
+      !canTrain() ||
+      !rawItem ||
+      manualDifficultyUpdateInFlightRef.current ||
+      difficulty === answerDifficulty
+    ) return;
+
+    const phraseUid = rawItem.uid;
+    const direction = reverseMode ? 'reverse' : 'forward';
+    manualDifficultyUpdateInFlightRef.current = true;
+    setManualDifficultyUpdatePending(true);
+    try {
+      const result = await ctx.setPhraseDifficulty.execute({
+        phraseUid,
+        direction,
+        difficulty,
+      });
+      if (result.status !== 'committed') {
+        Alert.alert('Difficulty not saved', 'The previous Difficulty remains active. Try again.');
+        return;
+      }
+      const property = reverseMode ? 'dfcltR' : 'dfcltF';
+      setItems(current => {
+        const updated = current.map(item =>
+          item.uid === phraseUid ? {...item, [property]: difficulty} : item,
+        );
+        itemsRef.current = updated;
+        return updated;
+      });
+      setAnswerDifficulty(difficulty);
+    } catch (error) {
+      console.warn('Failed to save manual phrase Difficulty', error);
+      Alert.alert('Difficulty not saved', 'The previous Difficulty remains active. Try again.');
+    } finally {
+      manualDifficultyUpdateInFlightRef.current = false;
+      setManualDifficultyUpdatePending(false);
+    }
+  };
+
   const [answerDifficulty, setAnswerDifficulty] = useState<DifficultyLevel>(() =>
     (reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4,
   );
+  const manualDifficultyUpdateInFlightRef = useRef(false);
+  const [manualDifficultyUpdatePending, setManualDifficultyUpdatePending] = useState(false);
   useEffect(() => {
     setAnswerDifficulty((reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4);
     mssHintTrackerRef.current.reset();
@@ -838,13 +882,12 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
             console.warn('Failed to skip phrase', err);
           });
         }} width={isLandscape ? 120 : 150} />
-        {phase === 'listening' && (
+        {rawItem && (
           <RadioButton.Group
             value={String(answerDifficulty)}
             onValueChange={value => {
-              if (phaseRef.current !== 'listening') return;
               if (value === '1' || value === '2' || value === '3' || value === '4') {
-                setAnswerDifficulty(Number(value) as DifficultyLevel);
+                void updateAnswerDifficulty(Number(value) as DifficultyLevel);
               }
             }}
           >
@@ -852,7 +895,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
               <Text style={{marginRight: 6}}>Difficulty</Text>
               {([4, 3, 2, 1] as const).map(difficulty => (
                 <View key={difficulty} style={{flexDirection: 'row', alignItems: 'center'}}>
-                  <RadioButton value={String(difficulty)} />
+                  <RadioButton value={String(difficulty)} disabled={manualDifficultyUpdatePending} />
                   <Text>D{difficulty}</Text>
                 </View>
               ))}
