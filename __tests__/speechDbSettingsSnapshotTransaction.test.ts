@@ -304,6 +304,14 @@ describe('task training persistence writer', () => {
         return {type: 'error', result: {message: String(error)}};
       }
     };
+    NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+      ({executes}: {executes: Statement[]}, finish: Finish) => {
+        commands.push(...executes);
+        const responses = executes.map(respond);
+        // Match the asynchronous callback contract of the native bridge.
+        setImmediate(() => finish(responses));
+      },
+    );
     try {
       await initSpeechDb();
       commands.length = 0;
