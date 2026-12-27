@@ -44,6 +44,7 @@ jobs:
           __tests__/speechDbSettingsSnapshotTransaction.test.ts
           __tests__/speechDbMigrations.test.ts
           __tests__/speechDbStartupMigrationFailure.test.ts
+          __tests__/phraseDifficultyPersistence.test.ts
 
   jest-suite:
     name: Complete Jest test suite
@@ -68,6 +69,7 @@ jobs:
           __tests__/mssAlgorithm.test.ts
           __tests__/mssIntervals.test.ts
           __tests__/mssHintTracker.test.ts
+          __tests__/SetPhraseDifficultyUseCase.test.ts
 
       - name: Run all Jest tests
         run: npm test -- --runInBand --ci
