@@ -10,10 +10,10 @@ import {
   generatePseudoUniqueId,
   SpItem,
   syncPhrasesRows,
-  MSS,
   SpItemExport,
   executeSql
 } from "../db/speechDb";
+import {getInitialMss, type DifficultyLevel} from '../tasks/mssAlgorithm';
 import {
   ReceiveAllRowsFromCloud,
   restoreSettings,
@@ -50,12 +50,18 @@ export async function synchCloudToLocal() {
   console.log("Cloud data synchronized to local database");
 }
 
+function getDisplayedMss(item: SpItem, isReverse = false): number {
+  const storedMss = isReverse ? item.mssR : item.mssF;
+  const difficulty = (isReverse ? item.dfcltR : item.dfcltF) ?? 4;
+  return storedMss ?? getInitialMss(difficulty as DifficultyLevel);
+}
+
 export async function synchLocalToCloud() {
   let rows = await loadAllPhrases();
   let rowsExp: SpItemExport[] = rows.map(r => ({
     ...r,
-    mssf: MSS(r),
-    mssr: MSS(r,true)
+    mssf: getDisplayedMss(r),
+    mssr: getDisplayedMss(r,true)
   }));
   await SendDatabaseToCloud(rowsExp);
   console.log("Local database synchronized to cloud");
@@ -71,8 +77,8 @@ function printRows(rows: SpItem[],allDirections:boolean,snapshot: SharedTaskSnap
   for (let i = 0; i < rows.length; i++) {
     let r:any = rows[i];
     let lineNum = `${fmr(i, 3)}`;
-    let str1 = `${lineNum} ${fml(r.uid,15)}cntf:${fmr(r.cntf, 5)} df:${fmr(r.df.toFixed(0),5)} dwf:${fmr(r.dwf.toFixed(0),5)} correctf:${fmr(r.correctf, 5)} streakf:${fmr(r.streakf, 5)} intf:${fmr(r.intf, 10)} mssf:${fmr(MSS(r),4)} ${fml(r.q,50)}`;
-    let str2 = `${fml(r.topic,15)}cntr:${fmr(r.cntr, 5)} dr:${fmr(r.dr.toFixed(0),5)} dwr:${fmr(r.dwr.toFixed(0),5)} correctr:${fmr(r.correctr, 5)} streakr:${fmr(r.streakr, 5)} intr:${fmr(r.intr, 10)} mssr:${fmr(MSS(r,true),4)} ${r.a} variants:${r.variants}`;
+    let str1 = `${lineNum} ${fml(r.uid,15)}cntf:${fmr(r.cntf, 5)} df:${fmr(r.df.toFixed(0),5)} dwf:${fmr(r.dwf.toFixed(0),5)} correctf:${fmr(r.correctf, 5)} streakf:${fmr(r.streakf, 5)} intf:${fmr(r.intf, 10)} mssf:${fmr(getDisplayedMss(r),4)} ${fml(r.q,50)}`;
+    let str2 = `${fml(r.topic,15)}cntr:${fmr(r.cntr, 5)} dr:${fmr(r.dr.toFixed(0),5)} dwr:${fmr(r.dwr.toFixed(0),5)} correctr:${fmr(r.correctr, 5)} streakr:${fmr(r.streakr, 5)} intr:${fmr(r.intr, 10)} mssr:${fmr(getDisplayedMss(r,true),4)} ${r.a} variants:${r.variants}`;
     if(allDirections){
       console.log(`${str1}\n    ${str2}\n`);
     } else if(snapshot.reverseMode){
