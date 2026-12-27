@@ -9,6 +9,13 @@ export type MssHintSnapshot = Readonly<{
   fullPhraseHint: boolean;
 }>;
 
+export type MssHistoryRecord = Readonly<MssHintSnapshot & {
+  answeredAt: number;
+  direction: 'forward' | 'reverse';
+  difficulty: DifficultyLevel;
+  mss: number;
+}>;
+
 export type MssAnswerInput = Readonly<{
   /** Difficulty used to calculate this answer; later adjustment does not rewrite it. */
   difficultyAtAnswer: DifficultyLevel;
