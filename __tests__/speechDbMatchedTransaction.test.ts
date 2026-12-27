@@ -99,7 +99,9 @@ function matched() {
   const controller = new TrainingController(manager, app, {run: runTaskTrainingCommand});
   const saving = new MatchedOperationUseCase(manager, controller).execute({
     phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
-    direction: 'forward', resetStreakOnError: false, asrIdentity: null,
+    direction: 'forward', difficultyAtAnswer: 4,
+    hints: {hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},
+    resetStreakOnError: false, asrIdentity: null,
   });
   const completion = () => {
     const receipt = enqueue.mock.results[0];
