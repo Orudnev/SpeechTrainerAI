@@ -247,7 +247,7 @@ export async function persistMatchedOperationTransaction(
   mssHistory: MssHistoryRecord,
 ): Promise<{status: 'committed'} | {status: 'not-committed'; reason: unknown}> {
   const uid = srcItem.uid;
-  if (!uid || mssHistory.uid !== undefined && mssHistory.uid !== uid) {
+  if (!uid) {
     throw new TypeError('MSS history identity does not match the phrase');
   }
   const db = await openSpeechDb();
