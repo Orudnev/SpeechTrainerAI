@@ -98,9 +98,9 @@ export class MatchedOperationUseCase {
       const resultToPersist = intent.direction === 'reverse'
         ? {...rawResult, intr: intervalMs}
         : {...rawResult, intf: intervalMs};
-      const answeredAt = intent.direction === 'reverse'
+      const answeredAt = (intent.direction === 'reverse'
         ? resultToPersist.tsr
-        : resultToPersist.tsf;
+        : resultToPersist.tsf) ?? Date.now();
       const mssHistory: MssHistoryRecord = Object.freeze({
         answeredAt,
         direction: intent.direction,
