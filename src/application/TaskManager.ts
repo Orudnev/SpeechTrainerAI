@@ -196,6 +196,27 @@ export class TaskManager {
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 
+  setPhraseDifficulty(input: {
+    phraseUid: string;
+    direction: 'forward' | 'reverse';
+    difficulty: 1 | 2 | 3 | 4;
+  }, context: CommandContext) {
+    const current = this.getSnapshot();
+    if (
+      !current ||
+      current.phraseUid !== input.phraseUid ||
+      (current.reverseMode ?? false) !== (input.direction === 'reverse')
+    ) {
+      return null;
+    }
+    return this.repository.enqueueDifficultyUpdate(
+      input.phraseUid,
+      input.direction,
+      input.difficulty,
+      context,
+    );
+  }
+
   async commitMatchedOperation(input: {transition: MatchedCursorTransition; phraseUid: string; item: SpItem; result: import('../db/speechDb').SpItemResult; difficultyAfterAnswer: MatchedEffects['difficultyAfterAnswer']; mssHistory: MatchedEffects['mssHistory']}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.transition.expectedRevision) throw new Error('Matched task revision is stale');
