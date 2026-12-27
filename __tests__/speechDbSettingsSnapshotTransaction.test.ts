@@ -312,7 +312,7 @@ describe('task training persistence writer', () => {
         commands.push(...executes);
         const responses = executes.map(respond);
         // Match the asynchronous callback contract of the native bridge.
-        setImmediate(() => finish(responses));
+        setTimeout(() => finish(responses), 0);
       },
     );
     try {
