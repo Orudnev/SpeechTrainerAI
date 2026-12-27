@@ -1,3 +1,5 @@
+import type {MssHistoryRecord} from '../tasks/mssAlgorithm';
+
 type JsonValue =
   | null
   | boolean
@@ -28,16 +30,6 @@ type PhraseStatistics = Readonly<{
   dfcltR: DifficultyLevel;
   mssF: number | null;
   mssR: number | null;
-}>;
-
-export type MssHistoryRecord = Readonly<{
-  answeredAt: number;
-  direction: 'forward' | 'reverse';
-  difficulty: DifficultyLevel;
-  mss: number;
-  hintedWordCount: number;
-  totalWordCount: number;
-  fullPhraseHint: boolean;
 }>;
 
 /** Complete snapshots with finite numeric values, validated at coordinator admission. */
