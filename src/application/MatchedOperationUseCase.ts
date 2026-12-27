@@ -28,11 +28,10 @@ type MatchedRuntime = Pick<TrainingCommandRuntime, 'run'>;
 export function createMatchedIntent(input: Omit<MatchedIntent, 'asrIdentity'> & {
   asrEvent?: Partial<Pick<AsrResultEvent, 'engineId' | 'sessionId' | 'sessionRole'>> | null;
 }): MatchedIntent {
-  const event = input.asrEvent;
+  const {asrEvent: event, ...intent} = input;
   const asrIdentity = event?.engineId && event.sessionId && event.sessionRole
     ? Object.freeze({engineId: event.engineId, sessionId: event.sessionId, sessionRole: event.sessionRole})
     : null;
-  const {asrEvent: _asrEvent, ...intent} = input;
   const item = Object.freeze({...intent.item,
     ...(intent.item.variants ? {variants: Object.freeze(intent.item.variants.map(variant => Object.freeze({
       ...variant, variants: Object.freeze([...variant.variants]),
@@ -64,7 +63,7 @@ export class MatchedOperationUseCase {
       if (result.status !== 'committed') {
         return {status: 'not-committed', reason: result.status === 'unknown' ? result.error : result.reason} as const;
       }
-      // TaskManager publishes the confirmed snapshot only after the SQLite transaction commits.
+          // The business result acknowledges publication and enqueue, independently of durability.
       return {status: 'committed', snapshot: result.snapshot, itemPatch: patch} as const;
     }, undefined, 'application').catch(reason => {
       if (reason instanceof SqliteTransactionFatalError) throw reason;

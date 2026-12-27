@@ -28,16 +28,13 @@ import {
   runTaskTrainingCommand,
   saveAppSettingsToDb,
   setAppSettingValue,
-  persistTrainingReverseMode,
-  saveTaskCursorProjectionToDb,
-  saveTaskSettingsProjectionToDb,
-  TaskCursorPersistenceOutcomeUnknownError,
+  buildSettingsPayload,
 } from '../src/db/settings';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 import {AppContextStore} from '../src/application/AppContext';
-import {ApplyTaskUseCase} from '../src/application/ApplyTaskUseCase';
+import {TaskSnapshotRepository} from '../src/application/TaskSnapshotRepository';
 import {TaskManager} from '../src/application/TaskManager';
-import {TrainingController} from '../src/application/TrainingController';
+import type {SharedTaskSnapshot} from '../src/application/AppContext';
 
 type Row = {rowid: number; settings?: string};
 type SqlResult = {insertId?: number; rowsAffected?: number; rows?: ReturnType<typeof rowList>};
@@ -54,10 +51,7 @@ type Query = {
 const db = (require('../src/db/speechDb') as any).__mockDb;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const select = 'SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;';
-const selectIds = 'SELECT rowid FROM appSettings ORDER BY rowid ASC;';
-const insertSql = 'INSERT INTO appSettings(settings) VALUES(?);';
 const cleanup = 'DELETE FROM appSettings WHERE rowid <> ?;';
-const discard = 'DELETE FROM appSettings WHERE rowid = ?;';
 
 const task: LearnTask = {
   name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
@@ -66,11 +60,6 @@ const task: LearnTask = {
 
 function confirmedTaskState(taskList: readonly LearnTask[] = [task], selectedTaskName = task.name, reverseMode = false) {
   return {taskList, selectedTaskName, reverseMode};
-}
-
-function persistReverseModeForTest(value: boolean): Promise<void> {
-  return runTaskTrainingCommand('test-set-training-reverse-mode', context =>
-    persistTrainingReverseMode(value, context), undefined, 'training');
 }
 
 describe('task cursor settings persistence', () => {
@@ -96,51 +85,80 @@ describe('task cursor settings persistence', () => {
   }
 
   async function applyAndReadSavedSettings(payload: unknown) {
-    const pending = applyAppSettingsPayload(payload);
-    (await next(insertSql)).resolve();
-    (await next(cleanup)).resolve();
-    await pending;
+    await applyAppSettingsPayload(payload);
     return JSON.parse(String(table[0].settings));
   }
 
   beforeEach(async () => {
     jest.clearAllMocks();
-    registerTaskRecoveryPublisher(published);
+    const store = new AppContextStore();
+    store.publishTaskSnapshot({
+      ...confirmedTaskState(),
+      revision: 1,
+      commandGeneration: 0,
+    });
+    const enqueue = jest.fn((snapshot: SharedTaskSnapshot) => {
+      mockPersistedSettingsSnapshot(buildSettingsPayload(snapshot));
+      return {sequence: 1, completion: Promise.resolve()};
+    });
+    registerTaskRecoveryPublisher(
+      (tasks, selected, generation, reverseMode) => {
+        published(tasks, selected, generation, reverseMode);
+        store.publishTaskSnapshot({
+          taskList: tasks,
+          selectedTaskName: selected,
+          reverseMode,
+          commandGeneration: generation,
+          revision: 2,
+        });
+      },
+      {
+        getSnapshot: () => store.getTaskSnapshot(),
+        repository: {enqueue, hasPendingWrites: () => false},
+      },
+    );
     queries = [];
     mockPersistedSettingsSnapshot(confirmedTaskState());
-    let nextRowId = 10;
-    db.executeSql.mockImplementation((sql: string, params: unknown[] = []) =>
-      new Promise<SqlResult[]>((resolve, reject) => {
-        const settle = () => {
-          if (query.settled) throw new Error('Query already settled: ' + sql);
-          query.settled = true;
-        };
-        const query: Query = {
-          sql, params, settled: false,
-          resolve(result) {
-            settle();
-            if (result) return resolve([result]);
-            if (sql === select || sql === selectIds) {
-              const rows = sql === select ? table.slice() : table.map(({rowid}) => ({rowid}));
-              return resolve([{rows: rowList(rows), rowsAffected: 0}]);
+    db.executeSql.mockImplementation(
+      (sql: string, params: unknown[] = []) =>
+        new Promise<SqlResult[]>((resolve, reject) => {
+          const settle = () => {
+            if (query.settled) {
+              throw new Error('Query already settled: ' + sql);
             }
-            if (sql === insertSql) {
-              const insertId = nextRowId++;
-              table.push({rowid: insertId, settings: String(params[0])});
-              return resolve([{insertId, rowsAffected: 1, rows: rowList([])}]);
-            }
-            if (sql !== cleanup && sql !== discard) throw new Error('Unexpected SQL: ' + sql);
-            const before = table.length;
-            table = table.filter(row => sql === cleanup ? row.rowid === params[0] : row.rowid !== params[0]);
-            resolve([{rowsAffected: before - table.length, rows: rowList([])}]);
-          },
-          reject(error) {
-            settle();
-            reject(error);
-          },
-        };
-        queries.push(query);
-      }));
+            query.settled = true;
+          };
+          const query: Query = {
+            sql,
+            params,
+            settled: false,
+            resolve(result) {
+              settle();
+              if (result) {
+                return resolve([result]);
+              }
+              if (sql === select) {
+                return resolve([
+                  {rows: rowList(table.slice()), rowsAffected: 0},
+                ]);
+              }
+              if (sql !== cleanup) {
+                throw new Error('Unexpected SQL: ' + sql);
+              }
+              const before = table.length;
+              table = table.filter(row => row.rowid === params[0]);
+              resolve([
+                {rowsAffected: before - table.length, rows: rowList([])},
+              ]);
+            },
+            reject(error) {
+              settle();
+              reject(error);
+            },
+          };
+          queries.push(query);
+        }),
+    );
     await setAppSettingValue('fullAccess', false);
     await setAppSettingValue('groupingPeriod', '1 minute');
     await setAppSettingValue('groupingScope', 'Phrase');
@@ -184,14 +202,11 @@ describe('task cursor settings persistence', () => {
     });
 
     test('copies the accepted table before FIFO execution and isolates subsequent reads', async () => {
-      const blocker = saveAppSettingsToDb();
+      const blocker = runTaskTrainingCommand('blocker', tick);
       const input = custom.map(row => ({...row}));
       const pending = setAppSettingValue('mssIntervalTable', input);
       input[0].intervalDays = 3;
       input.pop();
-      await readSnapshot();
-      (await next(insertSql)).resolve();
-      (await next(cleanup)).resolve();
       await blocker;
       await pending;
       read()[1].maxMss = 1;
@@ -256,13 +271,7 @@ describe('task cursor settings persistence', () => {
 
     test('round trips a custom table through ordinary settings JSON', async () => {
       await setAppSettingValue('mssIntervalTable', custom);
-      const saving = saveAppSettingsToDb();
-      await readSnapshot();
-      const insert = await next(insertSql);
-      expect(JSON.parse(String(insert.params[0])).mssIntervalTable).toEqual(custom);
-      insert.resolve();
-      (await next(cleanup)).resolve();
-      await saving;
+      await saveAppSettingsToDb();
       await setAppSettingValue('mssIntervalTable', defaults);
       const loading = loadAppSettingsFromDb();
       await readSnapshot();
@@ -360,7 +369,10 @@ describe('task cursor settings persistence', () => {
   });
 
   test.each(['vosk', 'openai', 'android'])('hydrates %s alongside the task in one startup read', async asrModelType => {
-    const manager = new TaskManager(new AppContextStore());
+      const manager = new TaskManager(
+        new AppContextStore(),
+        new TaskSnapshotRepository({} as any),
+      );
     mockPersistedSettingsSnapshot({...confirmedTaskState([task], task.name, true), asrModelType, openAiApiKey: 'stored'});
     const pending = runTaskTrainingCommand('startup', context => manager.load(context, true));
     await readSnapshot();
@@ -372,195 +384,13 @@ describe('task cursor settings persistence', () => {
     expect(queries).toHaveLength(1);
   });
 
-  test('commits the projected settings snapshot when the transition remains active', async () => {
-    const saving = runTaskTrainingCommand('test-cursor-write', context => saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, context));
-    await tick();
-    queries[0].resolve();
-    await tick();
-    const insert = queries[0];
-    expect(insert.sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
-    const payload = JSON.parse(String(insert.params[0]));
-    expect(payload.taskList[0].indf).toBe(1);
-    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid <> ?;');
-    queries[1].resolve();
-    await expect(saving).resolves.toEqual({status: 'committed'});
-  });
-
-  test('Apply persists B with its own direction and never rewrites it after a mirror error', async () => {
-    const store = new AppContextStore();
-    const reverseMode = !getAppSettingValue('reverseMode');
-    const original = store.publishTaskSnapshot({taskList: [{...task, indf: 1, indr: 1}], selectedTaskName: task.name,
-      phraseUid: 'second', revision: 8, commandGeneration: 4, reverseMode});
-    const manager = new TaskManager(store);
-    const training = new TrainingController(manager, store, {run: runTaskTrainingCommand});
-    const apply = new ApplyTaskUseCase(manager, store, training);
-    const prepared = jest.spyOn(manager, 'prepareAppliedSnapshot');
-    jest.spyOn(manager, 'publishAppliedCompatibilityProjection').mockImplementation(() => {
-      throw new Error('mirror unavailable');
-    });
-    const applying = apply.execute({baseRevision: 8, reverseMode, taskName: task.name, selectedTopics: ['topic'],
-      plannedDayItemCount: 3, maxFreshItemCount: 1, itemUids: ['replacement', 'other']});
-    await tick();
-    const preparation = prepared.mock.results[0];
-    if (preparation.type !== 'return') throw new Error('Expected a prepared snapshot');
-    const candidate = preparation.value;
-    expect(store.getTaskSnapshot()).toBe(original);
-    queries[0].resolve();
-    await tick();
-    const payload = JSON.parse(String(queries[0].params[0]));
-    expect(payload.taskList).toEqual(candidate.taskList);
-    expect(payload.selectedTaskName).toBe(candidate.selectedTaskName);
-    expect(payload.reverseMode).toBe(reverseMode);
-    expect(candidate).toMatchObject({revision: 9, reverseMode, phraseUid: 'replacement'});
-    queries[1].resolve();
-    await expect(applying).resolves.toMatchObject({status: 'applied-mirror-publication-failed'});
-    expect(store.getTaskSnapshot()).toBe(candidate);
-    expect(db.transaction).not.toHaveBeenCalled();
-    expect(queries.map(query => query.sql)).toEqual([
-      'INSERT INTO appSettings(settings) VALUES(?);', 'DELETE FROM appSettings WHERE rowid <> ?;',
-    ]);
-  });
-
-  test('Apply publishes the committed projection then mirrors it, and a later full save preserves it', async () => {
-    const taskA: LearnTask = {...task, name: 'Task A', itemUids: ['a-old']};
-    const taskB: LearnTask = {...task, name: 'Task B', itemUids: ['b-old']};
-    await runTaskTrainingCommand('seed-apply-task-state', context => {
-      publishTaskSettings([taskA, taskB], taskA.name, context);
-    });
-    const appContext = new AppContextStore();
-    appContext.publishTaskSnapshot({taskList: [taskA, taskB], selectedTaskName: taskA.name,
-      revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'a-old'});
-    const taskManager = new TaskManager(appContext);
-    const trainingController = new TrainingController(taskManager, appContext, {run: runTaskTrainingCommand});
-    const apply = new ApplyTaskUseCase(taskManager, appContext, trainingController);
-    let mirrorAtAppContextPublication: LearnTask[] | undefined;
-    appContext.subscribeTask(() => {
-      mirrorAtAppContextPublication = getAppSettingValue('taskList');
-    });
-    const projection = {
-      baseRevision: 1,
-      reverseMode: false,
-      taskName: taskB.name,
-      selectedTopics: ['new-topic'],
-      plannedDayItemCount: 4,
-      maxFreshItemCount: 2,
-      itemUids: ['b-new'],
-    };
-
-    const applying = apply.execute(projection);
-    await tick();
-    queries[0].resolve();
-    await tick();
-    const applyInsert = queries[0];
-    const applyPayload = JSON.parse(String(applyInsert.params[0]));
-    expect(applyPayload).toMatchObject({selectedTaskName: taskB.name, taskList: [taskA, {
-      ...taskB, selectedTopics: ['new-topic'], plannedDayItemCount: 4, itemUids: ['b-new'], indf: 0, indr: 0,
-    }]});
-    queries[1].resolve();
-    await expect(applying).resolves.toMatchObject({status: 'applied'});
-
-    expect(mirrorAtAppContextPublication?.find(value => value.name === taskB.name)?.itemUids).toEqual(['b-old']);
-    const copy: LearnTask[] = getAppSettingValue('taskList');
-    copy[1].itemUids.push('local-only');
-    expect(appContext.getTaskSnapshot()).toMatchObject({selectedTaskName: taskB.name});
-    expect(appContext.getTaskSnapshot()?.taskList.find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
-    expect(getAppSettingValue('selectedTaskName')).toBe(taskB.name);
-    expect(getAppSettingValue('taskList').find(value => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
-
-    const saveStart = queries.length + 1;
-    const saving = saveAppSettingsToDb();
-    await readSnapshot();
-    queries[saveStart].resolve();
-    await tick();
-    const savedPayload = JSON.parse(String(queries[saveStart].params[0]));
-    expect(savedPayload.selectedTaskName).toBe(taskB.name);
-    expect(savedPayload.taskList.find((value: LearnTask) => value.name === taskB.name)?.itemUids).toEqual(['b-new']);
-    queries[saveStart + 1].resolve();
-    await saving;
-  });
-
-  test.each<['groupingPeriod', '5 minutes'] | ['groupingScope', 'Current Topic']>([
-    ['groupingPeriod', '5 minutes'],
-    ['groupingScope', 'Current Topic'],
-  ])('ordinary %s save preserves the persisted task projection when the legacy mirror is stale', async (setting, value) => {
-    const confirmedTask: LearnTask = {...task, name: 'Confirmed task', indf: 1, indr: 1};
-    const staleTask: LearnTask = {...task, name: 'Legacy stale task', indf: 0, indr: 0};
-    const appContext = new AppContextStore();
-    const confirmedSnapshot = appContext.publishTaskSnapshot({taskList: [confirmedTask],
-      selectedTaskName: confirmedTask.name, revision: 8, commandGeneration: 8, reverseMode: true, phraseUid: 'second'});
-    await runTaskTrainingCommand('seed-stale-compatibility-mirror', context => {
-      publishTaskSettings([staleTask], staleTask.name, context);
-    });
-    const notifications: number[] = [];
-    appContext.subscribeTask(snapshot => notifications.push(snapshot.revision));
-    await setAppSettingValue(setting, value);
-    mockPersistedSettingsSnapshot({
-      taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true,
-      groupingPeriod: '1 minute', groupingScope: 'Phrase',
-    });
-
-    const saving = saveAppSettingsToDb();
-    await readSnapshot();
-    queries[1].resolve();
-    await tick();
-    const payload = JSON.parse(String(queries[1].params[0]));
-    expect(payload).toMatchObject({
-      taskList: [confirmedTask], selectedTaskName: confirmedTask.name, reverseMode: true, [setting]: value,
-    });
-    expect(getAppSettingValue('taskList')).toEqual([staleTask]);
-    expect(appContext.getTaskSnapshot()).toBe(confirmedSnapshot);
-    expect(notifications).toEqual([]);
-
-    queries[2].resolve();
-
-    await saving;
-  });
-
-  test('ordinary settings persistence failure leaves the confirmed task snapshot and revision unchanged', async () => {
-    const appContext = new AppContextStore();
-    const confirmedSnapshot = appContext.publishTaskSnapshot({taskList: [{...task, indf: 1}],
-      selectedTaskName: task.name, revision: 12, commandGeneration: 12, reverseMode: false, phraseUid: 'second'});
-    const notifications: number[] = [];
-    appContext.subscribeTask(snapshot => notifications.push(snapshot.revision));
-    await setAppSettingValue('groupingPeriod', '5 minutes');
-    mockPersistedSettingsSnapshot({taskList: [{...task, indf: 1}], selectedTaskName: task.name, reverseMode: false});
-
-    const saving = saveAppSettingsToDb();
-    await readSnapshot();
-    queries[1].reject(new Error('ordinary settings write failed'));
-
-    await expect(saving).rejects.toMatchObject({name: 'SettingsSnapshotOutcomeUnknownError'});
-    await readSnapshot();
-    expect(appContext.getTaskSnapshot()).toBe(confirmedSnapshot);
-    expect(appContext.getTaskSnapshot()?.revision).toBe(12);
-    expect(notifications).toEqual([]);
-  });
-
-  test('persists TaskEditor cursor projection without changing in-memory settings first', async () => {
-    const saving = runTaskTrainingCommand('test-settings-write', context => saveTaskSettingsProjectionToDb([{...task, indf: 1}], 'Cursor task', context));
-    await tick();
-
-    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
-    queries[0].resolve();
-    await tick();
-    const insert = queries[0];
-    const payload = JSON.parse(String(insert.params[0]));
-    expect(payload.taskList[0].indf).toBe(1);
-    expect(payload.selectedTaskName).toBe('Cursor task');
-    queries[1].resolve();
-    await expect(saving).resolves.toEqual({status: 'committed'});
-    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
-  });
-
-  test('task snapshot persistence and publication reject callers outside the shared queue', async () => {
-    await expect(saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => false, undefined as never))
-      .rejects.toThrow('active TrainingCommandQueue context');
-    expect(() => setAppSettingValue('taskList', [{...task, indf: 1}]))
-      .toThrow('queue-owned state API');
-    expect(queries).toHaveLength(0);
-  });
-
-  test('rejects direct selected task changes', () => {
+  test('rejects direct task changes', () => {
+    expect(() => setAppSettingValue('reverseMode', true)).toThrow(
+      'queue-owned state API',
+    );
+    expect(() => setAppSettingValue('taskList', [])).toThrow(
+      'queue-owned state API',
+    );
     expect(() => setAppSettingValue('selectedTaskName', 'other')).toThrow('queue-owned state API');
   });
 
@@ -578,222 +408,18 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue('synonyms')[0]).toEqual(["he's", 'he is']);
   });
 
-  test('external callers cannot mutate or persist task state while an owned command is suspended', async () => {
-    let release!: () => void;
-    const command = runTaskTrainingCommand('suspended-owner', async context => {
-      await new Promise<void>(resolve => { release = resolve; });
-      publishTaskSettings([{...task, indf: 1}], task.name, context);
-    });
-    await tick();
-    expect(() => setAppSettingValue('taskList', [{...task, indf: 99}])).toThrow();
-    await expect(saveTaskCursorProjectionToDb([{...task, indf: 99}], confirmedTaskState(), () => false, undefined as never)).rejects.toThrow();
-    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
-    release();
-    await command;
-    expect(getAppSettingValue('taskList')[0].indf).toBe(1);
-  });
-
-  test('direct reverseMode mutation is rejected and a queued write persists before publication', async () => {
-    const previous = getAppSettingValue('reverseMode');
-    expect(() => setAppSettingValue('reverseMode', !previous)).toThrow('queue-owned state API');
-    const update = persistReverseModeForTest(!previous);
-    await tick();
-    expect(getAppSettingValue('reverseMode')).toBe(previous);
-    queries[0].resolve();
-    await tick();
-    const payload = JSON.parse(String(queries[0].params[0]));
-    expect(payload.reverseMode).toBe(!previous);
-    queries[1].resolve();
-    await update;
-    expect(getAppSettingValue('reverseMode')).toBe(!previous);
-  });
-  test('failed reverseMode INSERT preserves the previous persisted setting', async () => {
-    const update = persistReverseModeForTest(true);
-    (await next(insertSql)).reject(new Error('INSERT failed'));
-    await expect(update).rejects.toBeInstanceOf(SettingsSnapshotOutcomeUnknownError);
-    await readSnapshot();
-    expect(queries.map(q => q.sql)).toEqual([insertSql, select]);
-    expect(getAppSettingValue('reverseMode')).toBe(false);
-  });
-
-  test('recovery reads the latest persisted independent setting after an unknown write', async () => {
-    await setAppSettingValue('fullAccess', true);
-    const confirmedSave = saveAppSettingsToDb();
-    await readSnapshot();
-    queries[1].resolve();
-    await tick();
-    queries[2].resolve();
-    await confirmedSave;
-
-    const reverseUpdate = persistReverseModeForTest(true);
-    (await next(insertSql)).reject(new Error('INSERT failed'));
-    await expect(reverseUpdate).rejects.toBeInstanceOf(SettingsSnapshotOutcomeUnknownError);
-    await readSnapshot();
-
-    expect(getAppSettingValue('fullAccess')).toBe(true);
-    expect(getAppSettingValue('reverseMode')).toBe(false);
-  });
-
-  test('full settings snapshot save is ordered after a pending reverseMode update', async () => {
-    const previous = getAppSettingValue('reverseMode');
-    const update = persistReverseModeForTest(!previous);
-    const genericSave = saveAppSettingsToDb();
-    await tick();
-    expect(queries).toHaveLength(1);
-    queries[0].resolve();
-    await tick();
-    expect(queries).toHaveLength(2);
-    queries[1].resolve();
-    await update;
-    await readSnapshot();
-    expect(queries).toHaveLength(4);
-    queries[3].resolve();
-    await tick();
-    expect(queries).toHaveLength(5);
-    const secondSnapshot = JSON.parse(String(queries[3].params[0]));
-    expect(secondSnapshot.reverseMode).toBe(!previous);
-    queries[4].resolve();
-    await genericSave;
-  });
-
-  test('clears waiting training work inside the settings command before its FIFO slot is released', async () => {
-    let releaseBlocker!: () => void;
-    const events: string[] = [];
-    const blocker = runTaskTrainingCommand('active-application', () => new Promise<void>(resolve => {
-      releaseBlocker = resolve;
-    }));
-    const saving = saveAppSettingsToDb(() => {
-      events.push('clear-training');
-      expect(clearPendingTrainingCommands()).toBe(1);
-    });
-    const waitingTraining = runTaskTrainingCommand('waiting-training', () => {
-      events.push('training-ran');
-    }, undefined, 'training').catch(error => error);
-
-    releaseBlocker();
-    await blocker;
-    await readSnapshot();
-    expect(queries).toHaveLength(2);
-    expect(events).toEqual([]);
-
-    queries[1].resolve();
-
-    await tick();
-    expect(queries).toHaveLength(3);
-    queries[2].resolve();
-    await saving;
-    await expect(waitingTraining).resolves.toMatchObject({name: 'TrainingCommandClearedError'});
-    expect(events).toEqual(['clear-training']);
-  });
-
-  test('queues fullAccess changes behind reverseMode persistence and includes them in the next snapshot', async () => {
-    const reverseUpdate = persistReverseModeForTest(true);
-    await tick();
-    expect(queries).toHaveLength(1);
-
-    let independentUpdateFinished = false;
-    const independentUpdate = setAppSettingValue('fullAccess', true).then(() => {
-      independentUpdateFinished = true;
-    });
-    expect(independentUpdateFinished).toBe(false);
-    expect(getAppSettingValue('fullAccess')).toBe(false);
-
-    queries[0].resolve();
-
-    await tick();
-    queries[1].resolve();
-    await reverseUpdate;
-    await independentUpdate;
-    expect(getAppSettingValue('reverseMode')).toBe(true);
-    expect(getAppSettingValue('fullAccess')).toBe(true);
-
-    const queryStart = queries.length + 1;
-    const nextSave = saveAppSettingsToDb();
-    await readSnapshot();
-    expect(queries[queryStart].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
-    queries[queryStart].resolve();
-    await tick();
-    const nextSnapshot = JSON.parse(String(queries[queryStart].params[0]));
-    expect(nextSnapshot).toMatchObject({reverseMode: true, fullAccess: true});
-    queries[queryStart + 1].resolve();
-    await nextSave;
-  });
-
-  test('queues a different independent setting behind reverseMode persistence', async () => {
-    const reverseUpdate = persistReverseModeForTest(true);
-    await tick();
-    const independentUpdate = setAppSettingValue('asrModelType', 'openai');
-    expect(getAppSettingValue('asrModelType')).toBe('vosk');
-
-    queries[0].resolve();
-
-    await tick();
-    queries[1].resolve();
-    await reverseUpdate;
-    await independentUpdate;
-    expect(getAppSettingValue('asrModelType')).toBe('openai');
-
-    const queryStart = queries.length + 1;
-    const nextSave = saveAppSettingsToDb();
-    await readSnapshot();
-    queries[queryStart].resolve();
-    await tick();
-    expect(JSON.parse(String(queries[queryStart].params[0])).asrModelType).toBe('openai');
-    queries[queryStart + 1].resolve();
-    await nextSave;
-  });
-
-  test('external settings replacement is queued and published only after its snapshot commits', async () => {
-    await setAppSettingValue('groupingPeriod', '5 minutes');
-    let release!: () => void;
-    const blocker = runTaskTrainingCommand('pending-cursor', async () => new Promise<void>(resolve => { release = resolve; }));
-    const replacement = applyAppSettingsPayload({taskList: [{...task, indf: 1}], selectedTaskName: 'Cursor task'});
-    await Promise.resolve();
-    expect(queries).toHaveLength(0);
-    expect(getAppSettingValue('taskList')[0].indf).toBe(0);
-
-    release();
-    await blocker;
-    await tick();
-    queries[0].resolve();
-    await tick();
-    const replacementSnapshot = JSON.parse(String(queries[0].params[0]));
-    expect(replacementSnapshot.groupingPeriod).toBe('1 minute');
-    queries[1].resolve();
-    await replacement;
-    expect(getAppSettingValue('taskList')[0].indf).toBe(1);
-    expect(getAppSettingValue('selectedTaskName')).toBe('Cursor task');
-    expect(getAppSettingValue('groupingPeriod')).toBe('1 minute');
-  });
-
-  test('cancellation after candidate INSERT removes only that candidate', async () => {
-    let cancelled = false;
-    const saving = runTaskTrainingCommand('test-cursor-write', context =>
-      saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
-    await tick();
-    expect(queries[0].sql).toBe('INSERT INTO appSettings(settings) VALUES(?);');
-    cancelled = true;
-    queries[0].resolve();
-    await tick();
-    expect(queries[1].sql).toBe('DELETE FROM appSettings WHERE rowid = ?;');
-    expect(queries[1].params).toEqual([10]);
-    queries[1].resolve();
-    await expect(saving).resolves.toMatchObject({status: 'not-committed'});
-  });
-
-  test('cleanup failure after cancellation is reported as unknown', async () => {
-    let cancelled = false;
-    const saving = runTaskTrainingCommand('test-cursor-write', context =>
-      saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
-    await tick();
-    cancelled = true;
-    queries[0].resolve();
-    await tick();
-    queries[1].reject(new Error('candidate cleanup failed'));
-    await expect(saving).resolves.toMatchObject({status: 'unknown'});
-    await readSnapshot();
-    (await next(cleanup, [1])).resolve();
-    await retryTaskTrainingReconciliation();
+  test('clears waiting training work before releasing the settings slot', async () => {
+    const blocker = runTaskTrainingCommand('block', tick);
+    const saving = saveAppSettingsToDb(clearPendingTrainingCommands);
+    const training = jest.fn();
+    await Promise.all([
+      blocker,
+      saving,
+      expect(
+        runTaskTrainingCommand('training', training, undefined, 'training'),
+      ).rejects.toThrow('cleared'),
+    ]);
+    expect(training).not.toHaveBeenCalled();
   });
 
   const old = {rowid: 4, settings: JSON.stringify(confirmedTaskState([{...task, indf: 1}]))};
@@ -851,12 +477,7 @@ describe('task cursor settings persistence', () => {
     expect(getAppSettingValue('fullAccess')).toBe(true);
     await readSnapshot();
     await expect(queuedRead).resolves.toMatchObject(confirmedTaskState([{...task, indf: 1}]));
-    await readSnapshot();
-    (await next(insertSql)).resolve();
-    (await next(cleanup, [10])).resolve();
     await save;
-    (await next(insertSql)).resolve();
-    (await next(cleanup, [11])).resolve();
     await replace;
   });
 
@@ -910,150 +531,12 @@ describe('task cursor settings persistence', () => {
     }
     await retry;
     expect(diagnostic().recoveryGeneration).toBeGreaterThan(generation);
-    expect(published).toHaveBeenCalledTimes(1);
     expect(published).toHaveBeenCalledWith([{...task, indf: 1}], task.name, expect.any(Number), false);
-    expect(table).toEqual([old]);
-    const insert = await next(insertSql);
-    expect(JSON.parse(String(insert.params[0]))).toMatchObject({fullAccess: true});
-    insert.resolve();
-    (await next(cleanup, [10])).resolve();
     await write;
-    await tick();
-    expect(queries.map(q => q.sql)).toEqual([
-      select, cleanup, select, ...(outcome === 'reject' ? [cleanup] : []), insertSql, cleanup,
-    ]);
+      expect(JSON.parse(String(table[0].settings))).toMatchObject({
+        fullAccess: true,
+      });
     expect(queries.every(q => q.settled)).toBe(true);
-    expect(table).toEqual([{rowid: 10, settings: insert.params[0]}]);
-    expect(published).toHaveBeenCalledTimes(1);
-  });
-
-  function project() {
-    return runTaskTrainingCommand('project', context =>
-      saveTaskSettingsProjectionToDb([{...task, indf: 1}], task.name, context));
-  }
-
-  test.each([true, false])('zero affected rows require verification (empty table: %s)', async empty => {
-    if (empty) table = [];
-    const saving = project();
-    (await next(insertSql)).resolve();
-    (await next(cleanup, [10])).resolve({rowsAffected: 0});
-    (await next(selectIds)).resolve();
-    if (!empty) (await next(discard, [10])).resolve();
-    await expect(saving).resolves.toMatchObject({status: empty ? 'committed' : 'not-committed'});
-    expect(table.map(row => row.rowid)).toEqual([empty ? 10 : 1]);
-  });
-
-  test.each(['B', 'A+B', 'read failed', 'discard failed', 'zero discarded'])('D ambiguous DELETE with %s', async state => {
-    const saving = project();
-    const original = table[0];
-    (await next(insertSql)).resolve();
-    const candidate = table[1];
-    if (state === 'B') table = [candidate];
-    (await next(cleanup, [10])).reject(new Error('lost DELETE response'));
-    const check = await next(selectIds);
-    if (state === 'read failed') check.reject(new Error('read failed'));
-    else check.resolve();
-    if (state === 'B') {
-      await expect(saving).resolves.toEqual({status: 'committed'});
-      expect(table).toEqual([candidate]);
-      expect(queries).toHaveLength(3);
-      return;
-    }
-    if (state !== 'read failed') {
-      const remove = await next(discard, [10]);
-      if (state === 'discard failed') remove.reject(new Error('discard failed'));
-      else if (state === 'zero discarded') remove.resolve({rowsAffected: 0});
-      else remove.resolve();
-    }
-    if (state === 'A+B') {
-      await expect(saving).resolves.toMatchObject({status: 'not-committed'});
-    } else {
-      await expect(saving).resolves.toMatchObject({status: 'unknown'});
-      expect(diagnostic().state).toBe('pending');
-      await readSnapshot();
-      (await next(cleanup, [1])).resolve();
-      await retryTaskTrainingReconciliation();
-    }
-    expect(table).toEqual([original]);
-  });
-
-  test.each(['restored', 'INSERT failed', 'DELETE uncertain', 'definite failure'])('cursor compensation: %s', async state => {
-    let cancelled = false;
-    const saving = runTaskTrainingCommand('cursor', context =>
-      saveTaskCursorProjectionToDb([{...task, indf: 1}], confirmedTaskState(), () => cancelled, context));
-    (await next(insertSql)).resolve();
-    const commit = await next(cleanup, [10]);
-    cancelled = true;
-    commit.resolve();
-    const restore = await next(insertSql);
-    const projected = table[0];
-    expect(table).toHaveLength(1);
-    expect(JSON.parse(String(projected.settings)).taskList[0].indf).toBe(1);
-    expect(JSON.parse(String(restore.params[0]))).toEqual({
-      ...JSON.parse(String(projected.settings)), taskList: [task],
-    });
-    if (state === 'INSERT failed') restore.reject(new Error('compensation INSERT failed'));
-    else {
-      restore.resolve();
-      const deletion = await next(cleanup, [11]);
-      if (state === 'restored') {
-        deletion.resolve();
-        await expect(saving).resolves.toEqual({status: 'not-committed', reason: 'cancelled-and-compensated'});
-        expect(table).toEqual([{rowid: 11, settings: restore.params[0]}]);
-        return;
-      }
-      deletion.reject(new Error('lost DELETE response'));
-      const check = await next(selectIds);
-      if (state === 'definite failure') {
-        check.resolve();
-        (await next(discard, [11])).resolve();
-        await expect(saving).resolves.toEqual({status: 'committed'});
-        expect(table).toEqual([projected]);
-        return;
-      }
-      check.reject(new Error('read failed'));
-    }
-    const error = await saving.catch(reason => reason);
-    expect(error).toBeInstanceOf(TaskCursorPersistenceOutcomeUnknownError);
-    expect(error.requiresReconciliation).toBe(true);
-    expect(diagnostic()).toMatchObject({command: 'cursor', state: 'pending'});
-    const waiting = jest.fn();
-    const queued = runTaskTrainingCommand('waiting', waiting);
-    await tick();
-    expect(waiting).not.toHaveBeenCalled();
-    await readSnapshot();
-    if (state === 'DELETE uncertain') (await next(cleanup, [10])).resolve();
-    await queued;
-    expect(diagnostic().state).toBe('succeeded');
-    expect(table).toEqual([projected]);
-    expect(getAppSettingValue('taskList')[0].indf).toBe(1);
-  });
-
-  test('an invalid insertId never authorizes deleting the confirmed row', async () => {
-    const saving = project();
-    const original = table[0];
-    table.push(newer);
-    (await next(insertSql)).resolve({rowsAffected: 1});
-    await expect(saving).resolves.toMatchObject({status: 'unknown'});
-    await readSnapshot();
-    (await next(cleanup, [1])).resolve();
-    await retryTaskTrainingReconciliation();
-    expect(table).toEqual([original]);
-  });
-
-  test('Apply cannot hide an unknown SQLite write from the queue', async () => {
-    const store = new AppContextStore();
-    store.publishTaskSnapshot({...confirmedTaskState(), revision: 1, commandGeneration: 1, phraseUid: 'first'});
-    const manager = new TaskManager(store);
-    const training = new TrainingController(manager, store, {run: runTaskTrainingCommand});
-    const applying = new ApplyTaskUseCase(manager, store, training).execute({
-      baseRevision: 1, reverseMode: false, taskName: task.name, selectedTopics: [],
-      plannedDayItemCount: 2, maxFreshItemCount: 1, itemUids: ['replacement'],
-    });
-    (await next(insertSql)).reject(new Error('INSERT uncertain'));
-    await expect(applying).resolves.toMatchObject({status: 'failed', kind: 'unknown'});
-    expect(diagnostic()).toMatchObject({command: 'apply-task-projection', state: 'pending'});
-    await readSnapshot();
-    expect(diagnostic().state).toBe('succeeded');
+      expect(published).toHaveBeenCalledTimes(2);
   });
 });

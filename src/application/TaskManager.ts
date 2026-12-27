@@ -1,9 +1,12 @@
-import type {CommandContext, PersistenceOutcome} from './TrainingCommandQueue';
+import type {CommandContext} from './TrainingCommandQueue';
 import type {SpItem} from '../db/speechDb';
 import {AppContextStore, ReadonlyLearnTask, SharedTaskSnapshot} from './AppContext';
 import {LearnTask} from '../helpers/getNextItemUid';
 import {buildTaskItems} from '../tasks/taskBuilder';
-import {TaskSnapshotRepository} from './TaskSnapshotRepository';
+import type {
+  MatchedEffects,
+  TaskSnapshotRepository,
+} from './TaskSnapshotRepository';
 import {registerTaskRecoveryPublisher} from '../db/settings';
 import {resolvePhraseSelection} from './TrainingController';
 import type {MatchedCursorTransition} from './TrainingController';
@@ -17,15 +20,6 @@ export type TaskResult<T> =
   | {status: 'not-committed'; reason: unknown}
   | {status: 'unknown'; error: unknown};
 
-/** Apply-specific uncertainty must not enter generic queue reconciliation. */
-export class ApplyPersistenceUnknownError extends Error {
-  readonly persistenceStatus = 'unknown';
-  constructor(readonly originalError: unknown) {
-    super('Task Apply persistence outcome is unknown; confirmed application state was retained');
-    this.name = 'ApplyPersistenceUnknownError';
-  }
-}
-
 function cloneTask(task: ReadonlyLearnTask | LearnTask): LearnTask {
   return {...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]};
 }
@@ -36,23 +30,54 @@ type ResolveAppliedPhrase = (snapshot: SharedTaskSnapshot) => string | null;
 
 /** Owns task operations; confirmed values live only in AppContextStore. */
 export class TaskManager {
-  constructor(private readonly appContext: AppContextStore, private readonly repository = new TaskSnapshotRepository()) {
-    registerTaskRecoveryPublisher((taskList, selectedTaskName, commandGeneration, reverseMode) => {
-      const revision = (this.appContext.getTaskSnapshot()?.revision ?? 0) + 1;
-      const candidate = {taskList, selectedTaskName, revision, commandGeneration, reverseMode, phraseUid: null};
-      const selection = resolvePhraseSelection(candidate, reverseMode ? 'reverse' : 'forward');
-      this.appContext.publishTaskSnapshot({...candidate, phraseUid: selection.phraseUid});
-    });
+  constructor(
+    private readonly appContext: AppContextStore,
+    private readonly repository: TaskSnapshotRepository,
+  ) {
+    registerTaskRecoveryPublisher(
+      (taskList, selectedTaskName, commandGeneration, reverseMode) => {
+        const revision = (this.appContext.getTaskSnapshot()?.revision ?? 0) + 1;
+        const candidate = {
+          taskList,
+          selectedTaskName,
+          revision,
+          commandGeneration,
+          reverseMode,
+          phraseUid: null,
+        };
+        const selection = resolvePhraseSelection(
+          candidate,
+          reverseMode ? 'reverse' : 'forward',
+        );
+        this.appContext.publishTaskSnapshot({
+          ...candidate,
+          phraseUid: selection.phraseUid,
+        });
+      },
+      {getSnapshot: () => this.getSnapshot(), repository},
+    );
   }
   getSnapshot() { return this.appContext.getTaskSnapshot(); }
   subscribe(listener: (snapshot: SharedTaskSnapshot) => void) { return this.appContext.subscribeTask(listener); }
 
-  private publish(taskList: LearnTask[], selectedTaskName: string, context: CommandContext, phraseUid?: string | null): SharedTaskSnapshot {
-    this.repository.publish(taskList, selectedTaskName, context);
+  private publish(
+    taskList: LearnTask[],
+    selectedTaskName: string,
+    context: CommandContext,
+    phraseUid?: string | null,
+    matched?: MatchedEffects,
+  ): SharedTaskSnapshot {
+    this.repository.assertActive(context);
     const prior = this.getSnapshot();
-    return this.appContext.publishTaskSnapshot({taskList, selectedTaskName,
-      revision: (prior?.revision ?? 0) + 1, commandGeneration: context.generation,
-      ...(phraseUid !== undefined ? {phraseUid} : {})});
+    const snapshot = this.appContext.publishTaskSnapshot({
+      taskList,
+      selectedTaskName,
+      revision: (prior?.revision ?? 0) + 1,
+      commandGeneration: context.generation,
+      ...(phraseUid !== undefined ? {phraseUid} : {}),
+    });
+    this.repository.enqueueAndMirror(snapshot, context, matched);
+    return snapshot;
   }
 
   /** Updates the existing settings compatibility projection after the confirmed snapshot is published. */
@@ -61,6 +86,10 @@ export class TaskManager {
   }
 
   async load(context: CommandContext, startup = false): Promise<SharedTaskSnapshot> {
+    const current = this.getSnapshot();
+    if (current && !startup && this.repository.hasPendingWrites()) {
+      return current;
+    }
     const loaded = await this.repository.read(context, startup);
     this.repository.publish(loaded.taskList, loaded.selectedTaskName, context);
     return this.appContext.publishTaskSnapshot({taskList: loaded.taskList, selectedTaskName: loaded.selectedTaskName,
@@ -80,9 +109,15 @@ export class TaskManager {
   }
 
   private async save(taskList: LearnTask[], selected: string, context: CommandContext): Promise<TaskResult<SharedTaskSnapshot['taskList']>> {
-    const outcome = await this.repository.persist(taskList, selected, context);
-    if (outcome.status !== 'committed') return outcome.status === 'unknown' ? outcome : {status: 'not-committed', reason: outcome.reason};
-    const snapshot = this.publish(taskList, selected, context);
+    const current = this.getSnapshot()!;
+    const phraseUid =
+      selected === current.selectedTaskName
+        ? current.phraseUid
+        : resolvePhraseSelection(
+            {...current, taskList, selectedTaskName: selected},
+            current.reverseMode ? 'reverse' : 'forward',
+          ).phraseUid;
+    const snapshot = this.publish(taskList, selected, context, phraseUid);
     return {status: 'committed', value: snapshot.taskList, snapshot};
   }
 
@@ -111,14 +146,8 @@ export class TaskManager {
     return Object.freeze(candidate);
   }
 
-  async commitProjection(projection: PreparedTaskProjection, context: CommandContext,
-    resolvePhrase: ResolveAppliedPhrase = () => null): Promise<TaskResult<ReadonlyLearnTask>> {
-    const snapshot = this.prepareAppliedSnapshot(projection, context, resolvePhrase);
-    const value = snapshot.taskList.find(task => task.name === snapshot.selectedTaskName)!;
-    const outcome = await this.repository.persist(snapshot.taskList, snapshot.selectedTaskName, context, snapshot.reverseMode);
-    if (outcome.status === 'unknown') throw new ApplyPersistenceUnknownError(outcome.error);
-    if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
-    return {status: 'committed', value, snapshot};
+  enqueuePublished(snapshot: SharedTaskSnapshot, context: CommandContext) {
+    return this.repository.enqueue(snapshot, context);
   }
 
   async saveAs(input: {name: string; projection: PreparedTaskProjection; selection: 'preserve-current' | 'select-created'}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
@@ -155,15 +184,14 @@ export class TaskManager {
     const task = matches[0], key = input.direction === 'reverse' ? 'indr' : 'indf';
     if (task[key] !== input.expectedCursor) throw new Error('Task cursor is stale');
     const nextCursor = task.itemUids.length ? (task[key] + 1) % task.itemUids.length : 0;
-    const list = current.taskList.map(value => value.name === task.name ? {...cloneTask(value), [key]: nextCursor} : cloneTask(value));
-    const outcome = await this.repository.persistCursor(
-      list,
-      current,
-      input.isCancelled ?? (() => false),
-      context,
+    const list = current.taskList.map(value =>
+      value.name === task.name
+        ? {...cloneTask(value), [key]: nextCursor}
+        : cloneTask(value),
     );
-    if (outcome.status === 'unknown') return outcome;
-    if (outcome.status !== 'committed') return {status: 'not-committed', reason: outcome.reason};
+    if (input.isCancelled?.()) {
+      return {status: 'not-committed', reason: 'cancelled'};
+    }
     const snapshot = this.publish(list, current.selectedTaskName, context, input.phraseUid);
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
@@ -181,11 +209,16 @@ export class TaskManager {
     const taskList = current.taskList.map(value => value.name === task.name
       ? {...cloneTask(value), [cursorKey]: input.transition.nextCursor}
       : cloneTask(value));
-    const outcome = await this.repository.persistMatched({item: input.item, result: input.result,
-      taskList, selectedTaskName: current.selectedTaskName}, context);
-    if (outcome.status !== 'committed') return outcome.status === 'unknown'
-      ? outcome : {status: 'not-committed', reason: outcome.reason};
-    const snapshot = this.publish(taskList, current.selectedTaskName, context, input.transition.nextPhraseUid);
+    if (input.item.uid !== input.phraseUid) {
+      throw new Error('Matched item is stale');
+    }
+    const snapshot = this.publish(
+      taskList,
+      current.selectedTaskName,
+      context,
+      input.transition.nextPhraseUid,
+      {item: input.item, result: input.result},
+    );
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 

@@ -1,11 +1,25 @@
 ﻿import {beforeEach, describe, expect, it, jest} from '@jest/globals';
 import {NativeModules} from 'react-native';
-import {initSpeechDb, openSpeechDb, persistMatchedOperationTransaction, MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS, SqliteTransactionFatalError} from '../src/db/speechDb';
+import {
+  initSpeechDb,
+  openSpeechDb,
+  persistMatchedOperationTransaction,
+  MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS,
+} from '../src/db/speechDb';
 import {AppContextStore} from '../src/application/AppContext';
+import {TaskSnapshotRepository} from '../src/application/TaskSnapshotRepository';
+import {PersistenceCoordinator} from '../src/application/PersistenceCoordinator';
+import type {TaskTrainingPersistencePayload} from '../src/application/TaskTrainingPersistencePayload';
+import {writeTaskTrainingPersistencePayload} from '../src/db/taskTrainingPersistenceWriter';
 import {TaskManager} from '../src/application/TaskManager';
 import {TrainingController} from '../src/application/TrainingController';
 import {MatchedOperationUseCase} from '../src/application/MatchedOperationUseCase';
-import {getAppSettingValue, runTaskTrainingCommand, setAppSettingValue} from '../src/db/settings';
+import {
+  enterTaskTrainingFatalState,
+  getAppSettingValue,
+  runTaskTrainingCommand,
+  setAppSettingValue,
+} from '../src/db/settings';
 
 // Exercise the installed driver's Promise wrappers, batch scheduling and
 // transaction callbacks. Only the native bridge is replaced.
@@ -17,7 +31,15 @@ jest.mock('react-native', () => ({
 }));
 
 type Statement = {sql: string; params: (string | number)[]};
-type Response = {type: 'success' | 'error'; result: {rowsAffected?: number; insertId?: number; message?: string}};
+type Response = {
+  type: 'success' | 'error';
+  result: {
+    rowsAffected?: number;
+    insertId?: number;
+    rows?: unknown[];
+    message?: string;
+  };
+};
 type Batch = {executes: Statement[]; finish: (responses: Response[]) => void};
 const ok = (result: Response['result'] = {}): Response => ({type: 'success', result});
 const failure: Response = {type: 'error', result: {message: 'statement failed'}};
@@ -51,17 +73,45 @@ function matched() {
   const app = new AppContextStore();
   const task = {name: 'Practice', itemUids: [item.uid, 'phrase-b'], selectedTopics: ['topic'],
     plannedDayItemCount: 2, maxFreshItemCount: 1, indf: 0, indr: 0};
-  const before = app.publishTaskSnapshot({taskList: [task], selectedTaskName: task.name,
+  app.publishTaskSnapshot({
+    taskList: [task],
+    selectedTaskName: task.name,
     phraseUid: item.uid, revision: 1, commandGeneration: 1, reverseMode: false});
   const published = jest.fn();
   app.subscribeTask(published);
-  const manager = new TaskManager(app);
+  const write = jest.fn(writeTaskTrainingPersistencePayload);
+  const persistence =
+    new PersistenceCoordinator<TaskTrainingPersistencePayload>({
+      write,
+      retryDelayMs: 0,
+      onFatal: enterTaskTrainingFatalState,
+    });
+  const enqueue = jest.spyOn(persistence, 'enqueue');
+  const manager = new TaskManager(app, new TaskSnapshotRepository(persistence));
   const controller = new TrainingController(manager, app, {run: runTaskTrainingCommand});
   const saving = new MatchedOperationUseCase(manager, controller).execute({
     phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
     direction: 'forward', resetStreakOnError: false, asrIdentity: null,
   });
-  return {saving, app, published, before};
+  const completion = () => {
+    const receipt = enqueue.mock.results[0];
+    if (receipt.type !== 'return') {
+      throw new Error('Expected enqueue acceptance');
+    }
+    return receipt.value.completion;
+  };
+  return {saving, app, published, write, enqueue, completion};
+}
+
+function finishEffects() {
+  take(update).finish([ok({rowsAffected: 1})]);
+  take(history).finish([ok({rowsAffected: 1})]);
+  const candidate = take(insert);
+  const settings = candidate.executes[0].params[0];
+  candidate.finish([ok({rowsAffected: 1, insertId: 73})]);
+  take(cleanup).finish([ok({rowsAffected: 0})]);
+  take('SELECT rowid, settings').finish([ok({rows: [{rowid: 73, settings}]})]);
+  return JSON.parse(String(settings));
 }
 
 describe('persistMatchedOperationTransaction', () => {
@@ -107,26 +157,39 @@ describe('persistMatchedOperationTransaction', () => {
     await expect(saving).resolves.toEqual({status: 'committed'});
   });
 
-  it.each(effects)('rolls back on %s failure without publishing the candidate', async failAt => {
-    const db = await openSpeechDb();
-    const {app, before, published, saving} = matched();
-    await begin();
-    for (const sql of effects) {
-      const batch = take(sql);
-      if (sql === failAt) {
-        batch.finish([failure]);
-        break;
+  it.each(effects)(
+    'retries the identical payload after rollback at %s without repeating publication',
+    async failAt => {
+      const db = await openSpeechDb();
+      const {app, published, saving, write, enqueue, completion} = matched();
+      await expect(saving).resolves.toMatchObject({status: 'committed'});
+      const snapshot = app.getTaskSnapshot();
+      expect(snapshot?.phraseUid).toBe('phrase-b');
+      await begin();
+      for (const sql of effects) {
+        const batch = take(sql);
+        if (sql === failAt) {
+          batch.finish([failure]);
+          break;
+        }
+        batch.finish([ok({rowsAffected: 1, insertId: 73})]);
       }
-      batch.finish([ok({rowsAffected: 1, insertId: 73})]);
-    }
-    const rollback = take('ROLLBACK');
-    expect(app.getTaskSnapshot()).toBe(before);
-    rollback.finish([ok()]);
-    await expect(saving).resolves.toMatchObject({status: 'not-committed'});
-    expect(db.transaction).toHaveBeenCalledTimes(1);
-    expect(app.getTaskSnapshot()).toBe(before);
-    expect(published).not.toHaveBeenCalled();
-  });
+      const rollback = take('ROLLBACK');
+      started = new Promise(resolve => {
+        signalStart = resolve;
+      });
+      rollback.finish([ok()]);
+      await begin();
+      finishEffects();
+      take('COMMIT').finish([ok()]);
+      await completion();
+      expect(db.transaction).toHaveBeenCalledTimes(2);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(write.mock.calls[0][0]).toBe(write.mock.calls[1][0]);
+      expect(app.getTaskSnapshot()).toBe(snapshot);
+      expect(published).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([{rowsAffected: 1}, {insertId: 0, rowsAffected: 1}, {insertId: 73, rowsAffected: 0},
     {insertId: Number.MAX_SAFE_INTEGER + 1, rowsAffected: 1}])('rejects invalid candidate metadata %j without DELETE', async metadata => {
@@ -148,34 +211,26 @@ describe('persistMatchedOperationTransaction', () => {
     await expect(saving).resolves.toMatchObject({status: 'not-committed'});
   });
 
-  it('publishes only after successful COMMIT', async () => {
+  it('publishes and releases the command before COMMIT', async () => {
     const original = getAppSettingValue('mssIntervalTable');
     const updated = original.map(row => ({...row, intervalDays: row.intervalDays + 1}));
     const setting = setAppSettingValue('mssIntervalTable', updated);
-    const {app, before, published, saving} = matched();
+    const {app, published, saving, completion} = matched();
     const restore = setAppSettingValue('mssIntervalTable', original);
     const waiting = jest.fn();
     const queued = runTaskTrainingCommand('after-matched', waiting);
     await setting;
     await begin();
-    take(update).finish([ok({rowsAffected: 1})]);
-    take(history).finish([ok({rowsAffected: 1})]);
-    const candidate = take(insert);
-    expect(JSON.parse(String(candidate.executes[0].params[0])).mssIntervalTable).toEqual(updated);
-    candidate.finish([ok({rowsAffected: 1, insertId: 73})]);
-    take(cleanup).finish([ok({rowsAffected: 0})]);
+    expect(finishEffects().mssIntervalTable).toEqual(updated);
     const commit = take('COMMIT');
-    await tick();
-    expect(app.getTaskSnapshot()).toBe(before);
-    expect(published).not.toHaveBeenCalled();
-    expect(waiting).not.toHaveBeenCalled();
-    commit.finish([ok()]);
     await expect(saving).resolves.toMatchObject({status: 'committed'});
     await restore;
     await queued;
     expect(waiting).toHaveBeenCalledTimes(1);
     expect(published).toHaveBeenCalledTimes(1);
     expect(app.getTaskSnapshot()).toMatchObject({phraseUid: 'phrase-b', taskList: [{indf: 1}]});
+    commit.finish([ok()]);
+    await completion();
   });
 
   it('enters fatal shutdown when ROLLBACK fails after a statement error', async () => {
@@ -306,22 +361,26 @@ describe('persistMatchedOperationTransaction', () => {
 
   it('enters fatal shutdown on COMMIT error and rejects queued commands', async () => {
     const db = await openSpeechDb();
-    const {app, before, published, saving} = matched();
-    const waiting = jest.fn();
-    const queued = runTaskTrainingCommand('must-not-run-after-commit-error', waiting);
+    const {app, published, saving, write, completion} = matched();
+    await saving;
     await begin();
-    take(update).finish([ok({rowsAffected: 1})]);
-    take(history).finish([ok({rowsAffected: 1})]);
-    take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
-    take(cleanup).finish([ok({rowsAffected: 0})]);
+    finishEffects();
     take('COMMIT').finish([failure]);
-    await expect(saving).rejects.toBeInstanceOf(SqliteTransactionFatalError);
-    await expect(queued).rejects.toBeInstanceOf(SqliteTransactionFatalError);
+    await expect(completion()).rejects.toMatchObject({
+      state: {kind: 'unknown-outcome'},
+    });
+    const waiting = jest.fn();
+    await expect(
+      runTaskTrainingCommand('after-fatal', waiting),
+    ).rejects.toMatchObject({kind: 'unknown-outcome'});
     expect(waiting).not.toHaveBeenCalled();
-    expect(app.getTaskSnapshot()).toBe(before);
-    expect(published).not.toHaveBeenCalled();
-    await expect(openSpeechDb()).rejects.toBeInstanceOf(SqliteTransactionFatalError);
-    expect(() => db.executeSql('SELECT 1')).toThrow(SqliteTransactionFatalError);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(app.getTaskSnapshot()?.phraseUid).toBe('phrase-b');
+    expect(published).toHaveBeenCalledTimes(1);
+    await expect(openSpeechDb()).rejects.toMatchObject({
+      kind: 'unknown-outcome',
+    });
+    expect(() => db.executeSql('SELECT 1')).toThrow();
   });
 
 });

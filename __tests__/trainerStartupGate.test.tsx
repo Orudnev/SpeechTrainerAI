@@ -103,7 +103,9 @@ async function mountTrainer() {
     run: async (_name, execute) => execute({generation: 2} as any),
   };
   const manager = new TaskManager(taskState, {
-    persistMatched: async () => ({status: 'committed'}), publish: jest.fn(),
+    assertActive: jest.fn(),
+    enqueueAndMirror: jest.fn(),
+    publishApplied: jest.fn(),
   } as any);
   const trainingController = new TrainingController(manager, taskState, runtime);
   const select = jest.spyOn(trainingController, 'selectCurrentPhrase');

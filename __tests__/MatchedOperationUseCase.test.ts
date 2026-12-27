@@ -1,3 +1,4 @@
+import {describe, expect, it, jest} from '@jest/globals';
 import {AppContextStore} from '../src/application/AppContext';
 import {createMatchedIntent, MatchedOperationUseCase, MatchedIntent} from '../src/application/MatchedOperationUseCase';
 import {TaskManager} from '../src/application/TaskManager';
@@ -16,47 +17,68 @@ function setup(persistMatched: jest.Mock) {
   const app = new AppContextStore();
   app.publishTaskSnapshot({taskList: [task, legacyErrorTask], selectedTaskName: task.name, phraseUid: item.uid, revision: 1, commandGeneration: 1});
   const repository = {
-    persist: jest.fn(), persistCursor: jest.fn(), persistMatched, publish: jest.fn(), read: jest.fn(),
+    assertActive: jest.fn(),
+    enqueueAndMirror: persistMatched,
+    publishApplied: jest.fn(),
   };
   const manager = new TaskManager(app, repository as any);
-  const controller = new TrainingController(manager, app, {run: jest.fn()});
+  const controller = new TrainingController(manager, app, {
+    run: async () => {
+      throw new Error('Unexpected nested command');
+    },
+  });
   const context = {commandId: 5, generation: 2, command: 'matched-training-operation'};
   const runtime = {run: jest.fn(async (_name: string, execute: (ctx: any) => Promise<unknown>, _signal?: unknown, _kind?: unknown) => execute(context))};
   return {app, repository, manager, controller, context, runtime};
 }
 
 describe('MatchedOperationUseCase', () => {
-  it('commits one candidate and publishes the next directional cursor after persistence', async () => {
-    const persistMatched = jest.fn(async () => ({status: 'committed' as const}));
+  it('commits one candidate and publishes the next directional cursor before persistence', async () => {
+    const persistMatched = jest.fn();
     const state = setup(persistMatched);
     const useCase = new MatchedOperationUseCase(state.manager, state.controller, state.runtime as any);
     const result = await useCase.execute(intent);
 
     expect(result.status).toBe('committed');
-    expect(persistMatched).toHaveBeenCalledWith(expect.objectContaining({
-      item, result: expect.objectContaining({cntf: 1, correctf: 1, streakf: 1}), selectedTaskName: 'Practice', taskList: [
-        expect.objectContaining({indf: 1, itemUids: ['phrase-a', 'phrase-b']}),
-        expect.objectContaining({name: 'ErrorItems', itemUids: ['legacy-error']}),
-      ],
-    }), state.context);
+    expect(persistMatched).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedTaskName: 'Practice',
+        taskList: [
+          expect.objectContaining({
+            indf: 1,
+            itemUids: ['phrase-a', 'phrase-b'],
+          }),
+          expect.objectContaining({
+            name: 'ErrorItems',
+            itemUids: ['legacy-error'],
+          }),
+        ],
+      }),
+      state.context,
+      {
+        item,
+        result: expect.objectContaining({cntf: 1, correctf: 1, streakf: 1}),
+      },
+    );
     expect(state.app.getTaskSnapshot()).toMatchObject({phraseUid: 'phrase-b', taskList: [{indf: 1}, {name: 'ErrorItems', itemUids: ['legacy-error']} ]});
     expect(state.runtime.run).toHaveBeenCalledWith('matched-training-operation', expect.any(Function), undefined, 'application');
   });
 
-  it('keeps shared state unchanged after a rolled back transaction and rejects a stale phrase', async () => {
-    const persistMatched = jest.fn(async () => ({status: 'not-committed' as const, reason: new Error('rollback')}));
-    const failed = setup(persistMatched);
-    const before = failed.app.getTaskSnapshot();
-    const useCase = new MatchedOperationUseCase(failed.manager, failed.controller, failed.runtime as any);
-    expect(await useCase.execute(intent)).toMatchObject({status: 'not-committed'});
-    expect(failed.app.getTaskSnapshot()).toBe(before);
-
+  it('rejects a stale phrase before publication or enqueue', async () => {
+    const state = setup(jest.fn());
+    const before = state.app.getTaskSnapshot();
+    const useCase = new MatchedOperationUseCase(
+      state.manager,
+      state.controller,
+      state.runtime as any,
+    );
     expect(await useCase.execute({...intent, phraseUid: 'not-current'})).toMatchObject({status: 'not-committed', reason: 'matched-phrase-is-not-current'});
-    expect(persistMatched).toHaveBeenCalledTimes(1);
+    expect(state.app.getTaskSnapshot()).toBe(before);
+    expect(state.repository.enqueueAndMirror).not.toHaveBeenCalled();
   });
 
   it('uses the reverse cursor independently and rejects an out-of-range cursor without resetting it', async () => {
-    const persistMatched = jest.fn(async () => ({status: 'committed' as const}));
+    const persistMatched = jest.fn();
     const state = setup(persistMatched);
     state.app.publishTaskSnapshot({taskList: [{...task, indr: 1}], selectedTaskName: task.name,
       phraseUid: 'phrase-b', reverseMode: true, revision: 2, commandGeneration: 2});

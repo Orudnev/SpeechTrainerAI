@@ -1,6 +1,8 @@
 import {beforeEach, describe, expect, it, jest} from '@jest/globals';
 import {NativeModules} from 'react-native';
 import '../src/db/settings';
+import {PersistenceCoordinator} from '../src/application/PersistenceCoordinator';
+import type {TaskTrainingPersistencePayload} from '../src/application/TaskTrainingPersistencePayload';
 import {
   initSpeechDb,
   openSpeechDb,
@@ -74,6 +76,75 @@ describe('task training persistence writer', () => {
     if (!jest.isMockFunction(db.transaction)) {
       jest.spyOn(db, 'transaction');
     }
+  });
+
+  it.each(['COMMIT', 'ROLLBACK'])(
+    'isolates unrelated shared SQL until %s',
+    async terminal => {
+      const db = await openSpeechDb();
+      const other = 'UPDATE phrases SET cntf = 5 WHERE uid = ?';
+      let resume!: () => void;
+      const paused = new Promise<void>(resolve => {
+        NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+          ({executes}: {executes: Statement[]}, finish: Finish) => {
+            commands.push(...executes);
+            if (executes[0].sql.startsWith(insert)) {
+              resume = () =>
+                finish(
+                  terminal === 'COMMIT' ? executes.map(success) : [failure],
+                );
+              resolve();
+            } else {
+              finish(executes.map(success));
+            }
+          },
+        );
+      });
+      const saving = write(snapshot);
+      await paused;
+      const unrelated = db.executeSql(other, ['other']);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(commands.map(c => c.sql)).not.toContain(other);
+      resume();
+      await Promise.all([saving, unrelated]);
+      expect(commands.slice(-3).map(c => c.sql)).toEqual([
+        terminal,
+        'SELECT 1',
+        other,
+      ]);
+    },
+  );
+
+  it('starts the next payload only after the driver confirms COMMIT', async () => {
+    let resume!: () => void;
+    const paused = new Promise<void>(resolve => {
+      NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+        ({executes}: {executes: Statement[]}, finish: Finish) => {
+          commands.push(...executes);
+          if (executes[0].sql === 'COMMIT' && !resume) {
+            resume = () => finish([ok()]);
+            resolve();
+          } else {
+            finish(executes.map(success));
+          }
+        },
+      );
+    });
+    const attempt = jest.fn(write);
+    const persistence =
+      new PersistenceCoordinator<TaskTrainingPersistencePayload>({
+        write: attempt,
+      });
+    const first = persistence.enqueue(snapshot);
+    const second = persistence.enqueue(snapshot);
+    await paused;
+    expect(attempt).toHaveBeenCalledTimes(1);
+    resume();
+    await Promise.all([first.completion, second.completion]);
+    expect(attempt).toHaveBeenCalledTimes(2);
+    expect(
+      commands.filter(c => ['BEGIN', 'COMMIT'].includes(c.sql)).map(c => c.sql),
+    ).toEqual(['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
   });
 
   it('replaces and verifies settings in one transaction before acknowledging COMMIT', async () => {

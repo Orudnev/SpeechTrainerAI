@@ -1,6 +1,5 @@
 // @ts-nocheck
 import React from 'react';
-import {Text, View} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {AppContext} from '../src/application/AppReactContext';
 import {AppContextStore} from '../src/application/AppContext';
@@ -98,15 +97,14 @@ function makeTree(
         itemUids: directional ? [reverseMode ? 'reverse-only' : 'forward-only'] : projection.itemUids,
         reverseMode, baseRevision: store.getTaskSnapshot()?.revision ?? 1};
     }),
-    commitProjection: jest.fn(async (preparedProjection: any) => {
-      if (applyResult === 'unknown') return {status: 'unknown', error: new Error('unknown')};
-      if (applyResult === 'not-committed') return {status: 'not-committed', reason: 'rollback'};
+    enqueuePublished: jest.fn(),
+    prepareAppliedSnapshot: jest.fn((preparedProjection: any) => {
       const tasks = [{...mockInitialTask, plannedDayItemCount: 5, itemUids: [...preparedProjection.itemUids], indf: 0, indr: 0}];
       const candidateStore = new AppContextStore();
       const candidate = candidateStore.publishTaskSnapshot({taskList: tasks, selectedTaskName: 'Default Task', phraseUid: null,
         reverseMode: store.getTaskSnapshot()?.reverseMode ?? false,
         revision: (store.getTaskSnapshot()?.revision ?? 1) + 1, commandGeneration: (store.getTaskSnapshot()?.commandGeneration ?? 1) + 1});
-      return {status: 'committed', value: candidate.taskList[0], snapshot: candidate};
+      return candidate;
     }),
   } as any;
   const runtime = {run: async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 2, command: 'apply'}),
@@ -114,6 +112,11 @@ function makeTree(
   const trainingController = new TrainingController(manager, store, runtime);
   const useCase = new ApplyTaskUseCase(manager, store, trainingController, runtime);
   jest.spyOn(useCase, 'execute');
+  if (applyResult === 'unknown' || applyResult === 'not-committed') {
+    jest
+      .spyOn(useCase, 'execute')
+      .mockResolvedValue({status: 'failed', kind: applyResult});
+  }
   if (applyResult === 'cancelled') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'cancelled'});
   if (applyResult === 'stale') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'stale'});
   if (applyResult === 'error') jest.spyOn(useCase, 'execute').mockResolvedValue({status: 'failed', kind: 'error', error: new Error('storage unavailable')});
