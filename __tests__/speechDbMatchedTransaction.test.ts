@@ -317,7 +317,7 @@ describe('persistMatchedOperationTransaction', () => {
   // Older Node releases supported by this project lack the built-in SQLite engine.
   const sqlite: typeof import('node:sqlite') | undefined = require('process').getBuiltinModule?.('node:sqlite');
   const sqliteTest = sqlite ? it : it.skip;
-  sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON result', 'INSERT ON appSettings',
+  sqliteTest.each(['commit', 'UPDATE ON phrases', 'INSERT ON mssHistory', 'INSERT ON appSettings',
     'DELETE ON appSettings', 'missing insertId'])('SQLite in memory: %s', async scenario => {
     // react-native-sqlite-storage advances its transaction queue with setImmediate.
     // Ensure fake timers from neighbouring tests cannot stall that driver queue.
