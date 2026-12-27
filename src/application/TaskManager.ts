@@ -196,7 +196,7 @@ export class TaskManager {
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 
-  async commitMatchedOperation(input: {transition: MatchedCursorTransition; phraseUid: string; item: SpItem; result: import('../db/speechDb').SpItemResult}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
+  async commitMatchedOperation(input: {transition: MatchedCursorTransition; phraseUid: string; item: SpItem; result: import('../db/speechDb').SpItemResult; difficultyAfterAnswer: MatchedEffects['difficultyAfterAnswer']; mssHistory: MatchedEffects['mssHistory']}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.transition.expectedRevision) throw new Error('Matched task revision is stale');
     const matches = current.taskList.filter(task => task.name === input.transition.taskName);
@@ -217,7 +217,7 @@ export class TaskManager {
       current.selectedTaskName,
       context,
       input.transition.nextPhraseUid,
-      {item: input.item, result: input.result},
+      {item: input.item, result: input.result, difficultyAfterAnswer: input.difficultyAfterAnswer, mssHistory: input.mssHistory},
     );
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
