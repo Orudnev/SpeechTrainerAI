@@ -206,7 +206,13 @@ test.each(['rollback-outcome-unknown', 'callback-timeout'])('Matched %s shuts do
   await open();
   const publish = jest.fn();
   const saving = settings.runTaskTrainingCommand('matched', async () => {
-    await speech.persistMatchedOperationTransaction({uid: 'a', topic: 't', q: 'q', a: 'a'}, {}, {});
+    await speech.persistMatchedOperationTransaction(
+      {uid: 'a', topic: 't', q: 'q', a: 'a'},
+      {},
+      {},
+      {answeredAt: 1, direction: 'forward', difficulty: 4, mss: 5,
+        hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},
+    );
     publish();
   }).catch(error => error);
   await tick();
