@@ -319,7 +319,20 @@ describe('task training persistence writer', () => {
       // scenarios focus on the transaction writer and start from a known schema.
       db.exec(`
         CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
-        CREATE TABLE phrases (uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT, cntf INTEGER DEFAULT 0);
+        CREATE TABLE phrases (
+          uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT,
+          cntf INTEGER DEFAULT 0, cntr INTEGER DEFAULT 0,
+          df REAL DEFAULT 0, dr REAL DEFAULT 0,
+          dwf REAL DEFAULT 0, dwr REAL DEFAULT 0,
+          tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
+          correctf INTEGER DEFAULT 0, correctr INTEGER DEFAULT 0,
+          streakf INTEGER DEFAULT 0, streakr INTEGER DEFAULT 0,
+          intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
+        );
+        CREATE TABLE result (
+          uid TEXT, tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
+          mssf REAL DEFAULT 0, mssr REAL DEFAULT 0
+        );
         INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older');
         INSERT INTO phrases(uid, topic, q, a) VALUES ('p', 't', 'q', 'a');
       `);
