@@ -8,13 +8,13 @@ export async function writeTaskTrainingPersistencePayload(
   payload: TaskTrainingPersistencePayload,
 ): Promise<PersistenceAttemptOutcome> {
   try {
-    const settings = JSON.stringify(payload.settings);
     const db = await openSpeechDb();
-    if (payload.kind === 'settings-snapshot') {
-      return await runTrainingTransaction(db, settings, {kind: payload.kind});
-    }
     if (payload.kind === 'phrase-difficulty-update') {
       return await runTrainingTransaction(db, '', payload);
+    }
+    const settings = JSON.stringify(payload.settings);
+    if (payload.kind === 'settings-snapshot') {
+      return await runTrainingTransaction(db, settings, {kind: payload.kind});
     }
     const {phraseUid, statistics: s, mssHistory: h} = payload;
     return await runTrainingTransaction(db, settings, {
