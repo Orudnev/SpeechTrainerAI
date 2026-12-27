@@ -304,16 +304,38 @@ describe('task training persistence writer', () => {
         return {type: 'error', result: {message: String(error)}};
       }
     };
+    const bridgeTrace: string[] = [];
     NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
       ({executes}: {executes: Statement[]}, finish: Finish) => {
         commands.push(...executes);
+        bridgeTrace.push(`dispatch: ${executes.map(statement => statement.sql).join(' | ')}`);
         const responses = executes.map(respond);
         // Match the asynchronous callback contract of the native bridge.
-        setImmediate(() => finish(responses));
+        setImmediate(() => {
+          bridgeTrace.push(`finish: ${executes.map(statement => statement.sql).join(' | ')}`);
+          finish(responses);
+        });
       },
     );
     try {
-      await initSpeechDb();
+      let initState = 'pending';
+      const initialization = initSpeechDb().then(
+        () => { initState = 'resolved'; },
+        error => { initState = `rejected: ${String(error)}`; },
+      );
+      for (let tickIndex = 0; tickIndex < 5 && initState === 'pending'; tickIndex++) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      if (initState === 'pending') {
+        console.error('SQLite settings migration diagnostic', {
+          scenario,
+          initState,
+          nativeBatchCallCount: NativeModules.SQLite.backgroundExecuteSqlBatch.mock.calls.length,
+          commands,
+          bridgeTrace,
+        });
+      }
+      await initialization;
       commands.length = 0;
       db.exec(`INSERT INTO appSettings(rowid,settings) VALUES(4,'old'),(71,'older');
         INSERT INTO phrases(uid,topic,q,a) VALUES('p','t','q','a');`);
