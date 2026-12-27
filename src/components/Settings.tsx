@@ -32,6 +32,12 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const [asrModelType, setAsrModelType] = useState(getAppSettingValue('asrModelType'));
     const [openAiApiKeyDraft, setOpenAiApiKeyDraft] = useState(getAppSettingValue('openAiApiKey'));
     const [rowsCloudDataSourceDraft, setRowsCloudDataSourceDraft] = useState(getAppSettingValue('rowsCloudDataSource'));
+    const [automaticDifficultyAdjustmentEnabled, setAutomaticDifficultyAdjustmentEnabled] = useState(
+        getAppSettingValue('automaticDifficultyAdjustmentEnabled'),
+    );
+    const [minimumRepeatIntervalMinutesDraft, setMinimumRepeatIntervalMinutesDraft] = useState(
+        String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
+    );
     useEffect(() => {
         const taskState = app?.taskState;
         if (!taskState) {
@@ -52,6 +58,8 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
             await loadAppSettingsFromDb();
             setOpenAiApiKeyDraft(getAppSettingValue('openAiApiKey'));
             setRowsCloudDataSourceDraft(getAppSettingValue('rowsCloudDataSource'));
+            setAutomaticDifficultyAdjustmentEnabled(getAppSettingValue('automaticDifficultyAdjustmentEnabled'));
+            setMinimumRepeatIntervalMinutesDraft(String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000));
             setHasData(true);
             setSettingsVersion(prev => prev + 1);
         }
@@ -102,6 +110,46 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                 ]}
                             />
                         </View>
+                        {!onContinue && (
+                            <>
+                                <View style={styles.rowBetween}>
+                                    <Text style={styles.label}>Automatic Difficulty adjustment</Text>
+                                    <Switch
+                                        value={automaticDifficultyAdjustmentEnabled}
+                                        onValueChange={value => {
+                                            void setAppSettingValue('automaticDifficultyAdjustmentEnabled', value)
+                                                .then(() => setAutomaticDifficultyAdjustmentEnabled(value))
+                                                .catch(error => console.warn('Failed to update automatic Difficulty setting', error));
+                                        }}
+                                    />
+                                </View>
+                                <Text style={styles.sectionTitle}>Minimum repeat interval (minutes)</Text>
+                                <TextInput
+                                    mode="outlined"
+                                    value={minimumRepeatIntervalMinutesDraft}
+                                    keyboardType="numeric"
+                                    onChangeText={setMinimumRepeatIntervalMinutesDraft}
+                                    onBlur={() => {
+                                        const minutes = Number(minimumRepeatIntervalMinutesDraft);
+                                        if (!Number.isSafeInteger(minutes) || minutes <= 0 ||
+                                            !Number.isSafeInteger(minutes * 60_000)) {
+                                            setMinimumRepeatIntervalMinutesDraft(
+                                                String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
+                                            );
+                                            Alert.alert('Invalid interval', 'Enter a positive whole number of minutes.');
+                                            return;
+                                        }
+                                        void setAppSettingValue('minimumRepeatIntervalMs', minutes * 60_000)
+                                            .catch(error => {
+                                                console.warn('Failed to update minimum repeat interval', error);
+                                                setMinimumRepeatIntervalMinutesDraft(
+                                                    String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
+                                                );
+                                            });
+                                    }}
+                                />
+                            </>
+                        )}
                         {asrModelType === 'openai' && (
                             <>
                                 <Text style={[styles.sectionTitle, onContinue && styles.startupLabel]}>OpenAI API key</Text>
