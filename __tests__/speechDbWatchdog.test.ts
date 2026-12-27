@@ -177,26 +177,29 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   let started!: () => void;
   const reading = new Promise<void>(resolve => { started = resolve; });
   bridge.backgroundExecuteSqlBatch.mockImplementation(({executes}, finish) => {
-    if (executes[1].sql.includes('CREATE TABLE')) finish([ok, ok]);
-    else started();
+    if (executes[1].sql === 'PRAGMA user_version;') {
+      finish([ok, {type: 'success', result: {rows: [{user_version: 1}]}}]);
+    } else {
+      started();
+    }
   });
   await settings.runTaskTrainingCommand('unknown', () => ({status: 'unknown', error: new Error()}));
   const waiting = jest.fn();
   const queued = settings.runTaskTrainingCommand('blocked', waiting).catch(error => error);
   await reading;
   const calls = bridge.backgroundExecuteSqlBatch.mock.calls;
-  expect(calls).toHaveLength(4);
-  expect(calls[3][0].executes[1].sql).toContain('SELECT rowid, settings');
+  expect(calls).toHaveLength(2);
+  expect(calls[1][0].executes[1].sql).toContain('SELECT rowid, settings');
   await jest.advanceTimersByTimeAsync(deadline);
   const error = await queued;
   expect(error).toMatchObject({operation: 'executeSql'});
   expect(settings.getTaskTrainingReconciliationDiagnostics()).toMatchObject([{state: 'cancelled'}]);
-  calls[3][1]([ok, {type: 'success', result: {rows: [{rowid: 1}, {rowid: 2}]}}]);
+  calls[1][1]([ok, {type: 'success', result: {rows: [{rowid: 1}, {rowid: 2}]}}]);
   await tick();
   await expect(settings.retryTaskTrainingReconciliation()).rejects.toBe(error);
   expect(waiting).not.toHaveBeenCalled();
   expect(published).not.toHaveBeenCalled();
-  expect(calls).toHaveLength(4);
+  expect(calls).toHaveLength(2);
 });
 
 test.each(['rollback-outcome-unknown', 'callback-timeout'])('Matched %s shuts down the same runtime', async kind => {

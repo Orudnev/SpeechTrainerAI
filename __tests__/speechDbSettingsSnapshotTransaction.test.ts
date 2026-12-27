@@ -292,7 +292,7 @@ describe('task training persistence writer', () => {
     respond = ({sql, params}) => {
       try {
         const statement = db.prepare(sql);
-        if (sql.startsWith('SELECT')) {
+        if (sql.startsWith('SELECT') || sql === 'PRAGMA user_version;') {
           return ok({rows: statement.all(...params)});
         }
         const {changes, lastInsertRowid} = statement.run(...params);

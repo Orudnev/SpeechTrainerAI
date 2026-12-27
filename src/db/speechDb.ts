@@ -1,3 +1,4 @@
+import {migrateSpeechDb} from './speechDbMigrations';
 import SQLite, {SQLiteDatabase} from 'react-native-sqlite-storage';
 import {
   MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS,
@@ -47,6 +48,10 @@ export type SpItem = {
   topic: string;
   q: string;
   a: string;
+  dfcltF?: 1 | 2 | 3 | 4;
+  dfcltR?: 1 | 2 | 3 | 4;
+  mssF?: number | null;
+  mssR?: number | null;
   variants?: Tvariant[]; //"фонетические" синонимы
   cntf?: number; //количество показов в прямом режиме
   cntr?: number; //количество показов в обратном режиме
@@ -100,7 +105,7 @@ export class SqliteCallbackTimeoutError extends Error {
   readonly requiresFatalShutdown = true;
   readonly kind = 'callback-timeout';
 
-  constructor(readonly operation: 'openDatabase' | 'executeSql') {
+  constructor(readonly operation: 'openDatabase' | 'executeSql' | 'migration') {
     super(`SQLite ${operation} outcome unknown after ${MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS} ms`);
     this.name = 'SqliteCallbackTimeoutError';
   }
@@ -174,55 +179,22 @@ export function openSpeechDb(): Promise<SQLiteDatabase> {
   return openingDb;
 }
 
-/**
- * Init schema
- */
-export async function initSpeechDb() {
-  const db = await openSpeechDb();
+let initializing: Promise<void> | undefined;
 
-  await db.executeSql(`
-    CREATE TABLE IF NOT EXISTS phrases (
-      uid TEXT PRIMARY KEY,
-      topic TEXT NOT NULL,
-      q TEXT NOT NULL,
-      a TEXT NOT NULL,
-      variants TEXT DEFAULT NULL,
-      cntf INTEGER DEFAULT 0,
-      cntr INTEGER DEFAULT 0,
-      df REAL DEFAULT 0,
-      dr REAL DEFAULT 0,
-      dwf REAL DEFAULT 0,
-      dwr REAL DEFAULT 0,
-      tsf INTEGER DEFAULT 0,
-      tsr INTEGER DEFAULT 0,
-      correctf INTEGER DEFAULT 0,
-      correctr INTEGER DEFAULT 0,
-      streakf INTEGER DEFAULT 0,
-      streakr INTEGER DEFAULT 0,
-      intf INTEGER DEFAULT 0,
-      intr INTEGER DEFAULT 0
-    );
-  `);
-
-  await db.executeSql(`
-    CREATE TABLE IF NOT EXISTS appSettings (
-      settings TEXT DEFAULT NULL
-    );
-  `);
-
-  await db.executeSql(`
-    CREATE TABLE IF NOT EXISTS result (
-      uid TEXT,
-      tsf INTEGER DEFAULT 0,
-      tsr INTEGER DEFAULT 0,
-      mssf REAL DEFAULT 0,
-      mssr REAL DEFAULT 0
-    );
-  `);
-
-
+export function initSpeechDb(): Promise<void> {
+  if (!initializing) {
+    initializing = openSpeechDb()
+      .then(handle =>
+        watchSqlite('migration', () =>
+          migrateSpeechDb(handle, () => Boolean(runtime?.getFatalState())),
+        ),
+      )
+      .finally(() => {
+        initializing = undefined;
+      });
+  }
+  return initializing;
 }
-
 
 /**
  * Load all phrases
@@ -239,6 +211,10 @@ export async function loadAllPhrases(): Promise<SpItem[]> {
     const row = rows.item(i);
     items.push({
       ...row,
+      dfcltF: row.dfcltF ?? 4,
+      dfcltR: row.dfcltR ?? 4,
+      mssF: row.mssF ?? null,
+      mssR: row.mssR ?? null,
       variants: row.variants
         ? JSON.parse(row.variants)
         : [],
@@ -369,8 +345,8 @@ export async function syncPhrasesRows(rows: any[]) {
           row.dr ?? 0,
           row.dwf ?? 0,
           row.dwr ?? 0,
-          row.tsf ?? null,
-          row.tsr ?? null,
+          row.tsf ?? 0,
+          row.tsr ?? 0,
           row.correctf ?? 0,
           row.correctr ?? 0,
           row.streakf ?? 0,
@@ -400,8 +376,8 @@ export async function syncPhrasesRows(rows: any[]) {
         row.dr ?? 0,
         row.dwf ?? 0,
         row.dwr ?? 0,
-        row.tsf ?? null,
-        row.tsr ?? null,
+        row.tsf ?? 0,
+        row.tsr ?? 0,
       ]
     );
   }
@@ -428,9 +404,13 @@ export async function dropPhrasesTable() {
 }
 
 export async function reseedDb() {
-  await dropPhrasesTable();
   await initSpeechDb();
   const db = await openSpeechDb();
+  await db.executeSql('DELETE FROM phrases;');
+  await insertSeedPhrases(db);
+}
+
+async function insertSeedPhrases(db: SQLiteDatabase) {
   for (const item of dataRows.data) {
     await db.executeSql(
       `INSERT INTO phrases(uid, topic, q, a)
@@ -450,7 +430,7 @@ export async function seedSpeechDbIfEmpty() {
   if (count > 0) return;
 
   console.log("Seeding database...");
-  await reseedDb();
+  await insertSeedPhrases(db);
 }
 
 export async function executeSql(sql: string) {

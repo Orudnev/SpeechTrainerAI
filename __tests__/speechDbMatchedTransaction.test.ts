@@ -121,11 +121,6 @@ describe('persistMatchedOperationTransaction', () => {
     expect(batches).toHaveLength(0);
     NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
       ({executes}: Pick<Batch, 'executes'>, finish: Batch['finish']) => {
-        // initSpeechDb runs the three CREATE IF NOT EXISTS statements before Matched.
-        if (executes.some(s => s.sql.trimStart().startsWith('CREATE TABLE'))) {
-          finish(executes.map(() => ok()));
-          return;
-        }
         batches.push({executes, finish});
         if (executes[0].sql === 'BEGIN') signalStart();
       },
@@ -323,6 +318,9 @@ describe('persistMatchedOperationTransaction', () => {
         finish(executes.map(({sql, params}) => {
           commands.push(sql);
           try {
+            if (sql === 'PRAGMA user_version;') {
+              return ok({rows: db.prepare(sql).all()});
+            }
             const {changes, lastInsertRowid} = db.prepare(sql).run(...params);
             const insertId = sql.startsWith('INSERT') && !(scenario === 'missing insertId' && sql.startsWith(insert))
               ? Number(lastInsertRowid) : undefined;
@@ -335,6 +333,7 @@ describe('persistMatchedOperationTransaction', () => {
     );
     try {
       await initSpeechDb();
+      commands.length = 0;
       db.exec(`
         INSERT INTO phrases(uid, topic, q, a) VALUES ('phrase-a', 'topic', 'q', 'a');
         INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older candidate');
