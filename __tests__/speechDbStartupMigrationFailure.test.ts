@@ -1,15 +1,13 @@
 import React from 'react';
-import {DeviceEventEmitter} from 'react-native';
+import {DeviceEventEmitter, NativeModules} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {AppContextStore} from '../src/application/AppContext';
 import {PersistenceCoordinator} from '../src/application/PersistenceCoordinator';
 import {TaskManager} from '../src/application/TaskManager';
 import {TaskSnapshotRepository} from '../src/application/TaskSnapshotRepository';
 import {useStartup} from '../src/application/useStartup';
-import {
-  getAppSettingsSnapshot,
-  getTaskTrainingFatalState,
-} from '../src/db/settings';
+import * as SettingsApi from '../src/db/settings';
+const {getAppSettingsSnapshot, getTaskTrainingFatalState} = SettingsApi;
 import * as SpeechDb from '../src/db/speechDb';
 import {AsrService} from '../src/speech/asr/AsrService';
 import {TtsService} from '../src/speech/tts/TtsService';
@@ -93,6 +91,8 @@ describe('startup when SQLite schema migration fails', () => {
     const manager = new TaskManager(appContext, repository);
     const controller = {selectCurrentPhrase: jest.fn()};
     const settingsBefore = getAppSettingsSnapshot();
+    const loadTask = jest.spyOn(manager, 'load');
+    const enterFatal = jest.spyOn(SettingsApi, 'enterTaskTrainingFatalState');
     const loadPhrases = jest.spyOn(SpeechDb, 'loadAllPhrases');
     const initializeAsr = jest.spyOn(AsrService, 'initializeSelectedEngine');
     const waitForTts = jest.spyOn(TtsService, 'waitReady');
@@ -107,7 +107,11 @@ describe('startup when SQLite schema migration fails', () => {
     if (mockInjectedFailureCount !== 1) {
       throw new Error(`SQLite bridge diagnostic: ${JSON.stringify({
         sqlTrace: mockSqlTrace,
-        fatalReason: String(getTaskTrainingFatalState()?.reason),
+        fatalState: getTaskTrainingFatalState(),
+        enterFatalCalls: enterFatal.mock.calls,
+        taskManagerLoadCalls: loadTask.mock.calls.length,
+        sqliteOpenCalls: NativeModules.SQLite.open.mock.calls.length,
+        nativeBatchCalls: NativeModules.SQLite.backgroundExecuteSqlBatch.mock.calls.length,
         settingsSnapshotUnchanged: getAppSettingsSnapshot().every((item, index) =>
           JSON.stringify(item) === JSON.stringify(settingsBefore[index])),
       })}`);
