@@ -178,7 +178,7 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   const reading = new Promise<void>(resolve => { started = resolve; });
   bridge.backgroundExecuteSqlBatch.mockImplementation(({executes}, finish) => {
     if (executes[1].sql === 'PRAGMA user_version;') {
-      finish([ok, {type: 'success', result: {rows: [{user_version: 1}]}}]);
+      finish([ok, {type: 'success', result: {rows: [{user_version: 2}]}}]);
     } else {
       started();
     }
