@@ -34,67 +34,77 @@ export type TResultData = {
 }
 
 export async function getDataForBarDiagram(isReverse: boolean,currItem?: SpItem) {
-    const ts = isReverse ? "tsr" : "tsf";
-    const mss = isReverse ? "mssr" : "mssf";
+    const direction = isReverse ? 'reverse' : 'forward';
     const periodName = getAppSettingValue('groupingPeriod') as TDiagramPeriodName;
     const scopeName = getAppSettingValue('groupingScope');
     const period = getDiagramPeriodValue(periodName);
-    let sqlQuery = "";
+    let sqlQuery = '';
+    let params: (string | number)[] = [];
+
     if(scopeName === 'Phrase' && currItem){
         sqlQuery = `
-            SELECT 
+            SELECT
                 uid,
-                datetime(CAST((${ts} / ${period}) * ${period} AS INTEGER) / 1000, 'unixepoch', 'localtime') AS dateTime,
-                CAST((${ts} / ${period}) * ${period} AS INTEGER) AS ts,
-                AVG(${mss}) AS mss 
-            FROM result 
-            WHERE ${ts} > 0 
-            AND uid = '${currItem.uid}' 
-            AND ${ts} >= strftime('%s', 'now', 'localtime','start of day','utc') * 1000 
-            AND ${ts} < strftime('%s', 'now', 'localtime','start of day','utc','+1 day') * 1000  
-            GROUP BY (${ts} / ${period}) 
+                datetime(CAST((answeredAt / ${period}) * ${period} AS INTEGER) / 1000, 'unixepoch', 'localtime') AS dateTime,
+                CAST((answeredAt / ${period}) * ${period} AS INTEGER) AS ts,
+                AVG(mss) AS mss
+            FROM mssHistory
+            WHERE direction = ?
+              AND answeredAt > 0
+              AND uid = ?
+              AND answeredAt >= strftime('%s', 'now', 'localtime','start of day','utc') * 1000
+              AND answeredAt < strftime('%s', 'now', 'localtime','start of day','utc','+1 day') * 1000
+            GROUP BY (answeredAt / ${period})
             ORDER BY ts;
-            `;
+        `;
+        params = [direction, currItem.uid];
     } else if(scopeName === 'Current Topic' && currItem){
         sqlQuery = `
-            SELECT 
+            SELECT
                 a.uid,
-                datetime(CAST((a.${ts} / ${period}) * ${period} AS INTEGER) / 1000, 'unixepoch', 'localtime') AS dateTime,
-                CAST((a.${ts} / ${period}) * ${period} AS INTEGER) AS ts,
-                AVG(${mss}) AS mss,
+                datetime(CAST((a.answeredAt / ${period}) * ${period} AS INTEGER) / 1000, 'unixepoch', 'localtime') AS dateTime,
+                CAST((a.answeredAt / ${period}) * ${period} AS INTEGER) AS ts,
+                AVG(a.mss) AS mss,
                 b.topic
-            FROM result a
+            FROM mssHistory a
             INNER JOIN phrases b ON a.uid = b.uid
-            WHERE a.${ts} > 0 AND b.topic = '${currItem.topic}'
-            GROUP BY (a.${ts} / ${period}) 
+            WHERE a.direction = ?
+              AND a.answeredAt > 0
+              AND b.topic = ?
+            GROUP BY (a.answeredAt / ${period})
             ORDER BY ts;
-            `;
+        `;
+        params = [direction, currItem.topic];
     } else if(scopeName === 'All Selected'){
         sqlQuery = `
-            SELECT 
+            SELECT
                 uid,
-                datetime(CAST((${ts} / ${period}) * ${period} AS INTEGER) / 1000, 'unixepoch', 'localtime') AS dateTime,
-                CAST((${ts} / ${period}) * ${period} AS INTEGER) AS ts,
-                AVG(${mss}) AS mss
-            FROM result 
-            WHERE ${ts} > 0 
-            GROUP BY (${ts} / ${period}) 
+                datetime(CAST((answeredAt / ${period}) * ${period} AS INTEGER) / 1000, 'unixepoch', 'localtime') AS dateTime,
+                CAST((answeredAt / ${period}) * ${period} AS INTEGER) AS ts,
+                AVG(mss) AS mss
+            FROM mssHistory
+            WHERE direction = ?
+              AND answeredAt > 0
+            GROUP BY (answeredAt / ${period})
             ORDER BY ts;
-            `;
+        `;
+        params = [direction];
     }
+    if (!sqlQuery) return [];
+
     const db = await openSpeechDb();
-    const res = await db.executeSql(sqlQuery);
+    const res = await db.executeSql(sqlQuery, params);
     const rows = res[0].rows;
     const items: TBarChartDataItem[] = [];
 
     function getLabel(sday:string,shours:string,sminutes:string){
         if(periodName.includes('day')){
            return `${sday}`
-        } 
-        return `${shours}:${sminutes}`; 
+        }
+        return `${shours}:${sminutes}`;
     }
-    let currMonth = "";
-    let currDate = "";
+    let currMonth = '';
+    let currDate = '';
     for (let i = 0; i < rows.length; i++) {
         const row = rows.item(i);
         const resData:TResultData = {...row};
@@ -107,8 +117,8 @@ export async function getDataForBarDiagram(isReverse: boolean,currItem?: SpItem)
         const minutes = time.substring(3,5);
         if(periodName.includes('day')){
             if(month !== currMonth){
-                currMonth = month; 
-                items.push(`${year}-${month}`)
+                currMonth = month;
+                items.push(`${year}-${month}`);
             }
         } else {
             if(currDate !== date){
@@ -119,7 +129,7 @@ export async function getDataForBarDiagram(isReverse: boolean,currItem?: SpItem)
         const newItem:TBarChartItem = {
             bottomLabel:getLabel(day,hours,minutes),
             value:resData.mss
-        }
+        };
         items.push(newItem);
     }
     return items;
