@@ -13,6 +13,9 @@ export async function writeTaskTrainingPersistencePayload(
     if (payload.kind === 'settings-snapshot') {
       return await runTrainingTransaction(db, settings, {kind: payload.kind});
     }
+    if (payload.kind === 'phrase-difficulty-update') {
+      return await runTrainingTransaction(db, '', payload);
+    }
     const {phraseUid, statistics: s, mssHistory: h} = payload;
     return await runTrainingTransaction(db, settings, {
       kind: payload.kind,
