@@ -13,7 +13,7 @@ export async function writeTaskTrainingPersistencePayload(
     if (payload.kind === 'settings-snapshot') {
       return await runTrainingTransaction(db, settings, {kind: payload.kind});
     }
-    const {phraseUid, statistics: s, result: r} = payload;
+    const {phraseUid, statistics: s, mssHistory: h} = payload;
     return await runTrainingTransaction(db, settings, {
       kind: payload.kind,
       statistics: [
@@ -31,9 +31,22 @@ export async function writeTaskTrainingPersistencePayload(
         s.streakr,
         s.intf,
         s.intr,
+        s.dfcltF,
+        s.dfcltR,
+        s.mssF,
+        s.mssR,
         phraseUid,
       ],
-      history: [phraseUid, r.tsf, r.tsr, r.mssf, r.mssr],
+      history: [
+        phraseUid,
+        h.answeredAt,
+        h.direction,
+        h.difficulty,
+        h.mss,
+        h.hintedWordCount,
+        h.totalWordCount,
+        h.fullPhraseHint ? 1 : 0,
+      ],
     });
   } catch (error) {
     return {status: 'unknown', error};
