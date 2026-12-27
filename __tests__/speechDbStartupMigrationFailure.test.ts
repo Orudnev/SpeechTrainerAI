@@ -102,6 +102,9 @@ describe('startup when SQLite schema migration fails', () => {
 
     await act(async () => {
       tree = renderer.create(React.createElement(Probe, {manager, controller}));
+      // useStartup starts its initial command from a detached effect; allow the
+      // async command/open/migration chain to settle before asserting its outcome.
+      await new Promise<void>(resolve => setTimeout(resolve, 100));
     });
 
     if (mockInjectedFailureCount !== 1) {
