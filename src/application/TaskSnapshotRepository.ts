@@ -85,6 +85,21 @@ export class TaskSnapshotRepository {
     }
   }
 
+  enqueueDifficultyUpdate(
+    phraseUid: string,
+    direction: 'forward' | 'reverse',
+    difficulty: DifficultyLevel,
+    context: CommandContext,
+  ) {
+    assertActiveTaskTrainingCommandContext(context);
+    return this.persistence.enqueue({
+      kind: 'phrase-difficulty-update',
+      phraseUid,
+      direction,
+      difficulty,
+    });
+  }
+
   enqueueAndMirror(
     snapshot: SharedTaskSnapshot,
     context: CommandContext,
