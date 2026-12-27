@@ -12,6 +12,7 @@ export type {SqliteTransactionFatalKind} from './trainingTransaction';
 import { dataRows } from "../debug/testPhraseData";
 import type {TrainingCommandRuntime} from '../application/TrainingCommandQueue';
 import { getTaskMss } from "../tasks/taskScoring";
+import type {MssHistoryRecord} from '../tasks/mssAlgorithm';
 
 SQLite.enablePromise(true);
 
@@ -238,74 +239,54 @@ export async function saveVariantsToPhrase(
   );
 }
 
-/**
- * Save learning result into DB
- */
-export async function saveResult(
-  srcItem: SpItem,
-  result: SpItemResult
-) {
-  const uid = srcItem.uid;
-  const db = await openSpeechDb();
-
-  await db.executeSql(
-    `UPDATE phrases
-      SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
-      WHERE uid=?`,
-    [
-      result.cntf ?? 0,
-      result.cntr ?? 0,
-      result.df ?? 0,
-      result.dr ?? 0,
-      result.dwf ?? 0,
-      result.dwr ?? 0,
-      result.tsf ?? 0,
-      result.tsr ?? 0,
-      result.correctf ?? 0,
-      result.correctr ?? 0,
-      result.streakf ?? 0,
-      result.streakr ?? 0,
-      result.intf ?? 0,
-      result.intr ?? 0,
-      uid,
-    ]
-  );
-
-  const newResultRow = { ...srcItem, ...result };
-  await db.executeSql(
-    `INSERT INTO result(uid, tsf, tsr, mssf, mssr) VALUES (?, ?, ?, ?, ?);`,
-    [
-      uid,
-      newResultRow.tsf ?? 0,
-      newResultRow.tsr ?? 0,
-      MSS(newResultRow, false),
-      MSS(newResultRow, true),
-    ]
-  );
-  console.log(`saveResult() : ${newResultRow.a} \r\nmssf:${MSS(newResultRow, false)}, ${MSS(newResultRow, true)}`);
-}
-
 /** Writes every persistent effect of one matched operation in a single SQLite transaction. */
 export async function persistMatchedOperationTransaction(
   srcItem: SpItem,
   result: SpItemResult,
   settingsPayload: Record<string, unknown>,
+  mssHistory: MssHistoryRecord,
 ): Promise<{status: 'committed'} | {status: 'not-committed'; reason: unknown}> {
   const uid = srcItem.uid;
+  if (!uid || mssHistory.uid !== undefined && mssHistory.uid !== uid) {
+    throw new TypeError('MSS history identity does not match the phrase');
+  }
   const db = await openSpeechDb();
-  const newResultRow = {...srcItem, ...result};
-  // Prepare values before BEGIN. The driver logs exceptions in statement
-  // success callbacks without treating them as transaction failures.
   const settings = JSON.stringify(settingsPayload);
-  const history = [uid, newResultRow.tsf ?? 0, newResultRow.tsr ?? 0,
-    MSS(newResultRow, false), MSS(newResultRow, true)];
-  const statistics = [result.cntf ?? 0, result.cntr ?? 0, result.df ?? 0, result.dr ?? 0,
-    result.dwf ?? 0, result.dwr ?? 0, result.tsf ?? 0, result.tsr ?? 0,
-    result.correctf ?? 0, result.correctr ?? 0, result.streakf ?? 0,
-    result.streakr ?? 0, result.intf ?? 0, result.intr ?? 0, uid];
+  const isForward = mssHistory.direction === 'forward';
+  const statistics = [
+    result.cntf ?? 0,
+    result.cntr ?? 0,
+    result.df ?? 0,
+    result.dr ?? 0,
+    result.dwf ?? 0,
+    result.dwr ?? 0,
+    result.tsf ?? 0,
+    result.tsr ?? 0,
+    result.correctf ?? 0,
+    result.correctr ?? 0,
+    result.streakf ?? 0,
+    result.streakr ?? 0,
+    result.intf ?? 0,
+    result.intr ?? 0,
+    isForward ? mssHistory.difficulty : srcItem.dfcltF ?? 4,
+    isForward ? srcItem.dfcltR ?? 4 : mssHistory.difficulty,
+    isForward ? mssHistory.mss : srcItem.mssF ?? null,
+    isForward ? srcItem.mssR ?? null : mssHistory.mss,
+    uid,
+  ];
+  const history = [
+    uid,
+    mssHistory.answeredAt,
+    mssHistory.direction,
+    mssHistory.difficulty,
+    mssHistory.mss,
+    mssHistory.hintedWordCount,
+    mssHistory.totalWordCount,
+    mssHistory.fullPhraseHint ? 1 : 0,
+  ];
 
   return runTrainingTransaction(db, settings, {
-    kind: 'legacy-matched',
+    kind: 'matched-operation',
     statistics,
     history,
   });
