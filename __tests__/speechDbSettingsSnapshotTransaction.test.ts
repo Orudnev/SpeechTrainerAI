@@ -4,7 +4,6 @@ import '../src/db/settings';
 import {PersistenceCoordinator} from '../src/application/PersistenceCoordinator';
 import type {TaskTrainingPersistencePayload} from '../src/application/TaskTrainingPersistencePayload';
 import {
-  initSpeechDb,
   openSpeechDb,
   MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS,
 } from '../src/db/speechDb';
@@ -316,10 +315,15 @@ describe('task training persistence writer', () => {
       },
     );
     try {
-      await initSpeechDb();
+      // Migration behaviour is covered by speechDbMigrations.test.ts. These
+      // scenarios focus on the transaction writer and start from a known schema.
+      db.exec(`
+        CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
+        CREATE TABLE phrases (uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT, cntf INTEGER DEFAULT 0);
+        INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older');
+        INSERT INTO phrases(uid, topic, q, a) VALUES ('p', 't', 'q', 'a');
+      `);
       commands.length = 0;
-      db.exec(`INSERT INTO appSettings(rowid,settings) VALUES(4,'old'),(71,'older');
-        INSERT INTO phrases(uid,topic,q,a) VALUES('p','t','q','a');`);
       if (
         scenario === 'insert failure' ||
         scenario === 'delete failure' ||
