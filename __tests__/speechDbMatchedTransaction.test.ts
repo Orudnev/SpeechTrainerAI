@@ -1,7 +1,6 @@
 ﻿import {beforeEach, describe, expect, it, jest} from '@jest/globals';
 import {NativeModules} from 'react-native';
 import {
-  initSpeechDb,
   openSpeechDb,
   persistMatchedOperationTransaction,
   MATCHED_SQLITE_TRANSACTION_TIMEOUT_MS,
@@ -337,12 +336,29 @@ describe('persistMatchedOperationTransaction', () => {
       },
     );
     try {
-      await initSpeechDb();
-      commands.length = 0;
+      // Migration behaviour is covered by speechDbMigrations.test.ts. These
+      // scenarios focus on the transaction writer and therefore start from a
+      // known schema without running the migration driver again.
       db.exec(`
+        CREATE TABLE phrases (
+          uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT,
+          cntf INTEGER DEFAULT 0, cntr INTEGER DEFAULT 0,
+          df REAL DEFAULT 0, dr REAL DEFAULT 0,
+          dwf REAL DEFAULT 0, dwr REAL DEFAULT 0,
+          tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
+          correctf INTEGER DEFAULT 0, correctr INTEGER DEFAULT 0,
+          streakf INTEGER DEFAULT 0, streakr INTEGER DEFAULT 0,
+          intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
+        );
+        CREATE TABLE result (
+          uid TEXT, tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
+          mssf REAL DEFAULT 0, mssr REAL DEFAULT 0
+        );
+        CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
         INSERT INTO phrases(uid, topic, q, a) VALUES ('phrase-a', 'topic', 'q', 'a');
         INSERT INTO appSettings(rowid, settings) VALUES (4, 'old'), (71, 'older candidate');
       `);
+      commands.length = 0;
       if (scenario.includes(' ON ')) {
         db.exec(`CREATE TEMP TRIGGER fail_statement BEFORE ${scenario}
           BEGIN SELECT RAISE(ABORT, 'injected statement failure'); END;`);
