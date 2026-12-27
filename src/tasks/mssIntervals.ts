@@ -1,4 +1,4 @@
-import type {DifficultyLevel, MssHintSnapshot} from './mssAlgorithm';
+import type {DifficultyLevel} from './mssAlgorithm';
 
 export type MssIntervalRange = Readonly<{
   minMss: number;
@@ -58,26 +58,3 @@ export function calculateMssIntervalMs(input: Readonly<{
   return Math.max(intervalMs, minimumRepeatIntervalMs);
 }
 
-/** Creates the immutable answer metadata stored with one mssHistory row. */
-export function createMssHintSnapshot(input: Readonly<{
-  hintedWords: ReadonlySet<string>;
-  totalWordCount: number;
-  fullPhraseHint: boolean;
-}>): MssHintSnapshot {
-  const {hintedWords, totalWordCount, fullPhraseHint} = input;
-  if (!Number.isSafeInteger(totalWordCount) || totalWordCount <= 0) {
-    throw new RangeError('totalWordCount must be a positive safe integer');
-  }
-  if (hintedWords.size > totalWordCount) {
-    throw new RangeError('hintedWords cannot exceed the total number of word occurrences');
-  }
-  if (typeof fullPhraseHint !== 'boolean') {
-    throw new TypeError('fullPhraseHint must be a boolean');
-  }
-
-  return Object.freeze({
-    hintedWordCount: hintedWords.size,
-    totalWordCount,
-    fullPhraseHint,
-  });
-}
