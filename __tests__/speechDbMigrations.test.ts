@@ -255,7 +255,7 @@ describe('speech database schema migration', () => {
 
       await migrateSpeechDb(adapter, () => false);
       const firstRunSql = sqlLog.length;
-      const firstRunDdl = sqlLog.filter(sql => /^(CREATE|ALTER)\s/i.test(sql));
+      const firstRunDdl = sqlLog.filter(sql => /^(CREATE|ALTER)\s/i.test(sql.trimStart()));
       expect(adapter.transactionCount).toBe(1);
       expect(firstRunDdl.length).toBeGreaterThan(0);
 
@@ -263,7 +263,7 @@ describe('speech database schema migration', () => {
 
       expect(adapter.transactionCount).toBe(1);
       expect(sqlLog.slice(firstRunSql)).toEqual(['PRAGMA user_version;']);
-      expect(sqlLog.filter(sql => /^(CREATE|ALTER)\s/i.test(sql))).toHaveLength(
+      expect(sqlLog.filter(sql => /^(CREATE|ALTER)\s/i.test(sql.trimStart()))).toHaveLength(
         firstRunDdl.length,
       );
       expect(database.prepare('PRAGMA user_version;').all()[0])
