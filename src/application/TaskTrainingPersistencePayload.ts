@@ -1,4 +1,5 @@
-import type {MssHistoryRecord} from '../tasks/mssAlgorithm';
+import type {DifficultyLevel, MssHistoryRecord} from '../tasks/mssAlgorithm';
+export type {DifficultyLevel, MssHistoryRecord} from '../tasks/mssAlgorithm';
 
 type JsonValue =
   | null
@@ -8,8 +9,6 @@ type JsonValue =
   | readonly JsonValue[]
   | SettingsSnapshot;
 type SettingsSnapshot = {readonly [key: string]: JsonValue};
-
-export type DifficultyLevel = 1 | 2 | 3 | 4;
 
 type PhraseStatistics = Readonly<{
   cntf: number;
