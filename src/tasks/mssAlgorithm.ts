@@ -79,13 +79,13 @@ const FULL_PHRASE_HINT_FACTOR = 0.25;
 
 function assertDifficulty(value: number): asserts value is DifficultyLevel {
   if (!Number.isInteger(value) || value < 1 || value > 4) {
-    throw new RangeError(\`Difficulty must be an integer from 1 to 4; received \${value}\`);
+    throw new RangeError(`Difficulty must be an integer from 1 to 4; received ${value}`);
   }
 }
 
 function assertMss(value: number): void {
   if (!Number.isFinite(value) || value < 0 || value > 100) {
-    throw new RangeError(\`MSS must be a finite number from 0 to 100; received \${value}\`);
+    throw new RangeError(`MSS must be a finite number from 0 to 100; received ${value}`);
   }
 }
 
