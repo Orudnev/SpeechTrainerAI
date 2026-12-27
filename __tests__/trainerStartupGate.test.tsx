@@ -15,7 +15,6 @@ import {speakAndListen} from '../src/speech/flow/speechOrchestrator';
 
 jest.mock('../App', () => require('../src/application/AppReactContext'));
 jest.mock('../src/db/speechDb', () => ({registerSpeechDbRuntime: jest.fn()}));
-jest.mock('../src/db/settings', () => ({registerTaskRecoveryPublisher: jest.fn()}));
 jest.mock('../src/speech/sound/SoundEffectsService', () => ({SoundEffectsService: {play: async () => undefined}}));
 jest.mock('../src/speech/asr/AsrService', () => ({
   getAsrEngineId: jest.fn(() => 'android-en'),
@@ -32,7 +31,10 @@ jest.mock('../src/speech/flow/speechOrchestrator', () => ({
 jest.mock('../src/speech/tts/TtsCoordinator', () => ({TtsCoordinator: {
   stop: async () => undefined, speakAndWait: jest.fn(async () => undefined),
 }}));
-jest.mock('react-native-paper', () => ({FAB: 'Mic', Portal: () => null, Modal: 'Modal', Appbar: {Action: 'Action'}}));
+jest.mock('react-native-paper', () => ({
+  FAB: 'Mic', Portal: () => null, Modal: 'Modal', Appbar: {Action: 'Action'},
+  RadioButton: Object.assign(() => null, {Group: 'RadioButtonGroup'}),
+}));
 jest.mock('react-native-linear-gradient', () => 'Gradient');
 jest.mock('react-native-svg', () => 'Svg');
 jest.mock('../src/components/Toolbar', () => 'Toolbar');
@@ -81,9 +83,12 @@ it('checks live readiness before manual speech, cursor changes, automatic speech
   await act(async () => { skip(); await mic(); });
   expect(nextPhrase).toHaveBeenCalledTimes(1);
   expect(AsrService.startSession).toHaveBeenCalledTimes(1);
-  const matched = tree.root.findByProps({title: "Can't Remember"}).props.onPress;
+  const receive = jest.mocked(AsrService.subscribeResults).mock.calls[0][0];
   ready = false;
-  await act(async () => { matched(); skip(); });
+  await act(async () => {
+    receive({type: 'final', text: 'answer', engineId: 'android-en', sessionId: '1', sessionRole: 'training'});
+    skip();
+  });
   expect(execute).not.toHaveBeenCalled();
   expect(nextPhrase).toHaveBeenCalledTimes(1);
   act(() => tree.unmount());

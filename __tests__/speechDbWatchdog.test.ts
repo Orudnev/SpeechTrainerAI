@@ -174,24 +174,24 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   await open();
   const published = jest.fn();
   settings.registerTaskRecoveryPublisher(published);
-  let started!: () => void;
-  const reading = new Promise<void>(resolve => { started = resolve; });
-  bridge.backgroundExecuteSqlBatch.mockImplementation(({executes}, finish) => {
-    if (executes.length === 1 && executes[0].sql === 'PRAGMA user_version;') {
-      finish([{type: 'success', result: {rows: [{user_version: 2}]}}]);
-    } else if (executes.some(statement => statement.sql.includes('SELECT rowid, settings'))) {
-      started();
-    } else {
-      throw new Error(`Unexpected SQL during recovery test: ${executes.map(statement => statement.sql).join(' | ')}`);
-    }
+  const nextBatch = () => new Promise<void>(resolve => {
+    bridge.backgroundExecuteSqlBatch.mockImplementationOnce(() => resolve());
   });
+  const migration = nextBatch();
   await settings.runTaskTrainingCommand('unknown', () => ({status: 'unknown', error: new Error()}));
   const waiting = jest.fn();
   const queued = settings.runTaskTrainingCommand('blocked', waiting).catch(error => error);
-  await reading;
+  await migration;
   const calls = bridge.backgroundExecuteSqlBatch.mock.calls;
+  // The driver prefixes standalone executeSql batches with SELECT 1.
+  expect(calls[0][0].executes.map(s => s.sql)).toEqual(['SELECT 1', 'PRAGMA user_version;']);
+  const reading = nextBatch();
+  calls[0][1]([ok, {type: 'success', result: {rows: [{user_version: 2}]}}]);
+  await reading;
   expect(calls).toHaveLength(2);
-  expect(calls[1][0].executes[0].sql).toContain('SELECT rowid, settings');
+  expect(calls[1][0].executes.map(s => s.sql)).toEqual([
+    'SELECT 1', 'SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;',
+  ]);
   await jest.advanceTimersByTimeAsync(deadline);
   const error = await queued;
   expect(error).toMatchObject({operation: 'executeSql'});

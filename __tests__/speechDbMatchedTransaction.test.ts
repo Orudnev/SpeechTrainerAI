@@ -50,6 +50,7 @@ const update = 'UPDATE phrases';
 const history = 'INSERT INTO mssHistory';
 const insert = 'INSERT INTO appSettings';
 const cleanup = 'DELETE FROM appSettings WHERE rowid <> ?;';
+const verification = 'SELECT rowid, settings FROM appSettings LIMIT 2;';
 const effects = [update, history, insert, cleanup];
 const testMssHistory = {
   answeredAt: 10,
@@ -120,7 +121,7 @@ function finishEffects() {
   const settings = candidate.executes[0].params[0];
   candidate.finish([ok({rowsAffected: 1, insertId: 73})]);
   take(cleanup).finish([ok({rowsAffected: 0})]);
-  take('SELECT rowid, settings').finish([ok({rows: [{rowid: 73, settings}]})]);
+  take(verification).finish([ok({rows: [{rowid: 73, settings}]})]);
   return JSON.parse(String(settings));
 }
 
@@ -155,6 +156,9 @@ describe('persistMatchedOperationTransaction', () => {
     const deletion = take(cleanup);
     expect(deletion.executes[0]).toMatchObject({sql: cleanup, params: [73]});
     deletion.finish([ok({rowsAffected: 2})]);
+    const check = take(verification);
+    expect(batches).toHaveLength(0);
+    check.finish([ok({rows: [{rowid: 73, settings: candidate.executes[0].params[0]}]})]);
     const commit = take('COMMIT');
     await tick();
     expect(done).not.toHaveBeenCalled();
@@ -275,10 +279,7 @@ describe('persistMatchedOperationTransaction', () => {
     try {
       const saving = persistMatchedOperationTransaction(item, result, {taskList: []}, testMssHistory);
       await begin();
-      take(update).finish([ok({rowsAffected: 1})]);
-      take(history).finish([ok({rowsAffected: 1})]);
-      take(insert).finish([ok({rowsAffected: 1, insertId: 73})]);
-      take(cleanup).finish([ok({rowsAffected: 0})]);
+      finishEffects();
       const commit = take('COMMIT');
       const timeout = expect(saving).rejects.toMatchObject({
         name: 'SqliteTransactionFatalError',
@@ -331,7 +332,7 @@ describe('persistMatchedOperationTransaction', () => {
         const responses = executes.map(({sql, params}) => {
           commands.push(sql);
           try {
-            if (sql === 'PRAGMA user_version;') {
+            if (sql === 'PRAGMA user_version;' || sql === verification) {
               return ok({rows: db.prepare(sql).all()});
             }
             const {changes, lastInsertRowid} = db.prepare(sql).run(...params);

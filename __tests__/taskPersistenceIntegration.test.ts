@@ -132,6 +132,8 @@ it('publishes all six transitions before admission and releases FIFO while the f
       currentAnswer: 'a',
       listeningStartedAt: null,
       direction: 'reverse',
+      difficultyAtAnswer: 4,
+      hints: {hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},
       resetStreakOnError: false,
       asrIdentity: null,
     }),

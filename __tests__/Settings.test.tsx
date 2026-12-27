@@ -54,6 +54,7 @@ jest.mock('../src/db/settings', () => ({
 }));
 
 jest.mock('../src/db/speechDb', () => ({
+  registerSpeechDbRuntime: jest.fn(),
   initSpeechDb: jest.fn(async () => undefined),
 }));
 
@@ -87,7 +88,11 @@ describe('Settings text input drafts', () => {
     mockSetTrainingDirection.mockReset().mockResolvedValue({status: 'changed'});
     mockWrites.length = 0;
     mockResolveLoad = undefined;
+    const {getAppSettingValue} = jest.requireActual<typeof import('../src/db/settings')>('../src/db/settings');
     Object.assign(mockStore, {
+      mssIntervalTable: getAppSettingValue('mssIntervalTable'),
+      minimumRepeatIntervalMs: getAppSettingValue('minimumRepeatIntervalMs'),
+      automaticDifficultyAdjustmentEnabled: getAppSettingValue('automaticDifficultyAdjustmentEnabled'),
       asrModelType: 'openai',
       fullAccess: true,
       openAiApiKey: 'initial-api-key',
@@ -115,7 +120,20 @@ describe('Settings text input drafts', () => {
   }
 
   function inputs() {
-    return renderer.root.findAll(instance => (instance.type as unknown) === 'MockTextInput');
+    return renderer.root.findAll(instance =>
+      (instance.type as unknown) === 'MockTextInput' && instance.props.keyboardType !== 'numeric',
+    );
+  }
+
+  function findDirectionSwitches() {
+    const label = renderer.root.findAllByProps({children: 'reverseMode'})[0];
+    return label?.parent?.findAll(instance => (instance.type as unknown) === 'MockSwitch') ?? [];
+  }
+
+  function findDirectionSwitch() {
+    const switches = findDirectionSwitches();
+    expect(switches).toHaveLength(1);
+    return switches[0];
   }
 
   function inputByValue(value: string) {
@@ -202,7 +220,7 @@ describe('Settings text input drafts', () => {
 
     const apiKeyInput = inputByValue('loaded-api-key')!;
     act(() => apiKeyInput.props.onChangeText('local-draft'));
-    const reverseSwitch = renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch');
+    const reverseSwitch = findDirectionSwitch();
     await act(async () => {
       reverseSwitch.props.onValueChange(true);
       await Promise.resolve();
@@ -216,12 +234,12 @@ describe('Settings text input drafts', () => {
   test('switches direction through the use case and reflects only its confirmed setting', async () => {
     await renderAfterLoading();
     mockStore.reverseMode = true;
-    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
+    expect(findDirectionSwitch().props.value).toBe(false);
     mockSetTrainingDirection.mockImplementation(async (value: boolean) => {
       publishSnapshot(value);
       return {status: 'changed'};
     });
-    const directionSwitch = renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch');
+    const directionSwitch = findDirectionSwitch();
     expect(directionSwitch.props.value).toBe(false);
     await act(async () => {
       directionSwitch.props.onValueChange(true);
@@ -229,20 +247,20 @@ describe('Settings text input drafts', () => {
       await Promise.resolve();
     });
     expect(mockSetTrainingDirection).toHaveBeenCalledWith(true);
-    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(true);
+    expect(findDirectionSwitch().props.value).toBe(true);
   });
 
   test('keeps the confirmed direction visible when its persistence command fails', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     await renderAfterLoading();
     mockSetTrainingDirection.mockRejectedValueOnce(new Error('write failed'));
-    const directionSwitch = renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch');
+    const directionSwitch = findDirectionSwitch();
     await act(async () => {
       directionSwitch.props.onValueChange(true);
       await Promise.resolve();
     });
     expect(mockStore.reverseMode).toBe(false);
-    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
+    expect(findDirectionSwitch().props.value).toBe(false);
     expect(warn).toHaveBeenCalledWith('Failed to persist training direction', expect.any(Error));
     warn.mockRestore();
   });
@@ -256,27 +274,27 @@ describe('Settings text input drafts', () => {
       } as any}><Settings /></AppContext.Provider>);
     });
     await Promise.resolve();
-    expect(renderer.root.findAll(instance => (instance.type as unknown) === 'MockSwitch')).toHaveLength(0);
+    expect(findDirectionSwitches()).toHaveLength(0);
     await act(async () => {
       mockResolveLoad?.();
       await Promise.resolve();
     });
-    expect(renderer.root.findAll(instance => (instance.type as unknown) === 'MockSwitch')).toHaveLength(0);
+    expect(findDirectionSwitches()).toHaveLength(0);
     act(() => {
       emptyTaskState.publishTaskSnapshot({
         revision: 1, commandGeneration: 1, taskList: [], selectedTaskName: 'task', reverseMode: true,
       });
     });
-    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(true);
+    expect(findDirectionSwitch().props.value).toBe(true);
   });
 
   test('follows direction snapshots published by another component', async () => {
     await renderAfterLoading();
-    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(false);
+    expect(findDirectionSwitch().props.value).toBe(false);
     act(() => {
       publishSnapshot(true);
     });
-    expect(renderer.root.find(instance => (instance.type as unknown) === 'MockSwitch').props.value).toBe(true);
+    expect(findDirectionSwitch().props.value).toBe(true);
   });
 
   test('unsubscribes from task snapshots on unmount', async () => {

@@ -49,7 +49,7 @@ beforeEach(async () => {
   jest.clearAllMocks();
   commands = [];
   database = new sqlite!.DatabaseSync(':memory:');
-  database.exec(\`
+  database.exec(`
     CREATE TABLE phrases (
       uid TEXT PRIMARY KEY,
       dfcltF INTEGER NOT NULL DEFAULT 4,
@@ -76,7 +76,7 @@ beforeEach(async () => {
     CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
     INSERT INTO phrases(uid, dfcltF, dfcltR, mssF, mssR, cntf, cntr, tsf, tsr, intf, intr)
       VALUES ('phrase-a', 4, 3, 42.5, 21.5, 8, 6, 100, 200, 300, 400);
-  \`);
+  `);
 
   NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
     ({executes}: {executes: Statement[]}, finish: Finish) => {
@@ -114,8 +114,8 @@ afterEach(() => {
 
 describe('manual phrase Difficulty persistence', () => {
   sqliteTest.each([
-    ['forward', 'dfcltF', 4, 3],
-    ['reverse', 'dfcltR', 3, 2],
+    ['forward', 'dfcltF', 3, 3],
+    ['reverse', 'dfcltR', 4, 2],
   ] as const)(
     'updates only %s Difficulty',
     async (direction, column, expectedOther, newDifficulty) => {
@@ -149,7 +149,7 @@ describe('manual phrase Difficulty persistence', () => {
       expect(commands).toEqual([
         'BEGIN',
         'SELECT 1',
-        \`UPDATE phrases SET \${column}=? WHERE uid=?\`,
+        `UPDATE phrases SET ${column}=? WHERE uid=?`,
         'COMMIT',
       ]);
     },
