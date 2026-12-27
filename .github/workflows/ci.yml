@@ -43,6 +43,7 @@ jobs:
           __tests__/speechDbWatchdog.test.ts
           __tests__/speechDbSettingsSnapshotTransaction.test.ts
           __tests__/speechDbMigrations.test.ts
+          __tests__/speechDbStartupMigrationFailure.test.ts
 
   jest-suite:
     name: Complete Jest test suite
