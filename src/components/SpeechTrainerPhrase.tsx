@@ -231,13 +231,19 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       !canTrain() ||
       !rawItem ||
       manualDifficultyUpdateInFlightRef.current ||
-      difficulty === answerDifficulty
+      handlingMatchRef.current ||
+      difficulty === answerDifficultyRef.current
     ) return;
 
     const phraseUid = rawItem.uid;
     const direction = reverseMode ? 'reverse' : 'forward';
     manualDifficultyUpdateInFlightRef.current = true;
     setManualDifficultyUpdatePending(true);
+    let completeManualUpdate!: () => void;
+    const manualUpdateCompletion = new Promise<void>(resolve => {
+      completeManualUpdate = resolve;
+    });
+    manualDifficultyCompletionRef.current = manualUpdateCompletion;
     try {
       const result = await ctx.setPhraseDifficulty.execute({
         phraseUid,
@@ -256,6 +262,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         itemsRef.current = updated;
         return updated;
       });
+      answerDifficultyRef.current = difficulty;
       setAnswerDifficulty(difficulty);
     } catch (error) {
       console.warn('Failed to save manual phrase Difficulty', error);
@@ -263,16 +270,25 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     } finally {
       manualDifficultyUpdateInFlightRef.current = false;
       setManualDifficultyUpdatePending(false);
+      if (manualDifficultyCompletionRef.current === manualUpdateCompletion) {
+        manualDifficultyCompletionRef.current = null;
+      }
+      completeManualUpdate();
     }
   };
 
   const [answerDifficulty, setAnswerDifficulty] = useState<DifficultyLevel>(() =>
     (reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4,
   );
+  const answerDifficultyRef = useRef(answerDifficulty);
+  answerDifficultyRef.current = answerDifficulty;
   const manualDifficultyUpdateInFlightRef = useRef(false);
+  const manualDifficultyCompletionRef = useRef<Promise<void> | null>(null);
   const [manualDifficultyUpdatePending, setManualDifficultyUpdatePending] = useState(false);
   useEffect(() => {
-    setAnswerDifficulty((reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4);
+    const nextDifficulty = (reverseMode ? rawItem?.dfcltR : rawItem?.dfcltF) ?? 4;
+    answerDifficultyRef.current = nextDifficulty;
+    setAnswerDifficulty(nextDifficulty);
     mssHintTrackerRef.current.reset();
   }, [rawItem?.uid, reverseMode]);
   const currentQuestionRef = useRef(currentQuestion);
@@ -628,6 +644,10 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     const matchedDiag = currentDiag('confirmation');
 
     try {
+      const pendingDifficultyUpdate = manualDifficultyCompletionRef.current;
+      if (pendingDifficultyUpdate) await pendingDifficultyUpdate;
+      if (!isCurrentTrainerActivation()) return;
+      const difficultyForAnswer = answerDifficultyRef.current;
       setPhase('speaking');
       await AsrService.stopSession();
       if (!isCurrentTrainerActivation()) return;
@@ -641,7 +661,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         currentAnswer,
         listeningStartedAt,
         direction: reverseMode ? 'reverse' : 'forward',
-        difficultyAtAnswer: answerDifficulty,
+        difficultyAtAnswer: difficultyForAnswer,
         hints,
         resetStreakOnError,
         asrEvent: matchedEvent,
