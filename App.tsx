@@ -23,6 +23,7 @@ import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
 import {TrainingController} from './src/application/TrainingController';
 import {MatchedOperationUseCase} from './src/application/MatchedOperationUseCase';
 import {SetTrainingDirectionUseCase} from './src/application/SetTrainingDirectionUseCase';
+import {SetPhraseDifficultyUseCase} from './src/application/SetPhraseDifficultyUseCase';
 import {AppContext, TPages} from './src/application/AppReactContext';
 
 export {AppContext};
@@ -62,6 +63,10 @@ export default function App() {
   const trainingController = useMemo(() => new TrainingController(taskManager, taskState,
     {run: runTaskTrainingCommand}),
     [taskManager, taskState]);
+  const setPhraseDifficulty = useMemo(
+    () => new SetPhraseDifficultyUseCase(taskManager, {run: runTaskTrainingCommand}),
+    [taskManager],
+  );
   const setTrainingDirection = useMemo(
     () =>
       new SetTrainingDirectionUseCase(
@@ -171,7 +176,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, startupStatus: startup.status, isStartupReady: isReady }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, setPhraseDifficulty, startupStatus: startup.status, isStartupReady: isReady }}>
         <View
           style={{
             flex: 1,
