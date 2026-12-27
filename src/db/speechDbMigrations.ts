@@ -56,6 +56,31 @@ const migrations: readonly (readonly string[])[] = [
     );`,
     'CREATE INDEX mssHistory_uid_direction_time ON mssHistory(uid, direction, answeredAt);',
   ],
+  [
+    'DROP INDEX IF EXISTS mssHistory_uid_direction_time;',
+    'ALTER TABLE mssHistory RENAME TO mssHistory_v1;',
+    `CREATE TABLE mssHistory (
+      uid TEXT NOT NULL CHECK (length(trim(uid)) > 0),
+      answeredAt INTEGER NOT NULL CHECK (typeof(answeredAt) = 'integer' AND answeredAt >= 0),
+      direction TEXT NOT NULL CHECK (direction IN ('forward', 'reverse')),
+      difficulty INTEGER NOT NULL CHECK (difficulty IN (1,2,3,4)),
+      mss REAL NOT NULL CHECK (mss BETWEEN 0 AND 100),
+      hintedWordCount INTEGER NOT NULL CHECK (typeof(hintedWordCount) = 'integer' AND hintedWordCount BETWEEN 0 AND totalWordCount),
+      totalWordCount INTEGER NOT NULL CHECK (typeof(totalWordCount) = 'integer' AND totalWordCount > 0),
+      fullPhraseHint INTEGER NOT NULL CHECK (fullPhraseHint IN (0,1))
+    );`,
+    `INSERT INTO mssHistory(
+      uid, answeredAt, direction, difficulty, mss,
+      hintedWordCount, totalWordCount, fullPhraseHint
+    )
+    SELECT
+      uid, answeredAt, direction, difficulty, mss,
+      hintedWordCount, totalWordCount, fullPhraseHint
+    FROM mssHistory_v1;`,
+    'DROP TABLE mssHistory_v1;',
+    'CREATE INDEX mssHistory_uid_direction_time ON mssHistory(uid, direction, answeredAt);',
+    'DROP TABLE IF EXISTS result;',
+  ],
 ];
 
 const readVersion = 'PRAGMA user_version;';
