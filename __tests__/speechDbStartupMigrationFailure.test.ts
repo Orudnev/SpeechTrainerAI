@@ -101,7 +101,7 @@ describe('startup when SQLite schema migration fails', () => {
     expect(getTaskTrainingFatalState()).toBeNull();
 
     await act(async () => {
-      tree = renderer.create(<Probe manager={manager} controller={controller} />);
+      tree = renderer.create(React.createElement(Probe, {manager, controller}));
     });
 
     expect(mockInjectedFailureCount).toBe(1);
