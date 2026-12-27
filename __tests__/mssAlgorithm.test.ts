@@ -7,6 +7,7 @@ import {
   getInitialMss,
   getMaximumMss,
   type DifficultyLevel,
+  type MssHintSnapshot,
 } from '../src/tasks/mssAlgorithm';
 
 const noHints = {
@@ -18,7 +19,7 @@ const noHints = {
 function answer(
   difficultyAtAnswer: DifficultyLevel,
   previousMss: number | null = null,
-  hints = noHints,
+  hints: MssHintSnapshot = noHints,
   automaticDifficultyAdjustmentEnabled = false,
 ) {
   return calculateMssAnswer({
