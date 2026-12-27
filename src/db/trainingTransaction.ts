@@ -28,11 +28,11 @@ export class SqliteTransactionFatalError extends Error {
   }
 }
 
-type Bindings = (number | string)[];
+type Bindings = (number | string | null)[];
 type Effects =
   | {kind: 'settings-snapshot'}
   | {
-      kind: 'matched-operation' | 'legacy-matched';
+      kind: 'matched-operation';
       statistics: Bindings;
       history: Bindings;
     };
@@ -46,7 +46,6 @@ export function runTrainingTransaction(
   settings: string,
   effects: Effects,
 ): Promise<Outcome> {
-  const verify = effects.kind !== 'legacy-matched';
   let complete = false;
   // Driver 6.0.1 also routes exceptions from start() to the error callback.
   // Only abort()/finish() set finalized before dispatching ROLLBACK/COMMIT.
@@ -81,10 +80,6 @@ export function runTrainingTransaction(
       current => {
         if (settled) {
           return abort(current);
-        }
-        if (!verify) {
-          complete = true;
-          return;
         }
         current.executeSql(
           'SELECT rowid, settings FROM appSettings LIMIT 2;',
@@ -122,18 +117,22 @@ export function runTrainingTransaction(
     }
     tx.executeSql(
       `UPDATE phrases
-        SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
+        SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?,
+            dfcltF=?, dfcltR=?, mssF=?, mssR=?
         WHERE uid=?`,
       effects.statistics,
       (current, update) => {
-        if (settled || (verify && update?.rowsAffected !== 1)) {
+        if (settled || update?.rowsAffected !== 1) {
           return abort(current);
         }
         current.executeSql(
-          'INSERT INTO result(uid, tsf, tsr, mssf, mssr) VALUES (?, ?, ?, ?, ?);',
+          `INSERT INTO mssHistory(
+            uid, answeredAt, direction, difficulty, mss,
+            hintedWordCount, totalWordCount, fullPhraseHint
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
           effects.history,
           (next, history) => {
-            if (verify && history?.rowsAffected !== 1) {
+            if (history?.rowsAffected !== 1) {
               return abort(next);
             }
             insertSettings(next);
