@@ -58,6 +58,8 @@ export type AppSettingValueMap = {
   selectedTaskName: string;
   synonyms: string[][];
   mssIntervalTable: MssIntervalTable;
+  automaticDifficultyAdjustmentEnabled: boolean;
+  minimumRepeatIntervalMs: number;
 };
 
 export type TSettingName = keyof AppSettingValueMap;
@@ -131,6 +133,14 @@ const AppSettings: TsettingsItem[] = [
   {
     name: 'mssIntervalTable',
     defaultValue: defaultMssIntervalTable,
+  },
+  {
+    name: 'automaticDifficultyAdjustmentEnabled',
+    defaultValue: true,
+  },
+  {
+    name: 'minimumRepeatIntervalMs',
+    defaultValue: 120_000,
   },
 ];
 
@@ -286,6 +296,10 @@ function meetsSettingConstraints(name: TSettingName, value: unknown): boolean {
       return isMssIntervalTable(value);
     case 'asrModelType':
       return value === 'vosk' || value === 'openai' || value === 'android';
+    case 'automaticDifficultyAdjustmentEnabled':
+      return typeof value === 'boolean';
+    case 'minimumRepeatIntervalMs':
+      return Number.isSafeInteger(value) && (value as number) > 0;
     case 'groupingScope':
       return (
         typeof value === 'string' &&
