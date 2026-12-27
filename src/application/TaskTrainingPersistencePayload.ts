@@ -7,6 +7,8 @@ type JsonValue =
   | SettingsSnapshot;
 type SettingsSnapshot = {readonly [key: string]: JsonValue};
 
+export type DifficultyLevel = 1 | 2 | 3 | 4;
+
 type PhraseStatistics = Readonly<{
   cntf: number;
   cntr: number;
@@ -22,6 +24,20 @@ type PhraseStatistics = Readonly<{
   streakr: number;
   intf: number;
   intr: number;
+  dfcltF: DifficultyLevel;
+  dfcltR: DifficultyLevel;
+  mssF: number | null;
+  mssR: number | null;
+}>;
+
+export type MssHistoryRecord = Readonly<{
+  answeredAt: number;
+  direction: 'forward' | 'reverse';
+  difficulty: DifficultyLevel;
+  mss: number;
+  hintedWordCount: number;
+  totalWordCount: number;
+  fullPhraseHint: boolean;
 }>;
 
 /** Complete snapshots with finite numeric values, validated at coordinator admission. */
@@ -32,5 +48,5 @@ export type TaskTrainingPersistencePayload =
       settings: SettingsSnapshot;
       phraseUid: string;
       statistics: PhraseStatistics;
-      result: Readonly<{tsf: number; tsr: number; mssf: number; mssr: number}>;
+      mssHistory: MssHistoryRecord;
     }>;
