@@ -62,5 +62,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run MSS domain algorithm tests
+        run: npx jest --runInBand --ci __tests__/mssAlgorithm.test.ts
+
       - name: Run all Jest tests
         run: npm test -- --runInBand --ci
