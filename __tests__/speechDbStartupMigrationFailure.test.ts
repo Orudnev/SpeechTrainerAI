@@ -18,7 +18,7 @@ var mockInjectedFailureCount = 0;
 jest.mock('react-native', () => ({
   NativeModules: {
     SQLite: {
-      open: jest.fn((_options: unknown, success: () => void) => success()),
+      open: jest.fn((_options: unknown, success: () => void) => setTimeout(success, 0)),
       backgroundExecuteSqlBatch: jest.fn(
         (
           {executes}: {executes: Array<{sql: string}>},
