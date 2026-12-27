@@ -10,7 +10,7 @@ const legacyErrorTask = {name: 'ErrorItems', selectedTopics: ['ErrorItems'], pla
   maxFreshItemCount: 0, itemUids: ['legacy-error'], indf: 0, indr: 0};
 const item = {uid: 'phrase-a', topic: 'topic', q: 'question', a: 'answer'};
 const intent: MatchedIntent = {phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
-  direction: 'forward', resetStreakOnError: false,
+  direction: 'forward', difficultyAtAnswer: 4, hints: {hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false}, resetStreakOnError: false,
   asrIdentity: {engineId: 'android-en', sessionId: 'session-1', sessionRole: 'training'}};
 
 function setup(persistMatched: jest.Mock) {
@@ -57,7 +57,16 @@ describe('MatchedOperationUseCase', () => {
       state.context,
       {
         item,
-        result: expect.objectContaining({cntf: 1, correctf: 1, streakf: 1}),
+        result: expect.objectContaining({cntf: 1, correctf: 1, streakf: 1, intf: 0}),
+        difficultyAfterAnswer: 4,
+        mssHistory: expect.objectContaining({
+          direction: 'forward',
+          difficulty: 4,
+          mss: 10,
+          hintedWordCount: 0,
+          totalWordCount: 1,
+          fullPhraseHint: false,
+        }),
       },
     );
     expect(state.app.getTaskSnapshot()).toMatchObject({phraseUid: 'phrase-b', taskList: [{indf: 1}, {name: 'ErrorItems', itemUids: ['legacy-error']} ]});
@@ -99,10 +108,17 @@ describe('MatchedOperationUseCase', () => {
   });
 
   it('copies the actual compared ASR event identity into the matched intent', () => {
-    const captured = createMatchedIntent({phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10, direction: 'forward',
-      resetStreakOnError: false, asrEvent: {engineId: 'android-en', sessionId: 'session-1', sessionRole: 'training'}});
+    const captured = createMatchedIntent({phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
+      direction: 'forward', difficultyAtAnswer: 4,
+      hints: {hintedWordCount: 1, totalWordCount: 2, fullPhraseHint: false},
+      resetStreakOnError: false,
+      asrEvent: {engineId: 'android-en', sessionId: 'session-1', sessionRole: 'training'}});
     expect(captured.asrIdentity).toEqual({engineId: 'android-en', sessionId: 'session-1', sessionRole: 'training'});
-    expect(createMatchedIntent({phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10, direction: 'forward',
+    expect(Object.isFrozen(captured.hints)).toBe(true);
+    expect(captured.hints).toEqual({hintedWordCount: 1, totalWordCount: 2, fullPhraseHint: false});
+    expect(createMatchedIntent({phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
+      direction: 'forward', difficultyAtAnswer: 4,
+      hints: {hintedWordCount: 0, totalWordCount: 2, fullPhraseHint: false},
       resetStreakOnError: true, asrEvent: null}).asrIdentity).toBeNull();
   });
 });
