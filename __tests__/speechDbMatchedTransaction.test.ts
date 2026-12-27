@@ -47,10 +47,19 @@ const batches: Batch[] = [];
 let started: Promise<void>;
 let signalStart: () => void;
 const update = 'UPDATE phrases';
-const history = 'INSERT INTO result';
+const history = 'INSERT INTO mssHistory';
 const insert = 'INSERT INTO appSettings';
 const cleanup = 'DELETE FROM appSettings WHERE rowid <> ?;';
 const effects = [update, history, insert, cleanup];
+const testMssHistory = {
+  answeredAt: 10,
+  direction: 'forward' as const,
+  difficulty: 4 as const,
+  mss: 10,
+  hintedWordCount: 0,
+  totalWordCount: 1,
+  fullPhraseHint: false,
+};
 const item = {uid: 'phrase-a', topic: 'topic', q: 'question', a: 'answer'};
 const result = {cntf: 1, cntr: 0, df: 10, dr: 0, dwf: 10, dwr: 0, tsf: 10, tsr: 0,
   correctf: 1, correctr: 0, streakf: 1, streakr: 0, intf: 60000, intr: 0};
@@ -131,7 +140,7 @@ describe('persistMatchedOperationTransaction', () => {
   it('writes phrase stats, history, and settings through one SQLite transaction', async () => {
     const db = await openSpeechDb();
     const done = jest.fn();
-    const saving = persistMatchedOperationTransaction(item, result, {taskList: [{name: 'Practice', indf: 1}]});
+    const saving = persistMatchedOperationTransaction(item, result, {taskList: [{name: 'Practice', indf: 1}]}, testMssHistory);
     void saving.then(done);
     await begin();
     expect(db.transaction).toHaveBeenCalledTimes(1);
@@ -187,7 +196,7 @@ describe('persistMatchedOperationTransaction', () => {
 
   it.each([{rowsAffected: 1}, {insertId: 0, rowsAffected: 1}, {insertId: 73, rowsAffected: 0},
     {insertId: Number.MAX_SAFE_INTEGER + 1, rowsAffected: 1}])('rejects invalid candidate metadata %j without DELETE', async metadata => {
-    const saving = persistMatchedOperationTransaction(item, result, {});
+    const saving = persistMatchedOperationTransaction(item, result, {}, testMssHistory);
     await begin();
     take(update).finish([ok({rowsAffected: 1})]);
     take(history).finish([ok({rowsAffected: 1})]);
@@ -198,7 +207,7 @@ describe('persistMatchedOperationTransaction', () => {
   });
 
   it('does not send writes in the failed BEGIN batch', async () => {
-    const saving = persistMatchedOperationTransaction(item, result, {});
+    const saving = persistMatchedOperationTransaction(item, result, {}, testMssHistory);
     await started;
     take('BEGIN', 'SELECT 1').finish([failure, ok()]);
     take('ROLLBACK').finish([ok()]);
@@ -228,7 +237,7 @@ describe('persistMatchedOperationTransaction', () => {
   });
 
   it('enters fatal shutdown when ROLLBACK fails after a statement error', async () => {
-    const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+    const saving = persistMatchedOperationTransaction(item, result, {taskList: []}, testMssHistory);
     await begin();
     take(update).finish([failure]);
     take('ROLLBACK').finish([{type: 'error', result: {message: 'rollback I/O error'}}]);
@@ -244,7 +253,7 @@ describe('persistMatchedOperationTransaction', () => {
     const db = await openSpeechDb();
     const transaction = jest.spyOn(db, 'transaction').mockImplementation(() => undefined as any);
     try {
-      const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+      const saving = persistMatchedOperationTransaction(item, result, {taskList: []}, testMssHistory);
       await tick();
       expect(transaction).toHaveBeenCalledTimes(1);
       const timeout = expect(saving).rejects.toMatchObject({
@@ -262,7 +271,7 @@ describe('persistMatchedOperationTransaction', () => {
   it('fails closed when the COMMIT callback is missing, even if it arrives late as success', async () => {
     jest.useFakeTimers({doNotFake: ['setImmediate']});
     try {
-      const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+      const saving = persistMatchedOperationTransaction(item, result, {taskList: []}, testMssHistory);
       await begin();
       take(update).finish([ok({rowsAffected: 1})]);
       take(history).finish([ok({rowsAffected: 1})]);
@@ -288,7 +297,7 @@ describe('persistMatchedOperationTransaction', () => {
   it('times out a missing native callback and aborts a late callback before it can enqueue writes', async () => {
     jest.useFakeTimers({doNotFake: ['setImmediate']});
     try {
-      const saving = persistMatchedOperationTransaction(item, result, {taskList: []});
+      const saving = persistMatchedOperationTransaction(item, result, {taskList: []}, testMssHistory);
       await started;
       const timeout = expect(saving).rejects.toMatchObject({
         name: 'SqliteTransactionFatalError',
@@ -343,6 +352,8 @@ describe('persistMatchedOperationTransaction', () => {
         CREATE TABLE phrases (
           uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT,
           cntf INTEGER DEFAULT 0, cntr INTEGER DEFAULT 0,
+          dfcltF INTEGER NOT NULL DEFAULT 4, dfcltR INTEGER NOT NULL DEFAULT 4,
+          mssF REAL NULL, mssR REAL NULL,
           df REAL DEFAULT 0, dr REAL DEFAULT 0,
           dwf REAL DEFAULT 0, dwr REAL DEFAULT 0,
           tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
@@ -350,9 +361,15 @@ describe('persistMatchedOperationTransaction', () => {
           streakf INTEGER DEFAULT 0, streakr INTEGER DEFAULT 0,
           intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
         );
-        CREATE TABLE result (
-          uid TEXT, tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
-          mssf REAL DEFAULT 0, mssr REAL DEFAULT 0
+        CREATE TABLE mssHistory (
+          uid TEXT NOT NULL,
+          answeredAt INTEGER NOT NULL,
+          direction TEXT NOT NULL,
+          difficulty INTEGER NOT NULL,
+          mss REAL NOT NULL,
+          hintedWordCount INTEGER NOT NULL,
+          totalWordCount INTEGER NOT NULL,
+          fullPhraseHint INTEGER NOT NULL
         );
         CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
         INSERT INTO phrases(uid, topic, q, a) VALUES ('phrase-a', 'topic', 'q', 'a');
@@ -366,13 +383,13 @@ describe('persistMatchedOperationTransaction', () => {
       const rows = () => db.prepare('SELECT rowid, settings FROM appSettings ORDER BY rowid').all();
       const before = rows();
       const payload = {taskList: [{name: 'Practice', indf: 1}]};
-      const outcome = await persistMatchedOperationTransaction(item, result, payload);
+      const outcome = await persistMatchedOperationTransaction(item, result, payload, testMssHistory);
       const committed = scenario === 'commit';
       expect(outcome.status).toBe(committed ? 'committed' : 'not-committed');
       expect(commands.filter(sql => sql === 'BEGIN')).toHaveLength(1);
       expect(commands[commands.length - 1]).toBe(committed ? 'COMMIT' : 'ROLLBACK');
       expect(db.prepare('SELECT cntf FROM phrases').get()).toEqual({cntf: committed ? 1 : 0});
-      expect(db.prepare('SELECT uid FROM result').all()).toEqual(committed ? [{uid: item.uid}] : []);
+      expect(db.prepare('SELECT uid, answeredAt, direction, difficulty, mss, hintedWordCount, totalWordCount, fullPhraseHint FROM mssHistory').all()).toEqual(committed ? [{uid: item.uid, ...testMssHistory, fullPhraseHint: 0}] : []);
       expect(rows()).toEqual(committed ? [{rowid: 72, settings: JSON.stringify(payload)}] : before);
     } finally {
       db.close();
