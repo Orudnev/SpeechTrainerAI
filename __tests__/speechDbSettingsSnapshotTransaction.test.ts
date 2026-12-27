@@ -288,6 +288,9 @@ describe('task training persistence writer', () => {
     'matched rollback',
     'missing phrase',
   ])('SQLite in memory: %s', async scenario => {
+    // react-native-sqlite-storage advances its transaction queue with setImmediate.
+    // Ensure fake timers from neighbouring tests cannot stall that driver queue.
+    jest.useRealTimers();
     const db = new sqlite!.DatabaseSync(':memory:');
     respond = ({sql, params}) => {
       try {
@@ -304,38 +307,16 @@ describe('task training persistence writer', () => {
         return {type: 'error', result: {message: String(error)}};
       }
     };
-    const bridgeTrace: string[] = [];
     NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
       ({executes}: {executes: Statement[]}, finish: Finish) => {
         commands.push(...executes);
-        bridgeTrace.push(`dispatch: ${executes.map(statement => statement.sql).join(' | ')}`);
         const responses = executes.map(respond);
         // Match the asynchronous callback contract of the native bridge.
-        setImmediate(() => {
-          bridgeTrace.push(`finish: ${executes.map(statement => statement.sql).join(' | ')}`);
-          finish(responses);
-        });
+        setImmediate(() => finish(responses));
       },
     );
     try {
-      let initState = 'pending';
-      const initialization = initSpeechDb().then(
-        () => { initState = 'resolved'; },
-        error => { initState = `rejected: ${String(error)}`; },
-      );
-      for (let tickIndex = 0; tickIndex < 5 && initState === 'pending'; tickIndex++) {
-        await new Promise<void>(resolve => setImmediate(resolve));
-      }
-      if (initState === 'pending') {
-        console.error('SQLite settings migration diagnostic', {
-          scenario,
-          initState,
-          nativeBatchCallCount: NativeModules.SQLite.backgroundExecuteSqlBatch.mock.calls.length,
-          commands,
-          bridgeTrace,
-        });
-      }
-      await initialization;
+      await initSpeechDb();
       commands.length = 0;
       db.exec(`INSERT INTO appSettings(rowid,settings) VALUES(4,'old'),(71,'older');
         INSERT INTO phrases(uid,topic,q,a) VALUES('p','t','q','a');`);
