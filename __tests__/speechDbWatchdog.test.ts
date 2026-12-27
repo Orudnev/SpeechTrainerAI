@@ -177,10 +177,12 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   let started!: () => void;
   const reading = new Promise<void>(resolve => { started = resolve; });
   bridge.backgroundExecuteSqlBatch.mockImplementation(({executes}, finish) => {
-    if (executes[1].sql === 'PRAGMA user_version;') {
-      finish([ok, {type: 'success', result: {rows: [{user_version: 2}]}}]);
-    } else {
+    if (executes.length === 1 && executes[0].sql === 'PRAGMA user_version;') {
+      finish([{type: 'success', result: {rows: [{user_version: 2}]}}]);
+    } else if (executes.some(statement => statement.sql.includes('SELECT rowid, settings'))) {
       started();
+    } else {
+      throw new Error(`Unexpected SQL during recovery test: ${executes.map(statement => statement.sql).join(' | ')}`);
     }
   });
   await settings.runTaskTrainingCommand('unknown', () => ({status: 'unknown', error: new Error()}));
@@ -189,7 +191,7 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   await reading;
   const calls = bridge.backgroundExecuteSqlBatch.mock.calls;
   expect(calls).toHaveLength(2);
-  expect(calls[1][0].executes[1].sql).toContain('SELECT rowid, settings');
+  expect(calls[1][0].executes[0].sql).toContain('SELECT rowid, settings');
   await jest.advanceTimersByTimeAsync(deadline);
   const error = await queued;
   expect(error).toMatchObject({operation: 'executeSql'});
