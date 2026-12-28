@@ -16,11 +16,11 @@ This contract preserves the existing persisted task/settings representation unle
 
 AppContext is the single in-memory storage location and consistent read view for state shared across application components. It publishes each coordinated runtime transition atomically so observers see one consistent current state.
 
-Shared task/training state includes the task list and task projections, selected task, per-direction cursors, current training direction, and current phrase identity (`phraseUid`). A task snapshot or subscription is a read/notification contract over this shared state; it must not become a second authoritative task store.
+Shared task/training state includes the task list and task projections, selected task, per-direction cursors, current training direction, current phrase identity (`phraseUid`), and the immutable `PhraseSchedulingSnapshot` defined in ADR §13. The scheduling projection contains `uid`, `topic`, `dfcltF/R`, nullable `mssF/R`, `tsf/tsr`, and `intf/intr` for all phrases; it does not contain phrase content or legacy statistics. A task snapshot or subscription is a read/notification contract over this shared state; it must not become a second authoritative task store.
 
 AppContext is not a business service. It does not build tasks, persist data, choose navigation, coordinate commands, or manage speech lifecycle. No specific publication method name or additional per-field access-control mechanism is required.
 
-Other settings belong in shared state only where the application has a multi-consumer requirement. Component-local presentation state, editor drafts, phrase rows, comparison buffers, and speech readiness do not become shared task state merely because they participate in rendering or training.
+Other settings belong in shared state only where the application has a multi-consumer requirement. Component-local presentation state, editor drafts, phrase content rows, comparison buffers, and speech readiness do not become shared task state merely because they participate in rendering or training. The scheduling projection is the explicit phrase-data exception: task composition and training selection must not use stale local `SpItem` copies for scheduling fields.
 
 ### 2.2 TaskManager
 
@@ -200,15 +200,15 @@ An active speech operation is cancelled when direction changes. After AppContext
 
 For an ASR-originated matched intent, preserve the identity from the actual event (`engineId + sessionId + sessionRole`) and capture the compared `phraseUid` immediately before comparison. Pass that captured UID and same event identity into the application operation; do not reread the active UID after comparison. No separate native event ID is required. This is contextual intent information, not a durable idempotency key (ADR §8.1).
 
-A matched operation publishes its complete resulting runtime state (including the cursor/phrase transition) atomically to AppContext before its persistence transaction is attempted. It then enqueues one immutable payload containing exactly these persistent effects:
+A matched operation publishes its complete resulting runtime state (including the updated phrase scheduling record, cursor, and selected next `phraseUid` or `null`) atomically to AppContext before its persistence transaction is attempted. It then enqueues one immutable payload containing exactly these persistent effects:
 
-1. Phrase statistics update.
-2. Result/history record.
-3. Task cursor transition.
+1. Current phrase scheduling-state update (only the applicable Difficulty/MSS/timestamp/interval fields).
+2. One immutable `mssHistory` record for the completed answer.
+3. The corresponding task cursor/state transition.
 
-These effects are committed together in one SQLite transaction. ErrorItems is excluded from the transaction and target matched flow. The `Can't Remember` matched path must not update it. A matched operation must not call a standalone cursor persistence operation as a separate write.
+These effects are committed together in one SQLite transaction. The transaction does not update the removed legacy statistics columns or old `result` table. ErrorItems is excluded from the transaction and target matched flow. The `Can't Remember` matched path must not update it. A matched operation must not call a standalone cursor persistence operation as a separate write.
 
-If the transaction is confirmed `not-committed`, AppContext remains on the already-published runtime state and PersistenceCoordinator may retry the same immutable payload. If the transaction outcome is `unknown`, enter fatal state immediately and do not retry: the transaction may already have inserted the result/history row, and repeating it could create a duplicate. In either case, never rerun comparison, matched business logic, state publication, or speech effects. Exhausting retries for confirmed non-commits also invokes fatal shutdown. Do not add a receipt table, `matched_operation`, `operationId`, receipt/historical lookup, identity uniqueness constraints, or another matched-event deduplication mechanism. Do not alter the accepted repeated-token comparison behavior to add deduplication (ADR §§8.3–8.4 and §8.6).
+If the transaction is confirmed `not-committed`, AppContext remains on the already-published runtime state and PersistenceCoordinator may retry the same immutable payload. If the transaction outcome is `unknown`, enter fatal state immediately and do not retry: the transaction may already have inserted the `mssHistory` row, and repeating it could create a duplicate. In either case, never rerun comparison, matched business logic, state publication, or speech effects. Exhausting retries for confirmed non-commits also invokes fatal shutdown. Do not add a receipt table, `matched_operation`, `operationId`, receipt/historical lookup, identity uniqueness constraints, or another matched-event deduplication mechanism. Do not alter the accepted repeated-token comparison behavior to add deduplication (ADR §§8.3–8.4 and §8.6).
 
 Once an accepted matched intent is executing, navigating to TaskEditor does not cancel its persistence obligation. After leaving the trainer, suppress trainer-only continuation effects, but do not undo the already-published runtime state or discard its immutable payload. A stale TaskEditor draft must not silently overwrite a newer published revision (ADR §8.6).
 
@@ -220,7 +220,7 @@ Remaining legacy ErrorItems code may be removed in a separate cleanup. Its tempo
 
 ## 9. Persistence, external replacement, and reconciliation
 
-TaskManager owns task-specific business operations and prepares the task-state changes that are published to AppContext. PersistenceCoordinator owns their asynchronous durable writes through the existing persistence/storage boundary and persisted format. Phrase/result persistence remains part of the matched transaction payload under §7. This contract introduces no schema or storage-format migration.
+TaskManager owns task-specific business operations and prepares the task-state changes that are published to AppContext. PersistenceCoordinator owns their asynchronous durable writes through the existing persistence/storage boundary and persisted format. Phrase/result persistence remains part of the matched transaction payload under §7. This contract defines the target `phrases` schema and the v2→v3 table-rebuild migration in ADR §13 and Stage 05.3.1. The actual SQLite migration remains a separately bounded implementation step; no unrelated schema or Cloud Sync protocol migration is implied.
 
 External task-state replacement, including cloud restore, must enter the same shared business-command queue, calculate a candidate using the applicable product policy, publish its normalized runtime snapshot to AppContext, and enqueue its immutable persistence payload. TaskManager does not perform network calls. The exact cloud replacement behavior for selected task, cursors, and active phrase remains an open policy question; Stage 04 does not change those Stage 03 product semantics or authorize a new merge/version protocol.
 
@@ -235,14 +235,14 @@ This contract defines the destination, not a statement that every requirement is
 Conformance requires that:
 
 - AppContext remains the one current runtime task/training state store; its published snapshot is distinct from durable-save status.
-- TaskManager owns task identity, revision, task operations and cursor semantics; TrainingController owns training navigation/lifecycle; PersistenceCoordinator owns asynchronous durable-write FIFO/retries. None retains a duplicate authoritative task/training state.
+- TaskManager owns task identity, task revision, task operations and cursor semantics; AppContext carries both the task state and the separately versioned `PhraseSchedulingSnapshot`; TrainingController owns training navigation/lifecycle; PersistenceCoordinator owns asynchronous durable-write FIFO/retries. None retains a duplicate authoritative task/training state.
 - TaskEditor drafts remain local and confirmed/published runtime changes go through application contracts.
 - Conflicting business changes use the one TrainingCommandQueue; durable writes use the one PersistenceCoordinator; no second queue is introduced.
 - Every persisted shared business-state transition publishes its complete candidate to AppContext before enqueueing an immutable payload.
 - A business-command slot ends after atomic publication and payload acceptance, not after SQLite commit.
 - A persistence failure does not roll AppContext back. Retry the same payload only after a positively confirmed non-commit; an unknown transaction outcome is immediately fatal and is never retried. Retry exhaustion for confirmed non-commits is also fatal.
 - Apply, Save as, Reload, deletion, Next, direction changes, matched processing, activation, and separately defined recovery follow the boundaries above and ADR §§5–12.
-- The matched transaction contains exactly phrase statistics, result/history, and task cursor; excludes ErrorItems; no receipt/operation ID/deduplication path is added.
+- The matched transaction contains exactly the phrase scheduling-state update, one `mssHistory` row, and task cursor/state effects; it excludes legacy phrase statistics, the old `result` table, and ErrorItems; no receipt/operation ID/deduplication path is added.
 - No code path treats legacy ErrorItems as a matched or target Task/Training responsibility.
 
 Implementation status and actual callers must be verified against current GitHub source and reported in the relevant Stage 5.6 audit, not inferred from this target contract.
@@ -255,7 +255,7 @@ The following decisions remain unresolved unless separately recorded:
 
 - Replacement selection when deleting the selected task or the last task.
 - Task identity and duplicate-name handling, including whether any persisted identity change is warranted.
-- Revision scope beyond the confirmed in-process state contract.
+- Exact counter/publication implementation for the separate TaskManager `revision` and AppContext `phraseSchedulingRevision`.
 - Cloud/external task replacement behavior for selection, cursors, and active phrase.
 - Validation/normalization policy for imported task data and cursor bounds beyond requirements explicitly established in the ADR.
 - Concrete persistence payload/type design, retry count/backoff, queue capacity, UI notification, and platform-specific fatal-shutdown mechanism. These are implementation details Stage 04 leaves open; they must not change the accepted ownership/order/failure semantics.
@@ -272,7 +272,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 - Reload is read-only over the latest AppContext runtime snapshot; startup hydration remains SQLite read/normalize followed by AppContext initialization.
 - Cursor success, cancellation-before-publication, persistence retry, FIFO ordering, and phrase selection obey §§5–6 and ADR §6.
 - Direction publication updates `reverseMode` and `phraseUid` atomically before its persistence payload is enqueued.
-- Matched runtime publication precedes persistence; SQLite persistence is one atomic transaction with exactly phrase statistics, result/history, and cursor; only positively confirmed non-commits may retry the same payload; unknown outcomes are immediately fatal and never retried; no ErrorItems effect or receipt/operation ID/dedup path exists.
+- Matched runtime publication precedes persistence; SQLite persistence is one atomic transaction with exactly the phrase scheduling-state update, one `mssHistory` row, and task cursor/state effects; only positively confirmed non-commits may retry the same payload; unknown outcomes are immediately fatal and never retried; legacy statistics, old `result`, ErrorItems, and receipt/operation ID/dedup paths are excluded.
 - Accepted matched work and its persistence payload survive TaskEditor navigation; trainer-only continuation is suppressed after leaving the trainer.
 - TrainingCommandQueue and PersistenceCoordinator each have one owner and distinct responsibilities; reconciliation does not become a second persistence retry queue.
 - External replacement and generic settings changes do not bypass the shared task-state owner or overwrite a newer AppContext snapshot.
@@ -283,3 +283,18 @@ For implementation stages, verify the relevant criteria with focused tests and r
 - [`ArchitectureDecisionRecord.md`](ArchitectureDecisionRecord.md) — authoritative decisions and constraints, including Stage 04 §12.
 - [`Stage5.6LegacyTaskStateCleanupAudit.md`](Stage5.6LegacyTaskStateCleanupAudit.md) — historical factual implementation snapshot; subordinate to the ADR and this contract.
 - `TaskTrainingArchitectureDesign.md`, `TaskTrainingImplementationAudit.md`, `Stage5TrainingControllerAudit.md`, `ApplyRecoveryHandoffDesign.md`, and `MatchedOperationReceiptDesign.md` — earlier designs/audits. Treat implementation statements as historical where they conflict with current GitHub source; treat proposals as superseded where they conflict with the ADR. The matched receipt proposal is rejected and is not implementation guidance.
+
+
+## 13. Phrase scheduling projection and schema decision
+
+Stage 05.3.1 adds the immutable `PhraseSchedulingSnapshot` to the shared AppContext read view. It contains only scheduling state for all phrases: `uid`, `topic`, `dfcltF/R`, nullable `mssF/R`, `tsf/tsr`, and `intf/intr). Phrase content (`q`, `a`, `variants`) remains outside this projection. UI `SpItem` values are not a business source for scheduler/MSS inputs.
+
+The existing TaskManager `revision) retains task-state semantics. AppContext maintains a separate `phraseSchedulingRevision) for the scheduling projection. A scheduling-only update increments the latter; a Matched transition that also moves cursor/phrase identity updates both revisions atomically. TaskEditor preview captures its scheduling revision; before Apply publishes a candidate, it must recompute that candidate from the latest AppContext snapshot if the scheduling revision has changed.
+
+TaskManager continues to own task identity, `itemUids), and cursor semantics. Pure scheduling policy evaluates an explicit candidate set and immutable scheduling snapshot and returns a selection result; it does not read SQLite or mutate cursor state. The coordinating application/controller obtains the result and requests the corresponding TaskManager cursor transition.
+
+The target `phrases) table retains `uid`, `topic`, `q`, `a`, `variants`, `dfcltF/R`, nullable/fractional `mssF/R), `tsf/tsr), and `intf/intr). It physically removes `cntf/cntr`, `df/dr`, `dwf/dwr`, `correctf/correctr), and `streakf/streakr). The old `result) table is not restored. `mssHistory` is the only history for completed answers.
+
+At the current Stage 05.3.1 baseline, the schema is version 2. A versioned v2→v3 migration must rebuild `phrases) transactionally while preserving every retained value/UID and all rows, including nullable and fractional MSS, and omitting the ten legacy columns. Existing migrations are not edited; `mssHistory` is preserved. Cloud Sync remains disabled until the local MSS refactor is complete.
+
+Product-level open points remain: Manual Next exclusion/no-eligible behavior; whether direction change keeps independent-cursor selection or switches to scheduler selection; initial Apply/startup selection and no-eligible UX; and preview-refresh presentation. These must be resolved before implementation of the corresponding navigation paths and must not be inferred from this contract.
