@@ -433,6 +433,17 @@ describe('speech database schema migration', () => {
         mssr: 37.5,
       }]);
       expect(database.prepare('SELECT * FROM mssHistory;').all()).toEqual([]);
+
+      database.exec('DROP TABLE mssHistory;');
+      await migrateSpeechDb(adapter, () => false);
+      expect(database.prepare('PRAGMA user_version;').all()[0])
+        .toEqual({user_version: 3});
+      expect(database.prepare('SELECT uid, topic, q, a FROM phrases;').all())
+        .toEqual([{uid: 'legacy-phrase', topic: 'Travel', q: 'вокзал', a: 'station'}]);
+      expect(database.prepare('SELECT rowid, settings FROM appSettings;').all())
+        .toEqual([{rowid: 7, settings: '{"legacySetting":true}'}]);
+      expect(database.prepare('PRAGMA integrity_check;').all())
+        .toEqual([{integrity_check: 'ok'}]);
     } finally {
       database.close();
     }
