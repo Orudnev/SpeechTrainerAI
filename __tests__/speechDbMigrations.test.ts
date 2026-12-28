@@ -169,6 +169,37 @@ function createLegacySchema(database: SqliteTestDatabase) {
   `);
 }
 
+
+function createVersionOneSchema(database: SqliteTestDatabase) {
+  createLegacySchema(database);
+  database.exec(`
+    ALTER TABLE phrases ADD COLUMN dfcltF INTEGER NOT NULL DEFAULT 4
+      CHECK (dfcltF IN (1,2,3,4));
+    ALTER TABLE phrases ADD COLUMN dfcltR INTEGER NOT NULL DEFAULT 4
+      CHECK (dfcltR IN (1,2,3,4));
+    ALTER TABLE phrases ADD COLUMN mssF INTEGER NULL CHECK (mssF BETWEEN 0 AND 100);
+    ALTER TABLE phrases ADD COLUMN mssR INTEGER NULL CHECK (mssR BETWEEN 0 AND 100);
+    CREATE TABLE mssHistory (
+      uid TEXT NOT NULL,
+      answeredAt INTEGER NOT NULL,
+      direction TEXT NOT NULL,
+      difficulty INTEGER NOT NULL,
+      mss INTEGER NOT NULL,
+      hintedWordCount INTEGER NOT NULL,
+      totalWordCount INTEGER NOT NULL,
+      fullPhraseHint INTEGER NOT NULL
+    );
+    CREATE INDEX mssHistory_uid_direction_time
+      ON mssHistory(uid, direction, answeredAt);
+    INSERT INTO phrases(uid, topic, q, a, cntf, dfcltF, dfcltR, mssF, mssR, tsf, tsr, intf, intr)
+      VALUES ('phrase-v1', 'Travel', 'вокзал', 'station', 7, 2, 3, 42, NULL, 123, 456, 789, 987);
+    INSERT INTO mssHistory(uid, answeredAt, direction, difficulty, mss,
+      hintedWordCount, totalWordCount, fullPhraseHint)
+      VALUES ('phrase-v1', 123456, 'forward', 2, 42, 1, 5, 0);
+    PRAGMA user_version = 1;
+  `);
+}
+
 describe('speech database schema migration', () => {
   sqliteTest('creates the complete version 3 schema from an empty database', async () => {
     const database = new sqlite!.DatabaseSync(':memory:');
@@ -449,3 +480,94 @@ sqliteTest('v2 rollback, retry and exact v3 preservation without rebuilding hist
     expect(log.join(' ')).not.toMatch(/mssHistory/i);
   } finally {db.close();}
 });
+
+sqliteTest('rolls back the v1 to v2 transaction and retries from the same v1 database', async () => {
+  const database = new sqlite!.DatabaseSync(':memory:');
+  try {
+    createVersionOneSchema(database);
+    database.exec('CREATE TABLE mssHistory_v1 (collision_marker TEXT);');
+
+    const phraseBefore = database.prepare('SELECT * FROM phrases ORDER BY uid;').all();
+    const historyBefore = database.prepare('SELECT * FROM mssHistory ORDER BY uid;').all();
+    await expect(migrateSpeechDb(createDatabaseAdapter(database), () => false))
+      .rejects.toThrow(/SQLite migration 1 -> 2 failed at step 2/);
+
+    expect(database.prepare('PRAGMA user_version;').all())
+      .toEqual([{user_version: 1}]);
+    expect(database.prepare('SELECT * FROM phrases ORDER BY uid;').all())
+      .toEqual(phraseBefore);
+    expect(database.prepare('SELECT * FROM mssHistory ORDER BY uid;').all())
+      .toEqual(historyBefore);
+    expect(database.prepare('PRAGMA table_info(mssHistory);').all()
+      .find(row => row.name === 'mss')?.type).toBe('INTEGER');
+    expect(database.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'mssHistory_uid_direction_time';",
+    ).all()).toHaveLength(1);
+
+    database.exec('DROP TABLE mssHistory_v1;');
+    const adapter = createDatabaseAdapter(database);
+    await migrateSpeechDb(adapter, () => false);
+
+    expect(database.prepare('PRAGMA user_version;').all())
+      .toEqual([{user_version: 3}]);
+    expect(database.prepare('SELECT uid, mss FROM mssHistory ORDER BY uid;').all())
+      .toEqual([{uid: 'phrase-v1', mss: 42}]);
+    expect(database.prepare('PRAGMA table_info(mssHistory);').all()
+      .find(row => row.name === 'mss')?.type).toBe('REAL');
+    expect(database.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'result';",
+    ).all()).toEqual([]);
+    expect(database.prepare('PRAGMA integrity_check;').all())
+      .toEqual([{integrity_check: 'ok'}]);
+  } finally {
+    database.close();
+  }
+});
+
+sqliteTest('keeps the committed v1 to v2 migration when the later v2 to v3 transaction fails', async () => {
+  const database = new sqlite!.DatabaseSync(':memory:');
+  try {
+    createVersionOneSchema(database);
+    database.exec('CREATE VIEW migration_blocker AS SELECT cntf FROM phrases;');
+
+    await expect(migrateSpeechDb(createDatabaseAdapter(database), () => false))
+      .rejects.toThrow(/SQLite migration 2 -> 3 failed/);
+
+    expect(database.prepare('PRAGMA user_version;').all())
+      .toEqual([{user_version: 2}]);
+    const phraseColumns = database.prepare('PRAGMA table_info(phrases);')
+      .all().map(row => row.name);
+    expect(phraseColumns).toContain('cntf');
+    expect(phraseColumns).toContain('mssF');
+    expect(database.prepare('SELECT uid, mss FROM mssHistory;').all())
+      .toEqual([{uid: 'phrase-v1', mss: 42}]);
+    expect(database.prepare('PRAGMA table_info(mssHistory);').all()
+      .find(row => row.name === 'mss')?.type).toBe('REAL');
+    expect(database.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'result';",
+    ).all()).toEqual([]);
+
+    database.exec('DROP VIEW migration_blocker;');
+    await migrateSpeechDb(createDatabaseAdapter(database), () => false);
+
+    expect(database.prepare('PRAGMA user_version;').all())
+      .toEqual([{user_version: 3}]);
+    expect(database.prepare('PRAGMA table_info(phrases);').all()
+      .map(row => row.name)).toEqual([
+        'uid', 'topic', 'q', 'a', 'variants', 'dfcltF', 'dfcltR',
+        'mssF', 'mssR', 'tsf', 'tsr', 'intf', 'intr',
+      ]);
+    expect(database.prepare('SELECT uid, topic, q, a, mssF, mssR FROM phrases;').all())
+      .toEqual([{
+        uid: 'phrase-v1', topic: 'Travel', q: 'вокзал', a: 'station',
+        mssF: 42, mssR: null,
+      }]);
+    expect(database.prepare('SELECT uid, mss FROM mssHistory;').all())
+      .toEqual([{uid: 'phrase-v1', mss: 42}]);
+    expect(database.prepare('PRAGMA integrity_check;').all())
+      .toEqual([{integrity_check: 'ok'}]);
+  } finally {
+    database.close();
+  }
+});
+
