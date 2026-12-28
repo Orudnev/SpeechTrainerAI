@@ -654,7 +654,7 @@ This ADR defines the target contract. It does not claim that the current impleme
 
 **Normative source:** [Stage 05.3.1. AppContext PhraseSchedulingSnapshot и новая модель phrases](https://github.com/Orudnev/MyNotes/blob/main/01%20Projects/SpeechTrainerAI/Prompt/Update%20MSS%20Algorithm/%D0%90%D0%BD%D0%B0%D0%BB%D0%B8%D0%B7/Stage%2005.3.1.%20AppContext%20PhraseSchedulingSnapshot%20%D0%B8%20%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D0%BE%D0%B4%D0%B5%D0%BB%D1%8C%20phrases.md)
 
-This section records the approved Stage 05.3.1 decisions and supersedes earlier target wording that retained legacy phrase statistics columns or described Matched as updating the old statistics and `result` table. Sections 13.1–13.6 are normative for the approved choices. Section 13.2 records the approved separate revision contract and the remaining TaskEditor preview behavior question.
+This section records the approved Stage 05.3.1 decisions and supersedes earlier target wording that retained legacy phrase statistics columns or described Matched as updating the old statistics and `result` table. Sections 13.1–13.6 are normative for the approved choices. Section 13.2 records the approved separate revision contract and the approved TaskEditor preview behavior.
 
 ### 13.1 AppContext phrase scheduling projection
 
@@ -681,7 +681,9 @@ The existing TaskManager `revision` has task-state semantics and represents task
 - The scheduling projection and its revision are published atomically as part of the same AppContext snapshot. The revision is runtime metadata; it is not a phrase column, SQLite schema version, or durable phrase value.
 - Consumers that need to determine whether a scheduling projection is still the one they previously observed compare the captured `phraseSchedulingRevision` with the current AppContext value.
 
-**TaskEditor preview behavior remains open:** a preview should capture the `phraseSchedulingRevision` on which it was built, and Apply must be able to detect that the scheduling projection has since changed. The remaining decision is whether Apply recalculates the candidate against the latest AppContext snapshot or returns an explicit stale-preview result with corresponding UI handling. This UX/flow choice must be resolved before implementation depends on it.
+Preview captures phraseSchedulingRevision. Any scheduling revision change marks it stale. Inside the command FIFO, Apply compares that revision before publication and retains the task revision guard. On mismatch it returns `stale-preview` without publication or enqueue. TaskEditor rebuilds from current AppContext, preserves the draft, displays the revised membership and requires another explicit Apply.
+
+Manual Next scans all itemUids with the runtime scheduler, including the current UID. TaskManager sets the selected index. On no-eligible, notify and stay in training without changing task, cursor or phraseUid. Only post-Matched no-eligible clears phraseUid while retaining cursor and membership and saving the answer. Apply resets both cursors and uses the first UID. Startup restores the active cursor. Direction change uses the target cursor. None of these three scans the scheduler.
 
 ### 13.3 Startup and state ownership
 

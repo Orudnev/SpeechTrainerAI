@@ -108,7 +108,7 @@ Task identity and the serialized task/settings representation remain compatible 
 
 Snapshots and notifications must not expose mutable internal arrays or objects. Consumers receive isolated/read-only values. The revision identifies the published runtime state and is used to reject stale prepared operations within the agreed revision scope; it is not a cross-device conflict protocol.
 
-TaskEditor keeps its editable draft and preview locally. A prepared projection is derived from explicit draft, phrase-item, direction, and time inputs. Preparing a projection is side-effect-free: it does not persist, publish, mutate AppContext, or read ErrorItems or other implicit global state.
+TaskEditor keeps its editable draft and preview locally. A prepared projection is derived from explicit draft, AppContext scheduling projection and direction inputs. Preparing a projection is side-effect-free: it does not persist, publish, mutate AppContext, or read ErrorItems or other implicit global state.
 
 Before a payload is enqueued, it must be an immutable representation of the exact business transition already published to AppContext. Later AppContext mutations must not change the contents or meaning of an earlier payload. PersistenceCoordinator must never reconstruct an older payload by rereading the latest mutable runtime state.
 
@@ -256,7 +256,6 @@ The following decisions remain unresolved unless separately recorded:
 
 - Replacement selection when deleting the selected task or the last task.
 - Task identity and duplicate-name handling, including whether any persisted identity change is warranted.
-- Whether phrase scheduling needs a separate `phraseSchedulingRevision` or should use a broader AppContext publication generation; stale TaskEditor preview handling must use the approved mechanism.
 - Cloud/external task replacement behavior for selection, cursors, and active phrase.
 - Validation/normalization policy for imported task data and cursor bounds beyond requirements explicitly established in the ADR.
 - Concrete persistence payload/type design, retry count/backoff, queue capacity, UI notification, and platform-specific fatal-shutdown mechanism. These are implementation details Stage 04 leaves open; they must not change the accepted ownership/order/failure semantics.
@@ -290,7 +289,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 
 Stage 05.3.1 adds the immutable `PhraseSchedulingSnapshot` to the shared AppContext read view. It contains only scheduling state for all phrases: `uid`, `topic`, `dfcltF/R`, nullable `mssF/R`, `tsf/tsr`, and `intf/intr`. Phrase content (`q`, `a`, `variants`) remains outside this projection. UI `SpItem` values are not a business source for scheduler/MSS inputs.
 
-The existing TaskManager `revision` retains task-state semantics. **Versioning proposal pending user confirmation:** use a separate `phraseSchedulingRevision` for changes to the scheduling projection, or alternatively introduce a broader AppContext publication generation. The selection between these alternatives is unresolved and must be recorded in the ADR before implementation relies on it. Likewise, TaskEditor must not publish a candidate based on stale scheduling inputs, but the mechanism (recalculation versus explicit stale-preview result) remains to be selected.
+Task revision tracks task transitions only. Each atomic change to the scheduling projection (including additions and removals) increments phraseSchedulingRevision once, independently of task revision. Preview captures phraseSchedulingRevision. Any scheduling revision change marks it stale. Inside the command FIFO, Apply compares that revision before publication and retains the task revision guard. On mismatch it returns `stale-preview` without publication or enqueue. TaskEditor rebuilds from current AppContext, preserves the draft, displays the revised membership and requires another explicit Apply.
 
 TaskManager continues to own task identity, `itemUids`,  and cursor semantics. Pure scheduling policy evaluates an explicit candidate set and immutable scheduling snapshot and returns a selection result; it does not read SQLite or mutate cursor state. The coordinating application/controller obtains the result and requests the corresponding TaskManager cursor transition.
 
@@ -298,4 +297,4 @@ The target `phrases` table retains: `uid`, `topic`, `q`, `a`, `variants`, `dfclt
 
 At the current Stage 05.3.1 baseline, the schema is version 2. A versioned v2→v3 migration must rebuild `phrases` transactionally while preserving every retained value/UID and all rows, including nullable and fractional MSS, and omitting the ten legacy columns. Existing migrations are not edited; `mssHistory` is preserved. Cloud Sync remains disabled until the local MSS refactor is complete.
 
-Product-level open points remain: Manual Next exclusion/no-eligible behavior; whether direction change keeps independent-cursor selection or switches to scheduler selection; initial Apply/startup selection and no-eligible UX; and preview-refresh presentation. These must be resolved before implementation of the corresponding navigation paths and must not be inferred from this contract.
+Manual Next scans all itemUids with the runtime scheduler, including the current UID. TaskManager sets the selected index. On no-eligible, notify and stay in training without changing task, cursor or phraseUid. Only post-Matched no-eligible clears phraseUid while retaining cursor and membership and saving the answer. Apply resets both cursors and uses the first UID. Startup restores the active cursor. Direction change uses the target cursor. None of these three scans the scheduler.
