@@ -205,6 +205,7 @@ A matched operation publishes its complete resulting runtime state (including th
 1. Current phrase scheduling-state update (only the applicable Difficulty/MSS/timestamp/interval fields).
 2. One immutable `mssHistory` record for the completed answer.
 3. The corresponding task cursor/state transition.
+4. The same immutable full `AppSettings` snapshot used for this Matched calculation, including its settings persistence payload.
 
 These effects are committed together in one SQLite transaction. The transaction does not update the removed legacy statistics columns or old `result` table. ErrorItems is excluded from the transaction and target matched flow. The `Can't Remember` matched path must not update it. A matched operation must not call a standalone cursor persistence operation as a separate write.
 
@@ -272,7 +273,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 - Reload is read-only over the latest AppContext runtime snapshot; startup hydration remains SQLite read/normalize followed by AppContext initialization.
 - Cursor success, cancellation-before-publication, persistence retry, FIFO ordering, and phrase selection obey §§5–6 and ADR §6.
 - Direction publication updates `reverseMode` and `phraseUid` atomically before its persistence payload is enqueued.
-- Matched runtime publication precedes persistence; SQLite persistence is one atomic transaction with exactly the phrase scheduling-state update, one `mssHistory` row, and task cursor/state effects; only positively confirmed non-commits may retry the same payload; unknown outcomes are immediately fatal and never retried; legacy statistics, old `result`, ErrorItems, and receipt/operation ID/dedup paths are excluded.
+- Matched runtime publication precedes persistence; SQLite persistence is one atomic transaction with the phrase scheduling-state update, one `mssHistory` row, task cursor/state effects, and the same immutable full `AppSettings` snapshot used for calculation; only positively confirmed non-commits may retry the same payload; unknown outcomes are immediately fatal and never retried; legacy statistics, old `result`, ErrorItems, and receipt/operation ID/dedup paths are excluded.
 - Accepted matched work and its persistence payload survive TaskEditor navigation; trainer-only continuation is suppressed after leaving the trainer.
 - TrainingCommandQueue and PersistenceCoordinator each have one owner and distinct responsibilities; reconciliation does not become a second persistence retry queue.
 - External replacement and generic settings changes do not bypass the shared task-state owner or overwrite a newer AppContext snapshot.
