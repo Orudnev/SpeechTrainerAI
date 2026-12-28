@@ -39,6 +39,7 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const [minimumRepeatIntervalMinutesDraft, setMinimumRepeatIntervalMinutesDraft] = useState(
         String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
     );
+    const editedMssRow = useRef<number | null>(null);
     const [mssIntervalTableDraft, setMssIntervalTableDraft] = useState<MssIntervalTable>(
         () => getAppSettingValue('mssIntervalTable'),
     );
@@ -141,6 +142,7 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                             value={String(range.intervalDays)}
                                             keyboardType="numeric"
                                             onChangeText={text => {
+                                                editedMssRow.current = index;
                                                 setMssIntervalTableDraft(current =>
                                                     current.map((row, rowIndex) => rowIndex === index
                                                         ? {...row, intervalDays: text === '' ? 0 : Number(text)}
@@ -148,6 +150,8 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                                 );
                                             }}
                                             onBlur={() => {
+                                                if (editedMssRow.current !== index) return;
+                                                editedMssRow.current = null;
                                                 const candidate = mssIntervalTableDraft;
                                                 const valid = candidate.length === 5 && candidate.every(row =>
                                                     Number.isSafeInteger(row.intervalDays) &&

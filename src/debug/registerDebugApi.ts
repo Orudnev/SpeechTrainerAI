@@ -1,3 +1,4 @@
+import {getSettingsValidationDiagnostics} from '../db/settings';
 import { executeSql } from "../db/speechDb";
 import { getDataForBarDiagram } from "../helpers/statistics";
 import type {AppContextStore} from '../application/AppContext';
@@ -13,6 +14,7 @@ export function registerDebugApi(taskState: AppContextStore) {
 
   // Создаём глобальный объект dbg
   (global as any).dbg = {
+    getSettingsValidationDiagnostics,
     clearDb,
     reseedDb,
     list: (predicate?: () => boolean) => list(predicate, taskState.getTaskSnapshot()),

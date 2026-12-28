@@ -21,6 +21,7 @@ import {
   clearPendingTrainingCommands,
   getAppSettingValue,
   getAppSettingsSnapshot,
+  getSettingsValidationDiagnostics,
   MssIntervalTable,
   loadAppSettingsFromDb,
   publishTaskSettings,
@@ -35,6 +36,17 @@ import {AppContextStore} from '../src/application/AppContext';
 import {TaskSnapshotRepository} from '../src/application/TaskSnapshotRepository';
 import {TaskManager} from '../src/application/TaskManager';
 import type {SharedTaskSnapshot} from '../src/application/AppContext';
+
+import React from 'react';
+import TestRenderer, {act} from 'react-test-renderer';
+import {Settings} from '../src/components/Settings';
+
+jest.mock('../src/debug/debugCommands', () => ({}));
+jest.mock('../src/components/Toolbar', () => 'Toolbar');
+jest.mock('react-native-paper', () => ({
+  Appbar: {Action: 'Action'}, Button: 'Button', Switch: 'Switch',
+  TextInput: 'TextInput', SegmentedButtons: 'SegmentedButtons',
+}));
 
 type Row = {rowid: number; settings?: string};
 type SqlResult = {insertId?: number; rowsAffected?: number; rows?: ReturnType<typeof rowList>};
@@ -189,6 +201,130 @@ describe('task cursor settings persistence', () => {
     const snapshot = () => getAppSettingsSnapshot().find(item => item.name === 'mssIntervalTable');
     const replaceSecond = (row: unknown) => [custom[0], row, ...custom.slice(2)];
     const changeSecond = (fields: object) => replaceSecond({...custom[1], ...fields});
+
+    const projection = {...confirmedTaskState(), revision: 1, commandGeneration: 1, phraseUid: null};
+    const outgoing = () => buildSettingsPayload(projection).mssIntervalTable;
+    const malformed = [{intervalDays: -1}];
+
+    async function reload(payload: unknown) {
+      mockPersistedSettingsSnapshot(payload);
+      const loading = loadAppSettingsFromDb();
+      await readSnapshot();
+      await loading;
+    }
+
+    test('missing and valid keys clear previous diagnostics and use the runtime table', async () => {
+      await reload({mssIntervalTable: null});
+      await reload({});
+      expect(read()).toEqual(defaults);
+      expect(outgoing()).toEqual(defaults);
+      expect(getSettingsValidationDiagnostics()).toEqual([]);
+      await reload({mssIntervalTable: custom});
+      expect(read()).toEqual(custom);
+      expect(outgoing()).toEqual(custom);
+      expect(getSettingsValidationDiagnostics()).toEqual([]);
+    });
+
+    test.each([
+      {label: 'null', raw: null, legacy: false},
+      {label: 'malformed array', raw: malformed, legacy: false},
+      {label: 'legacy object', raw: {bad: true}, legacy: true},
+    ])('preserves $label across startup and reload with one isolated diagnostic', async ({raw, legacy}) => {
+      const payload = legacy ? [{name: 'mssIntervalTable', value: raw}] : {mssIntervalTable: raw};
+      mockPersistedSettingsSnapshot(payload);
+      const startup = runTaskTrainingCommand('startup', context => readTaskSettingsSnapshot(context, true));
+      await readSnapshot();
+      await startup;
+      expect(read()).toEqual(defaults);
+      expect(outgoing()).toEqual(raw);
+      const diagnostics = getSettingsValidationDiagnostics();
+      expect(diagnostics).toEqual([{
+        name: 'mssIntervalTable', code: 'invalid-mss-interval-table', detectedAt: expect.any(Number),
+      }]);
+      const detectedAt = diagnostics[0].detectedAt;
+      diagnostics[0].detectedAt = -1;
+      await reload(payload);
+      expect(getSettingsValidationDiagnostics().map(d => d.detectedAt)).toEqual([detectedAt]);
+      expect(read()).toEqual(defaults);
+      expect(outgoing()).toEqual(raw);
+    });
+
+    test('captures the invalid value in matched and ordinary snapshots until queued correction', async () => {
+      await reload({mssIntervalTable: malformed});
+      expect(read()).toEqual(defaults);
+      const enqueue = jest.fn();
+      const repository = new TaskSnapshotRepository({enqueue} as any);
+      await runTaskTrainingCommand('matched', context => {
+        repository.enqueue(projection, context, {
+          item: {uid: 'first'}, result: {}, difficultyAfterAnswer: 1,
+          mssHistory: {direction: 'forward', mss: 20},
+        } as any);
+      });
+      expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+        kind: 'matched-operation',
+        settings: expect.objectContaining({mssIntervalTable: malformed, selectedTaskName: task.name}),
+      }));
+      outgoing()[0].intervalDays = 10;
+      await setAppSettingValue('fullAccess', true);
+      expect(outgoing()).toEqual(malformed);
+      await saveAppSettingsToDb();
+      expect(JSON.parse(table[0].settings!)).toMatchObject({fullAccess: true, mssIntervalTable: malformed});
+      expect(() => setAppSettingValue('mssIntervalTable', [])).toThrow(TypeError);
+      const blocker = runTaskTrainingCommand('block', tick);
+      const correction = setAppSettingValue('mssIntervalTable', custom);
+      expect(outgoing()).toEqual(malformed);
+      expect(getSettingsValidationDiagnostics()).toHaveLength(1);
+      await Promise.all([blocker, correction]);
+      expect(getSettingsValidationDiagnostics()).toEqual([]);
+      expect(outgoing()).toEqual(custom);
+      await saveAppSettingsToDb();
+      expect(JSON.parse(table[0].settings!).mssIntervalTable).toEqual(custom);
+    });
+
+    test('explicit replacement discards prior invalid JSON and normalizes invalid import', async () => {
+      await reload({mssIntervalTable: malformed});
+      const saved = await applyAndReadSavedSettings({mssIntervalTable: null});
+      expect(saved.mssIntervalTable).toEqual(defaults);
+      expect(outgoing()).toEqual(defaults);
+      expect(getSettingsValidationDiagnostics()).toEqual([]);
+    });
+
+    test('reconciliation restores invalid JSON and diagnostics alongside runtime defaults', async () => {
+      await setAppSettingValue('mssIntervalTable', custom);
+      mockPersistedSettingsSnapshot({...confirmedTaskState(), mssIntervalTable: null});
+      await runTaskTrainingCommand('unknown-write', () => ({status: 'unknown', error: new Error('lost response')}));
+      await readSnapshot();
+      await runTaskTrainingCommand('after-recovery', () => undefined);
+      expect(published).toHaveBeenCalledTimes(1);
+      expect(read()).toEqual(defaults);
+      expect(outgoing()).toBeNull();
+      expect(getSettingsValidationDiagnostics()).toHaveLength(1);
+    });
+
+    test('blur preserves invalid JSON until an edit, even when edited back to default', async () => {
+      mockPersistedSettingsSnapshot({mssIntervalTable: null});
+      let view!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        view = TestRenderer.create(React.createElement(Settings, {}));
+      });
+      await act(async () => { await readSnapshot(); });
+      const input = () => view.root.findAllByProps({dense: true})[0].props;
+      const blur = async () => {
+        await act(async () => {
+          input().onBlur();
+          await runTaskTrainingCommand('after-blur', () => undefined);
+        });
+      };
+      await blur();
+      expect(outgoing()).toBeNull();
+      expect(getSettingsValidationDiagnostics()).toHaveLength(1);
+      act(() => { input().onChangeText('2'); });
+      act(() => { input().onChangeText('1'); });
+      await blur();
+      expect(outgoing()).toEqual(defaults);
+      expect(getSettingsValidationDiagnostics()).toEqual([]);
+      act(() => view.unmount());
+    });
 
     test('registers the exact default and isolates readers of legacy settings', async () => {
       const loading = loadAppSettingsFromDb();

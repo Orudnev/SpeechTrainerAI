@@ -325,6 +325,20 @@ function meetsSettingConstraints(name: TSettingName, value: unknown): boolean {
   }
 }
 
+export type SettingsValidationDiagnostic = {
+  name: 'mssIntervalTable';
+  code: 'invalid-mss-interval-table';
+  detectedAt: number;
+};
+
+type SettingsSnapshot = Record<TSettingName, any> & {invalidMssJson?: string};
+
+let invalidMss: {json: string; diagnostic: SettingsValidationDiagnostic} | undefined;
+
+export function getSettingsValidationDiagnostics(): SettingsValidationDiagnostic[] {
+  return invalidMss ? [{...invalidMss.diagnostic}] : [];
+}
+
 function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingName, any> {
   const defaultTaskList = getAppSettingOrFail('taskList').defaultValue;
   const legacySelectedTopics = Array.isArray(payload.selectedTopics)
@@ -360,7 +374,17 @@ function normalizeSettingsObject(payload: Record<string, any>): Record<TSettingN
   return normalized;
 }
 
-function publishSettingsSnapshot(payload: Record<TSettingName, any>): void {
+function publishSettingsSnapshot(payload: SettingsSnapshot): void {
+  // Only accepted snapshots may replace the active diagnostic and persisted value.
+  const json = payload.invalidMssJson;
+  if (json === undefined) {
+    invalidMss = undefined;
+  } else if (invalidMss?.json !== json) {
+    invalidMss = {
+      json,
+      diagnostic: {name: 'mssIntervalTable', code: 'invalid-mss-interval-table', detectedAt: Date.now()},
+    };
+  }
   for (const item of AppSettings) {
     item.value = item.name === 'taskList'
       ? cloneTaskList(payload.taskList)
@@ -374,7 +398,7 @@ function recordConfirmedTaskSettings(commandGeneration: number): void {
 }
 
 function publishCommandSettingsSnapshot(
-  payload: Record<TSettingName, any>,
+  payload: SettingsSnapshot,
   context: CommandContext,
 ): void {
   trainingRuntime.assertActiveContext(context);
@@ -413,7 +437,7 @@ function updateTaskMirror(taskList: SharedTaskSnapshot['taskList'], selectedTask
 }
 
 function publishRecoveredSnapshot(
-  snapshot: Record<TSettingName, any>,
+  snapshot: SettingsSnapshot,
   token: ReconciliationToken,
 ): boolean {
   if (token.commandGeneration < latestConfirmedCommandGeneration) return false;
@@ -478,6 +502,7 @@ export function setAppSettingValue<K extends TSettingName>(
   return runTaskTrainingCommand(`set-app-setting-${name}`, () => {
     const setting = getAppSettingOrFail(name);
     setting.value = pendingValue;
+    if (name === 'mssIntervalTable') invalidMss = undefined;
   });
 }
 
@@ -491,7 +516,7 @@ export function getAppSettingsSnapshot(): TsettingsItem[] {
   });
 }
 
-function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> {
+function settingsObjectFromPayload(payload: unknown): Record<string, any> {
   if (Array.isArray(payload)) {
     const nextPayload: Partial<Record<TSettingName, any>> = {};
 
@@ -511,14 +536,14 @@ function settingsObjectFromPayload(payload: unknown): Record<TSettingName, any> 
           : (item as TsettingsItem).defaultValue;
     }
 
-    return normalizeSettingsObject(nextPayload as Record<string, any>);
+    return nextPayload;
   }
 
   if (payload && typeof payload === 'object') {
-    return normalizeSettingsObject(payload as Record<string, any>);
+    return payload as Record<string, any>;
   }
 
-  return normalizeSettingsObject({});
+  return {};
 }
 
 function currentTaskSnapshot(): SharedTaskSnapshot {
@@ -530,7 +555,7 @@ function currentTaskSnapshot(): SharedTaskSnapshot {
 }
 
 export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
-  const settings = settingsObjectFromPayload(payload);
+  const settings = normalizeSettingsObject(settingsObjectFromPayload(payload));
   const receipt = await runTaskTrainingCommand(
     'replace-app-settings-payload',
     context => {
@@ -567,6 +592,8 @@ export function buildSettingsPayload(
       item.name === 'reverseMode'
     ) {
       settings[item.name] = snapshot[item.name];
+    } else if (item.name === 'mssIntervalTable' && invalidMss) {
+      settings.mssIntervalTable = JSON.parse(invalidMss.json);
     } else {
       settings[item.name] = clonePlainSettingValue(
         item.value ?? item.defaultValue,
@@ -636,7 +663,7 @@ async function deleteAppSettingsExcept(db: SQLiteDatabase, rowId: number, expect
   }
 }
 
-async function readPersistedSettingsSnapshot(signal?: AbortSignal): Promise<Record<TSettingName, any>> {
+async function readPersistedSettingsSnapshot(signal?: AbortSignal): Promise<SettingsSnapshot> {
   try {
     return await readAndCleanSettings(signal);
   } catch (error) {
@@ -644,7 +671,7 @@ async function readPersistedSettingsSnapshot(signal?: AbortSignal): Promise<Reco
   }
 }
 
-async function readAndCleanSettings(signal?: AbortSignal, startup = false): Promise<Record<TSettingName, any>> {
+async function readAndCleanSettings(signal?: AbortSignal, startup = false): Promise<SettingsSnapshot> {
   await initSpeechDb();
   if (startup) await seedSpeechDbIfEmpty();
   const db = await openSpeechDb();
@@ -675,7 +702,14 @@ async function readAndCleanSettings(signal?: AbortSignal, startup = false): Prom
       throw new Error(`Persisted app settings are not valid JSON: ${String(error)}`);
     }
   }
-  return settingsObjectFromPayload(parsed);
+  const raw = settingsObjectFromPayload(parsed);
+  const snapshot: SettingsSnapshot = normalizeSettingsObject(raw);
+  if (Object.prototype.hasOwnProperty.call(raw, 'mssIntervalTable') &&
+      !isMssIntervalTable(raw.mssIntervalTable)) {
+    // Keep JSON null distinct from absence and isolate every outgoing payload.
+    snapshot.invalidMssJson = JSON.stringify(raw.mssIntervalTable);
+  }
+  return snapshot;
 }
 
 /** Read the normalized persisted snapshot from an already admitted command. */
