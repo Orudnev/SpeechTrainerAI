@@ -85,7 +85,10 @@ export function useStartup(manager: TaskManager, controller: TrainingController)
         const items = await loadAllPhrases();
         if (!active()) return false;
         if (!sameConfiguration(config, configuration())) continue;
-        await activateCurrentTaskItem(items, controller);
+        // A settings refresh must not revive the cursor after Matched no-eligible.
+        if (source !== 'settings' || manager.getSnapshot()?.phraseUid !== null) {
+          await activateCurrentTaskItem(items, controller);
+        }
         if (!active()) return false;
         if (!sameConfiguration(config, configuration())) continue;
         prepared.current = config;

@@ -81,7 +81,7 @@ describe('task training persistence writer', () => {
     'isolates unrelated shared SQL until %s',
     async terminal => {
       const db = await openSpeechDb();
-      const other = 'UPDATE phrases SET cntf = 5 WHERE uid = ?';
+      const other = 'UPDATE phrases SET tsf = 5 WHERE uid = ?';
       let resume!: () => void;
       const paused = new Promise<void>(resolve => {
         NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
@@ -321,14 +321,9 @@ describe('task training persistence writer', () => {
         CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
         CREATE TABLE phrases (
           uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT,
-          cntf INTEGER DEFAULT 0, cntr INTEGER DEFAULT 0,
           dfcltF INTEGER DEFAULT 4, dfcltR INTEGER DEFAULT 4,
           mssF REAL NULL, mssR REAL NULL,
-          df REAL DEFAULT 0, dr REAL DEFAULT 0,
-          dwf REAL DEFAULT 0, dwr REAL DEFAULT 0,
           tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
-          correctf INTEGER DEFAULT 0, correctr INTEGER DEFAULT 0,
-          streakf INTEGER DEFAULT 0, streakr INTEGER DEFAULT 0,
           intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
         );
         CREATE TABLE mssHistory (
@@ -367,26 +362,8 @@ describe('task training persistence writer', () => {
       const before = rows();
       const matched =
         scenario.startsWith('matched') || scenario === 'missing phrase';
-      const statistics = {
-        cntf: 1,
-        cntr: 2,
-        df: 3,
-        dr: 4,
-        dwf: 5,
-        dwr: 6,
-        tsf: 7,
-        tsr: 8,
-        correctf: 9,
-        correctr: 10,
-        streakf: 11,
-        streakr: 12,
-        intf: 13,
-        intr: 14,
-        dfcltF: 3,
-        dfcltR: 4,
-        mssF: 42.5,
-        mssR: 21.5,
-      };
+      const scheduling = {uid:'p',topic:'t',tsf:7,tsr:8,intf:13,intr:14,
+        dfcltF:3 as const, dfcltR:2 as const,mssF:42.5,mssR:21.5};
       const mssHistory = {
         answeredAt: 7,
         direction: 'forward' as const,
@@ -402,7 +379,7 @@ describe('task training persistence writer', () => {
               kind: 'matched-operation',
               phraseUid: scenario === 'missing phrase' ? 'absent' : 'p',
               settings: snapshot.settings,
-              statistics,
+              scheduling,
               mssHistory,
             }
           : snapshot,
@@ -421,7 +398,7 @@ describe('task training persistence writer', () => {
         saved ? [{uid: 'p', ...mssHistory, fullPhraseHint: 0}] : [],
       );
       expect(db.prepare('SELECT * FROM phrases').get()).toMatchObject(
-        saved ? statistics : {cntf: 0, tsf: 0},
+        saved ? {tsf:7,intf:13,dfcltF:3,mssF:42.5,tsr:0,intr:0,dfcltR:4,mssR:null} : {tsf: 0},
       );
       if (saved) {
         expect(commands.map(c => c.sql.split(/\s+/)[0])).toEqual([

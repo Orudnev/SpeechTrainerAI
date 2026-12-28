@@ -17,7 +17,7 @@ export type SharedTaskSnapshot = Readonly<{
   phraseUid: string | null;
 }>;
 
-function isolate(tasks: readonly LearnTask[]): LearnTask[] {
+function isolate(tasks: readonly ReadonlyLearnTask[]): LearnTask[] {
   return tasks.map(task => ({...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]}));
 }
 
@@ -62,17 +62,17 @@ export class AppContextStore {
 
   publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode' | 'phraseScheduling' | 'phraseSchedulingRevision'> & {
     phraseScheduling?: PhraseSchedulingSnapshot;
-    taskList: readonly LearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
+    taskList: readonly ReadonlyLearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
   }): SharedTaskSnapshot {
     const prior = this.snapshot?.phraseScheduling ?? schedulingSnapshot([]);
     const incoming = input.phraseScheduling ?? prior;
     const changed = incoming !== prior && (Object.keys(incoming).length !== Object.keys(prior).length ||
       Object.keys(incoming).some(uid => {
         const row = incoming[uid];
-        return !prior[uid] || (Object.keys(row) as (keyof PhraseSchedulingState)[]).some(key => row[key] !== prior[uid][key]);
+        return row !== prior[uid] && (!prior[uid] || (Object.keys(row) as (keyof PhraseSchedulingState)[]).some(key => row[key] !== prior[uid][key]));
       }));
     const next = Object.freeze({
-      phraseScheduling: changed ? schedulingSnapshot(Object.values(incoming)) : prior,
+      phraseScheduling: changed ? schedulingSnapshot(Object.values(incoming), prior) : prior,
       phraseSchedulingRevision: (this.snapshot?.phraseSchedulingRevision ?? 0) + Number(changed),
       revision: input.revision,
       commandGeneration: input.commandGeneration,
@@ -83,11 +83,20 @@ export class AppContextStore {
       selectedTaskName: input.selectedTaskName,
       phraseUid: input.phraseUid !== undefined ? input.phraseUid : this.snapshot?.phraseUid ?? null,
     });
-    return this.publishPreparedSnapshot(next);
+    return this.publish(next);
   }
 
   /** Only for deeply frozen snapshots. Assignment completes publication before notifications. */
   publishPreparedSnapshot(preparedSnapshot: SharedTaskSnapshot): SharedTaskSnapshot {
+    const current = this.snapshot;
+    if (current && (preparedSnapshot.phraseScheduling !== current.phraseScheduling ||
+        preparedSnapshot.phraseSchedulingRevision !== current.phraseSchedulingRevision)) {
+      throw new Error('Prepared task cannot replace scheduling state');
+    }
+    return this.publish(preparedSnapshot);
+  }
+
+  private publish(preparedSnapshot:SharedTaskSnapshot):SharedTaskSnapshot {
     this.snapshot = preparedSnapshot;
     const listeners = this.listeners;
     for (let index = 0; index < listeners.length; index++) {

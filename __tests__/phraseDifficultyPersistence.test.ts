@@ -53,11 +53,10 @@ beforeEach(async () => {
     CREATE TABLE phrases (
       uid TEXT PRIMARY KEY,
       dfcltF INTEGER NOT NULL DEFAULT 4,
+      variants TEXT,
       dfcltR INTEGER NOT NULL DEFAULT 4,
       mssF REAL NULL,
       mssR REAL NULL,
-      cntf INTEGER NOT NULL DEFAULT 0,
-      cntr INTEGER NOT NULL DEFAULT 0,
       tsf INTEGER NOT NULL DEFAULT 0,
       tsr INTEGER NOT NULL DEFAULT 0,
       intf INTEGER NOT NULL DEFAULT 0,
@@ -74,8 +73,8 @@ beforeEach(async () => {
       fullPhraseHint INTEGER NOT NULL
     );
     CREATE TABLE appSettings (settings TEXT DEFAULT NULL);
-    INSERT INTO phrases(uid, dfcltF, dfcltR, mssF, mssR, cntf, cntr, tsf, tsr, intf, intr)
-      VALUES ('phrase-a', 4, 3, 42.5, 21.5, 8, 6, 100, 200, 300, 400);
+    INSERT INTO phrases(uid, dfcltF, dfcltR, mssF, mssR, tsf, tsr, intf, intr)
+      VALUES ('phrase-a', 4, 3, 42.5, 21.5, 100, 200, 300, 400);
   `);
 
   NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
@@ -116,7 +115,7 @@ describe('manual phrase Difficulty persistence', () => {
   sqliteTest.each([
     ['forward', 'dfcltF', 3, 3],
     ['reverse', 'dfcltR', 4, 2],
-  ] as const)(
+  ] as Array<['forward'|'reverse','dfcltF'|'dfcltR',number,2|3]>)(
     'updates only %s Difficulty',
     async (direction, column, expectedOther, newDifficulty) => {
       const payload: TaskTrainingPersistencePayload = {
@@ -136,8 +135,6 @@ describe('manual phrase Difficulty persistence', () => {
       expect(row).toMatchObject({
         mssF: 42.5,
         mssR: 21.5,
-        cntf: 8,
-        cntr: 6,
         tsf: 100,
         tsr: 200,
         intf: 300,
@@ -154,4 +151,12 @@ describe('manual phrase Difficulty persistence', () => {
       ]);
     },
   );
+});
+
+sqliteTest('variant update preserves the complete scheduling record',async()=>{
+  const row=()=>database!.prepare('SELECT * FROM phrases').all()[0];
+  const before=row();
+  const variants=[{word:'one',variants:['won']}];
+  await require('../src/db/speechDb').saveVariantsToPhrase('phrase-a',variants);
+  expect(row()).toEqual({...before,variants:JSON.stringify(variants)});
 });

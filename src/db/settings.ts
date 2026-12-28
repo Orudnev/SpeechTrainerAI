@@ -264,6 +264,10 @@ const diagramScopes: Record<TDiagramScopeName, true> = {
   'All Selected': true,
 };
 
+export function calculationIntervalTable(raw: unknown): readonly MssIntervalRange[] {
+  return isMssIntervalTable(raw) ? raw : defaultMssIntervalTable;
+}
+
 function isMssIntervalTable(value: unknown): value is MssIntervalTable {
   if (!Array.isArray(value) || value.length !== 5) return false;
 
@@ -570,6 +574,13 @@ export async function applyAppSettingsPayload(payload: unknown): Promise<void> {
   await receipt.completion;
 }
 
+export function serializedTasks(tasks: SharedTaskSnapshot['taskList']) {
+  return tasks.map(({plannedDayItemCount,...fields}) => ({
+    ...fields,
+    ...(plannedDayItemCount === undefined ? {} : {plannedDayItemCount}),
+  }));
+}
+
 export function buildSettingsPayload(
   snapshot: SharedTaskSnapshot,
 ): Record<TSettingName, any> {
@@ -577,13 +588,7 @@ export function buildSettingsPayload(
   for (const item of AppSettings) {
     if (item.name === 'taskList') {
       // Legacy tasks can lack count fields. Preserve the JSON omission of undefined values.
-      settings.taskList = snapshot.taskList.map(task => {
-        const {plannedDayItemCount, ...fields} = task;
-        return {
-          ...fields,
-          ...(plannedDayItemCount === undefined ? {} : {plannedDayItemCount}),
-        };
-      });
+      settings.taskList = serializedTasks(snapshot.taskList);
     } else if (
       item.name === 'selectedTaskName' ||
       item.name === 'reverseMode'

@@ -81,6 +81,22 @@ const migrations: readonly (readonly string[])[] = [
     'CREATE INDEX mssHistory_uid_direction_time ON mssHistory(uid, direction, answeredAt);',
     'DROP TABLE IF EXISTS result;',
   ],
+  [
+    `CREATE TABLE phrases_v3 (
+      uid TEXT PRIMARY KEY, topic TEXT NOT NULL, q TEXT NOT NULL, a TEXT NOT NULL,
+      variants TEXT DEFAULT NULL,
+      dfcltF INTEGER NOT NULL DEFAULT 4 CHECK (dfcltF IN (1,2,3,4)),
+      dfcltR INTEGER NOT NULL DEFAULT 4 CHECK (dfcltR IN (1,2,3,4)),
+      mssF REAL NULL CHECK (mssF BETWEEN 0 AND 100),
+      mssR REAL NULL CHECK (mssR BETWEEN 0 AND 100),
+      tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
+      intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
+    );`,
+    `INSERT INTO phrases_v3(uid,topic,q,a,variants,dfcltF,dfcltR,mssF,mssR,tsf,tsr,intf,intr)
+    SELECT uid,topic,q,a,variants,dfcltF,dfcltR,mssF,mssR,tsf,tsr,intf,intr FROM phrases;`,
+    `DROP TABLE phrases;`,
+    `ALTER TABLE phrases_v3 RENAME TO phrases;`,
+  ],
 ];
 
 const readVersion = 'PRAGMA user_version;';

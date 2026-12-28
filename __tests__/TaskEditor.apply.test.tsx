@@ -18,10 +18,10 @@ let mockPhraseRows = mockPhrases;
 function directionalPhrases() {
   const now = Date.now();
   return [
-    {uid: 'forward-only', topic: 'topic-a', q: 'forward question', a: 'forward answer', cntf: 1, correctf: 0,
-      intf: 300_000, tsf: now - 600_000, cntr: 1, correctr: 0, intr: 300_000, tsr: now},
-    {uid: 'reverse-only', topic: 'topic-a', q: 'reverse question', a: 'reverse answer', cntf: 1, correctf: 0,
-      intf: 300_000, tsf: now, cntr: 1, correctr: 0, intr: 300_000, tsr: now - 600_000},
+    {uid: 'forward-only', topic: 'topic-a', q: 'forward question', a: 'forward answer',
+      intf: 300_000, tsf: now - 600_000, intr: 300_000, tsr: now},
+    {uid: 'reverse-only', topic: 'topic-a', q: 'reverse question', a: 'reverse answer',
+      intf: 300_000, tsf: now, intr: 300_000, tsr: now - 600_000},
   ];
 }
 
@@ -105,7 +105,9 @@ function makeTree(
       const candidate = candidateStore.publishTaskSnapshot({phraseScheduling:store.getTaskSnapshot().phraseScheduling,taskList: tasks, selectedTaskName: 'Default Task', phraseUid: null,
         reverseMode: store.getTaskSnapshot()?.reverseMode ?? false,
         revision: (store.getTaskSnapshot()?.revision ?? 1) + 1, commandGeneration: (store.getTaskSnapshot()?.commandGeneration ?? 1) + 1});
-      return candidate;
+      const current=store.getTaskSnapshot();
+      return Object.freeze({...candidate,phraseScheduling:current.phraseScheduling,
+        phraseSchedulingRevision:current.phraseSchedulingRevision});
     }),
   } as any;
   const runtime = {run: async (_name: string, execute: (context: any) => unknown) => execute({commandId: 1, generation: 2, command: 'apply'}),

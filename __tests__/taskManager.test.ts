@@ -59,10 +59,10 @@ describe('TaskManager', () => {
     const {context, manager} = setup();
     const now = Date.now();
     const directionalItems = [
-      {uid: 'forward-only', topic: 'a', q: 'q', a: 'a', cntf: 1, correctf: 0, intf: 300_000, tsf: now - 600_000,
-        cntr: 1, correctr: 0, intr: 300_000, tsr: now},
-      {uid: 'reverse-only', topic: 'a', q: 'q', a: 'a', cntf: 1, correctf: 0, intf: 300_000, tsf: now,
-        cntr: 1, correctr: 0, intr: 300_000, tsr: now - 600_000},
+      {uid: 'forward-only', topic: 'a', q: 'q', a: 'a', intf: 300_000, tsf: now - 600_000,
+        intr: 300_000, tsr: now},
+      {uid: 'reverse-only', topic: 'a', q: 'q', a: 'a', intf: 300_000, tsf: now,
+        intr: 300_000, tsr: now - 600_000},
     ];
     context.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(directionalItems), taskList:[seed],selectedTaskName:seed.name,revision:1,commandGeneration:0});
     if (reverseMode) context.publishTrainingDirection(1, true, 'two');

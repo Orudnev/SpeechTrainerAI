@@ -11,7 +11,6 @@ export {
 export type {SqliteTransactionFatalKind} from './trainingTransaction';
 import { dataRows } from "../debug/testPhraseData";
 import type {TrainingCommandRuntime} from '../application/TrainingCommandQueue';
-import { getTaskMss } from "../tasks/taskScoring";
 import type {MssHistoryRecord} from '../tasks/mssAlgorithm';
 
 SQLite.enablePromise(true);
@@ -54,18 +53,8 @@ export type SpItem = {
   mssF?: number | null;
   mssR?: number | null;
   variants?: Tvariant[]; //"фонетические" синонимы
-  cntf?: number; //количество показов в прямом режиме
-  cntr?: number; //количество показов в обратном режиме
-  df?: number; // Средняя продолжительность ответа в миллисекундах в прямом режиме
-  dr?: number; // Средняя продолжительность ответа в миллисекундах в обратном режиме
-  dwf?: number; // Среднее количество миллисекунд приходящаяся на одно слово ответа п в прямом режиме
-  dwr?: number; // Среднее количество миллисекунд приходящаяся на одно слово ответа п в обратном режиме
   tsf?: number; //timestamp последнего показа в прямом режиме
   tsr?: number; //timestamp последнего показа в обратном режиме
-  correctf?: number; //количество правильных ответов в прямом режиме
-  correctr?: number; //количество правильных ответов в обратном режиме
-  streakf?: number; //текущая серия правильных ответов в прямом режиме
-  streakr?: number; //текущая серия правильных ответов в обратном режиме
   intf?: number; //запланированный интервал повторения в прямом режиме (миллисекунд)
   intr?: number; //запланированный интервал повторения в обратном режиме 
 };
@@ -75,15 +64,6 @@ export type SpItemExport = SpItem & {
   mssr: number; // MSS для обратного режима
 };
 
-
-export function MSS(row: SpItem, isReverse = false) {
-  return getTaskMss(row, isReverse);
-}
-
-export type SpItemResult = Pick<
-  SpItem,
-  "cntf" | "cntr" | "df" | "dr" | "dwf" | "dwr" | "tsf" | "tsr" | "correctf" | "correctr" | "streakf" | "streakr" | "intf" | "intr"
->;
 
 type FatalRuntime = Pick<TrainingCommandRuntime, 'getFatalState' | 'enterFatalState' | 'subscribeFatalState'>;
 let runtime: FatalRuntime | undefined;
@@ -241,39 +221,20 @@ export async function saveVariantsToPhrase(
 
 /** Writes every persistent effect of one matched operation in a single SQLite transaction. */
 export async function persistMatchedOperationTransaction(
-  srcItem: SpItem,
-  result: SpItemResult,
+  srcItem: Pick<SpItem,'uid'>,
+  result: Pick<SpItem,'tsf'|'tsr'|'intf'|'intr'|'dfcltF'|'dfcltR'>,
   settingsPayload: Record<string, unknown>,
   mssHistory: MssHistoryRecord,
 ): Promise<{status: 'committed'} | {status: 'not-committed'; reason: unknown}> {
-  const uid = srcItem.uid;
-  if (!uid) {
-    throw new TypeError('MSS history identity does not match the phrase');
-  }
-  const db = await openSpeechDb();
+  const {uid} = srcItem;
+  if (!uid) throw new TypeError('Missing phrase UID');
+  const forward = mssHistory.direction === 'forward';
+  const difficulty = forward ? result.dfcltF : result.dfcltR;
+  const interval = forward ? result.intf : result.intr;
+  if (difficulty == null || interval == null) throw new Error('Missing answer scheduling state');
+  const scheduling = [mssHistory.answeredAt, interval, difficulty, mssHistory.mss, uid];
   const settings = JSON.stringify(settingsPayload);
-  const isForward = mssHistory.direction === 'forward';
-  const statistics = [
-    result.cntf ?? 0,
-    result.cntr ?? 0,
-    result.df ?? 0,
-    result.dr ?? 0,
-    result.dwf ?? 0,
-    result.dwr ?? 0,
-    result.tsf ?? 0,
-    result.tsr ?? 0,
-    result.correctf ?? 0,
-    result.correctr ?? 0,
-    result.streakf ?? 0,
-    result.streakr ?? 0,
-    result.intf ?? 0,
-    result.intr ?? 0,
-    isForward ? mssHistory.difficulty : srcItem.dfcltF ?? 4,
-    isForward ? srcItem.dfcltR ?? 4 : mssHistory.difficulty,
-    isForward ? mssHistory.mss : srcItem.mssF ?? null,
-    isForward ? srcItem.mssR ?? null : mssHistory.mss,
-    uid,
-  ];
+  const db = await openSpeechDb();
   const history = [
     uid,
     mssHistory.answeredAt,
@@ -287,81 +248,14 @@ export async function persistMatchedOperationTransaction(
 
   return runTrainingTransaction(db, settings, {
     kind: 'matched-operation',
-    statistics,
+    scheduling, direction:mssHistory.direction,
     history,
   });
 }
 
-/**
- * Sync rows with phrases table
- */
-export async function syncPhrasesRows(rows: any[]) {
-  const db = await openSpeechDb();
-
-  for (const row of rows) {
-    const existing = await db.executeSql(
-      `SELECT uid FROM phrases WHERE uid=? LIMIT 1`,
-      [row.uid]
-    );
-    let variantsArray = [];
-    try {
-      variantsArray = JSON.parse(row.variants ?? []);
-    } catch (e) {
-      console.log(`Wrong value format of ${row.variants} for uid ${row.uid}`);
-    }
-    let variants = JSON.stringify(variantsArray);
-    if (existing[0].rows.length > 0) {
-      await db.executeSql(
-        `UPDATE phrases
-          SET topic=?, q=?, a=?, variants=?, cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?
-          WHERE uid=?`,
-        [
-          row.topic,
-          row.q,
-          row.a,
-          variants,
-          row.cntf ?? 0,
-          row.cntr ?? 0,
-          row.df ?? 0,
-          row.dr ?? 0,
-          row.dwf ?? 0,
-          row.dwr ?? 0,
-          row.tsf ?? 0,
-          row.tsr ?? 0,
-          row.correctf ?? 0,
-          row.correctr ?? 0,
-          row.streakf ?? 0,
-          row.streakr ?? 0,
-          row.intf ?? 0,
-          row.intr ?? 0,
-          row.uid,
-        ]
-      );
-
-      continue;
-    }
-
-    await db.executeSql(
-      `INSERT INTO phrases(
-        uid, topic, q, a, variants, cntf, cntr, df, dr, dwf, dwr, tsf, tsr
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-      [
-        row.uid,
-        row.topic,
-        row.q,
-        row.a,
-        variants,
-        row.cntf ?? 0,
-        row.cntr ?? 0,
-        row.df ?? 0,
-        row.dr ?? 0,
-        row.dwf ?? 0,
-        row.dwr ?? 0,
-        row.tsf ?? 0,
-        row.tsr ?? 0,
-      ]
-    );
-  }
+// Import stays disabled until Cloud Sync can publish a consistent runtime projection.
+export async function syncPhrasesRows(_rows: unknown[]): Promise<never> {
+  throw new Error('Cloud Sync temporarily unavailable');
 }
 
 /**

@@ -15,6 +15,7 @@ import {
 } from "../db/speechDb";
 import {getInitialMss, type DifficultyLevel} from '../tasks/mssAlgorithm';
 import {
+  requireCloudSync,
   ReceiveAllRowsFromCloud,
   restoreSettings,
   SendDatabaseToCloud,
@@ -36,6 +37,7 @@ export async function clearDb() {
 }
 
 export async function synchCloudToLocal() {
+  requireCloudSync();
   let response = await ReceiveAllRowsFromCloud();
   if (!response.ok) {
     throw new Error("HTTP error " + response.status);
@@ -57,6 +59,7 @@ function getDisplayedMss(item: SpItem, isReverse = false): number {
 }
 
 export async function synchLocalToCloud() {
+  requireCloudSync();
   let rows = await loadAllPhrases();
   let rowsExp: SpItemExport[] = rows.map(r => ({
     ...r,
@@ -75,10 +78,13 @@ function printRows(rows: SpItem[],allDirections:boolean,snapshot: SharedTaskSnap
     return o.toString().padStart(length, " ").substr(0,length);
   };
   for (let i = 0; i < rows.length; i++) {
-    let r:any = rows[i];
+    const row = rows[i];
+    const progress = snapshot.phraseScheduling[row.uid];
+    if (!progress) continue;
+    const r = {...row,...progress};
     let lineNum = `${fmr(i, 3)}`;
-    let str1 = `${lineNum} ${fml(r.uid,15)}cntf:${fmr(r.cntf, 5)} df:${fmr(r.df.toFixed(0),5)} dwf:${fmr(r.dwf.toFixed(0),5)} correctf:${fmr(r.correctf, 5)} streakf:${fmr(r.streakf, 5)} intf:${fmr(r.intf, 10)} mssf:${fmr(getDisplayedMss(r),4)} ${fml(r.q,50)}`;
-    let str2 = `${fml(r.topic,15)}cntr:${fmr(r.cntr, 5)} dr:${fmr(r.dr.toFixed(0),5)} dwr:${fmr(r.dwr.toFixed(0),5)} correctr:${fmr(r.correctr, 5)} streakr:${fmr(r.streakr, 5)} intr:${fmr(r.intr, 10)} mssr:${fmr(getDisplayedMss(r,true),4)} ${r.a} variants:${r.variants}`;
+    let str1 = `${lineNum} ${fml(r.uid,15)}intf:${fmr(r.intf, 10)} mssf:${fmr(getDisplayedMss(r),4)} ${fml(r.q,50)}`;
+    let str2 = `${fml(r.topic,15)}intr:${fmr(r.intr, 10)} mssr:${fmr(getDisplayedMss(r,true),4)} ${r.a} variants:${r.variants}`;
     if(allDirections){
       console.log(`${str1}\n    ${str2}\n`);
     } else if(snapshot.reverseMode){

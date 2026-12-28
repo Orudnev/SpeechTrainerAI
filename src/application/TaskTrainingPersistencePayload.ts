@@ -8,28 +8,7 @@ type JsonValue =
   | string
   | readonly JsonValue[]
   | SettingsSnapshot;
-type SettingsSnapshot = {readonly [key: string]: JsonValue};
-
-type PhraseStatistics = Readonly<{
-  cntf: number;
-  cntr: number;
-  df: number;
-  dr: number;
-  dwf: number;
-  dwr: number;
-  tsf: number;
-  tsr: number;
-  correctf: number;
-  correctr: number;
-  streakf: number;
-  streakr: number;
-  intf: number;
-  intr: number;
-  dfcltF: DifficultyLevel;
-  dfcltR: DifficultyLevel;
-  mssF: number | null;
-  mssR: number | null;
-}>;
+export type SettingsSnapshot = {readonly [key: string]: JsonValue};
 
 /** Complete snapshots with finite numeric values, validated at coordinator admission. */
 export type TaskTrainingPersistencePayload =
@@ -38,7 +17,7 @@ export type TaskTrainingPersistencePayload =
       kind: 'matched-operation';
       settings: SettingsSnapshot;
       phraseUid: string;
-      statistics: PhraseStatistics;
+      scheduling: import('../tasks/PhraseSchedulingPolicy').PhraseSchedulingState;
       mssHistory: MssHistoryRecord;
     }>
   | Readonly<{

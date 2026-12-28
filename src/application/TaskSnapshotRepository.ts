@@ -1,11 +1,19 @@
 import type {CommandContext} from './TrainingCommandQueue';
 import type {LearnTask} from '../helpers/getNextItemUid';
 import type {SharedTaskSnapshot} from './AppContext';
-import type {PersistenceCoordinator} from './PersistenceCoordinator';
-import type {DifficultyLevel, MssHistoryRecord, TaskTrainingPersistencePayload} from './TaskTrainingPersistencePayload';
+import {
+  cloneAndFreeze,
+  type PersistenceCoordinator,
+} from './PersistenceCoordinator';
+import type {
+  DifficultyLevel,
+  MssHistoryRecord,
+  TaskTrainingPersistencePayload,
+} from './TaskTrainingPersistencePayload';
 import {
   assertActiveTaskTrainingCommandContext,
   buildSettingsPayload,
+  serializedTasks,
   enterTaskTrainingFatalState,
   publishAppliedTaskSettings,
   publishTaskSettings,
@@ -13,17 +21,27 @@ import {
 } from '../db/settings';
 import {loadAllPhrases} from '../db/speechDb';
 import {schedulingSnapshot} from '../tasks/PhraseSchedulingPolicy';
-import type {SpItem, SpItemResult} from '../db/speechDb';
+import type {PhraseSchedulingState} from '../tasks/PhraseSchedulingPolicy';
+import type {SettingsSnapshot} from './TaskTrainingPersistencePayload';
+import type {PersistenceEnqueueReceipt} from './PersistenceCoordinator';
+
+export interface PhraseRepository {
+  enqueueDifficultyUpdate(
+    uid: string,
+    direction: 'forward' | 'reverse',
+    difficulty: DifficultyLevel,
+    context: CommandContext,
+  ): PersistenceEnqueueReceipt;
+}
 
 export type MatchedEffects = Readonly<{
-  item: SpItem;
-  result: SpItemResult;
-  difficultyAfterAnswer: DifficultyLevel;
+  scheduling: PhraseSchedulingState;
+  settings: SettingsSnapshot;
   mssHistory: MssHistoryRecord;
 }>;
 
 /** Capture the exact published task projection alongside the current preferences. */
-export class TaskSnapshotRepository {
+export class TaskSnapshotRepository implements PhraseRepository {
   constructor(
     private readonly persistence: PersistenceCoordinator<TaskTrainingPersistencePayload>,
   ) {}
@@ -34,7 +52,9 @@ export class TaskSnapshotRepository {
 
   async read(context: CommandContext, startup = false) {
     const settings = await readTaskSettingsSnapshot(context, startup);
-    const phraseScheduling = startup ? schedulingSnapshot(await loadAllPhrases()) : undefined;
+    const phraseScheduling = startup
+      ? schedulingSnapshot(await loadAllPhrases())
+      : undefined;
     return {...settings, phraseScheduling};
   }
 
@@ -45,43 +65,27 @@ export class TaskSnapshotRepository {
   ) {
     assertActiveTaskTrainingCommandContext(context);
     try {
-      const settings = buildSettingsPayload(snapshot);
       if (!matched) {
         return this.persistence.enqueue({
           kind: 'settings-snapshot',
-          settings,
+          settings: buildSettingsPayload(snapshot),
         });
       }
-
-      const {item, result: s, difficultyAfterAnswer, mssHistory} = matched;
-      const isForward = mssHistory.direction === 'forward';
-      const statistics = {
-        cntf: s.cntf ?? 0,
-        cntr: s.cntr ?? 0,
-        df: s.df ?? 0,
-        dr: s.dr ?? 0,
-        dwf: s.dwf ?? 0,
-        dwr: s.dwr ?? 0,
-        tsf: s.tsf ?? 0,
-        tsr: s.tsr ?? 0,
-        correctf: s.correctf ?? 0,
-        correctr: s.correctr ?? 0,
-        streakf: s.streakf ?? 0,
-        streakr: s.streakr ?? 0,
-        intf: s.intf ?? 0,
-        intr: s.intr ?? 0,
-        dfcltF: isForward ? difficultyAfterAnswer : item.dfcltF ?? 4,
-        dfcltR: isForward ? item.dfcltR ?? 4 : difficultyAfterAnswer,
-        mssF: isForward ? mssHistory.mss : item.mssF ?? null,
-        mssR: isForward ? item.mssR ?? null : mssHistory.mss,
-      };
-      return this.persistence.enqueue({
-        kind: 'matched-operation',
-        settings,
-        phraseUid: item.uid,
-        statistics,
-        mssHistory,
+      // Preserve the captured preferences (including malformed interval JSON).
+      // Only the task projection changes as a result of this answer.
+      const settings = Object.freeze({
+        ...matched.settings,
+        taskList: cloneAndFreeze(serializedTasks(snapshot.taskList)),
       });
+      return this.persistence.enqueue(
+        Object.freeze({
+          kind: 'matched-operation' as const,
+          settings,
+          phraseUid: matched.scheduling.uid,
+          scheduling: matched.scheduling,
+          mssHistory: matched.mssHistory,
+        }),
+      );
     } catch (error) {
       // Publication is irrevocable even if synchronous admission fails.
       enterTaskTrainingFatalState(error);
@@ -96,12 +100,19 @@ export class TaskSnapshotRepository {
     context: CommandContext,
   ) {
     assertActiveTaskTrainingCommandContext(context);
-    return this.persistence.enqueue({
-      kind: 'phrase-difficulty-update',
-      phraseUid,
-      direction,
-      difficulty,
-    });
+    try {
+      return this.persistence.enqueue(
+        Object.freeze({
+          kind: 'phrase-difficulty-update' as const,
+          phraseUid,
+          direction,
+          difficulty,
+        }),
+      );
+    } catch (error) {
+      enterTaskTrainingFatalState(error);
+      throw error;
+    }
   }
 
   enqueueAndMirror(

@@ -1,3 +1,5 @@
+import {Alert} from 'react-native';
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import React from 'react';
 import {afterEach, expect, it, jest} from '@jest/globals';
 import renderer, {act} from 'react-test-renderer';
@@ -99,10 +101,10 @@ const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 
 const items = [{uid: 'a', topic: 'topic', q: 'first', a: 'hello'},
   {uid: 'b', topic: 'topic', q: 'second', a: 'world'}];
 
-async function mountTrainer() {
+async function mountTrainer(single=false) {
   jest.useFakeTimers();
   const taskState = new AppContextStore();
-  taskState.publishTaskSnapshot({taskList: [task], selectedTaskName: task.name, phraseUid: 'a',
+  taskState.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(items),taskList: [single ? {...task,itemUids:['a']} : task], selectedTaskName: task.name, phraseUid: 'a',
     commandGeneration: 1, revision: 1});
   const runtime: ConstructorParameters<typeof TrainingController>[2] = {
     run: async (_name, execute) => execute({generation: 2} as any),
@@ -165,7 +167,7 @@ it('reselects after task switches and configuration changes and stays idle witho
   await publish(4, [{...other, itemUids: []}], null);
   expect(tree.root.findByProps({icon: 'microphone'})).toBeDefined();
   await publish(5, [], null);
-  expect(select).toHaveBeenCalledTimes(4);
+  expect(select).toHaveBeenCalledTimes(2);
   await act(async () => { jest.advanceTimersByTime(300); });
   expect(speakAndListen).not.toHaveBeenCalled();
   act(() => tree.unmount());
@@ -187,4 +189,27 @@ it('cancels speech on exit and reactivates on return and engine change', async (
   jest.advanceTimersByTime(300);
   expect(speakAndListen).toHaveBeenCalledTimes(1);
   jest.mocked(getAsrEngineId).mockReturnValue('android-en');
+});
+
+it('keeps the trainer idle on no-eligible and allows a later Skip from null', async()=>{
+  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>undefined);
+  const {tree,taskState,select}=await mountTrainer(true);
+  await act(async()=>{jest.advanceTimersByTime(300);});
+  const receive=jest.mocked(AsrService.subscribeResults).mock.calls[0][0];
+  await act(async()=>{receive({type:'final',text:'hello',engineId:'android-en',sessionId:'1',sessionRole:'training'});});
+  const before=taskState.getTaskSnapshot();
+  expect(before).toMatchObject({phraseUid:null,taskList:[{indf:0,itemUids:['a']}]});
+  expect(alert).toHaveBeenCalledTimes(1);
+  const skip=tree.root.findByProps({title:'Skip Phrase'}).props.onPress;
+  await act(async()=>{skip();});
+  expect(alert).toHaveBeenCalledTimes(2);
+  expect(taskState.getTaskSnapshot()).toBe(before);
+  expect(select).not.toHaveBeenCalled();
+  await act(async()=>{jest.advanceTimersByTime(120000);});
+  expect(speakAndListen).toHaveBeenCalledTimes(1);
+  await act(async()=>{skip();});
+  expect(taskState.getTaskSnapshot()?.phraseUid).toBe('a');
+  await act(async()=>{jest.advanceTimersByTime(300);});
+  expect(speakAndListen).toHaveBeenCalledTimes(2);
+  act(()=>tree.unmount());
 });

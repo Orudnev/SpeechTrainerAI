@@ -1,65 +1,34 @@
-import { getRecencyFactor, pickNextPhraseIndex } from "../src/components/phraseSelection";
-import { MSS, SpItem } from "../src/db/speechDb";
-
-
-const testItems: Partial<SpItem>[] = [
-  { cntf: 0, tsf: 0, correctf: 10, dwf: 0, streakf: 0 },
-];
-
-function wt(
-  allItems: SpItem[],
-  currentUid: string,
-  reverseMode: boolean,
-  recentHistory: string[]
-){
-  const weighted = allItems.map((item, index) => {
-    const weakness = MSS(item, reverseMode);
-    const recencyFactor = getRecencyFactor(item.uid, recentHistory);
-    const sameAsCurrentFactor = item.uid === currentUid ? 0.01 : 1;
-
-    return {
-      index,
-      weight: weakness * recencyFactor * sameAsCurrentFactor,
-    };
+import {test, expect} from '@jest/globals';
+import {
+  schedulingSnapshot,
+  selectPhrase,
+} from '../src/tasks/PhraseSchedulingPolicy';
+const phrases = schedulingSnapshot([
+  {uid: 'first', topic: 'a', dfcltF: 1, mssF: 95, tsf: 10, intf: 1, tsr: 100},
+  {uid: 'second', topic: 'a', dfcltF: 1, mssF: 15, tsf: 10, intf: 5, tsr: 99},
+  {uid: 'third', topic: 'b', dfcltF: 4},
+]);
+const input = {
+  phrases,
+  direction: 'forward' as const,
+  itemUids: ['missing', 'first', 'second'],
+  now: 20,
+  minimumRepeatIntervalMs: 10,
+};
+test('D1 timestamp ties preserve task order regardless of MSS and interval', () => {
+  expect(selectPhrase(input)).toEqual({
+    status: 'selected',
+    index: 1,
+    uid: 'first',
   });
-}
-
-function item(uid: string, partial: Partial<SpItem> = {}): SpItem {
-  return {
-    uid,
-    topic: "t",
-    q: "q",
-    a: "a",
-    ...partial,
-  };
-}
-
-describe("phrase selection", () => {
-  
-  // it("treats unseen items as weak even with zero duration", () => {
-  //   const unseen = item("u", { cntf: 0, dwf: 0 });
-  //   const seenFast = item("s", { cntf: 5, dwf: 500 });
-
-  //   expect(getWeaknessScore(unseen, false)).toBeGreaterThan(
-  //     getWeaknessScore(seenFast, false)
-  //   );
-  // });
-
-  it("does not always pick the first element", () => {
-    const items = [
-      item("a", { cntf: 1, dwf: 1000 }),
-      item("b", { cntf: 1, dwf: 1000 }),
-      item("c", { cntf: 1, dwf: 1000 }),
-    ];
-    const randomValues = [0.05, 0.45, 0.85];
-    const picks = randomValues.map((v) => {
-      const spy = jest.spyOn(Math, "random").mockReturnValue(v);
-      const picked = pickNextPhraseIndex(items, "z", false, []);
-      spy.mockRestore();
-      return picked;
-    });
-    console.log(`picks:${picks}`);
-    expect(new Set(picks).size).toBeGreaterThan(1);
-    expect(picks).toEqual([0, 1, 2]);
+  expect(selectPhrase({...input, now: 19})).toEqual({status: 'no-eligible'});
+  expect(
+    selectPhrase({...input, direction: 'reverse', now: 110}),
+  ).toMatchObject({uid: 'second'});
+});
+test('an eligible current UID may win again and timestamp zero bypasses both intervals', () => {
+  const fresh = schedulingSnapshot([{...phrases.first, tsf: 0, intf: 1000}]);
+  expect(selectPhrase({...input, now: 1, phrases: fresh})).toMatchObject({
+    uid: 'first',
   });
 });

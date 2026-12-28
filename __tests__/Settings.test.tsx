@@ -159,6 +159,17 @@ describe('Settings text input drafts', () => {
     expect(resume).toHaveBeenCalledTimes(1);
   });
 
+  test('both Cloud Sync actions remain disabled with no handler',async()=>{
+    await renderAfterLoading();
+    const buttons=renderer.root.findAll(node=>String(node.type)==='MockButton' &&
+      String(node.props.children).includes('temporarily unavailable'));
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button.props.disabled).toBe(true);
+      expect(button.props.onPress).toBeUndefined();
+    }
+  });
+
   test('shows each draft immediately while its settings FIFO Promise is pending', async () => {
     await renderAfterLoading();
     const apiKeyInput = inputByValue('loaded-api-key');

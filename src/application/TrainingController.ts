@@ -1,4 +1,4 @@
-import {selectPhrase} from '../tasks/PhraseSchedulingPolicy';
+import {selectPhrase, type PhraseSchedulingSnapshot} from '../tasks/PhraseSchedulingPolicy';
 import {getAppSettingValue} from '../db/settings';
 import type {AppContextStore, SharedTaskSnapshot} from './AppContext';
 import type {TaskManager, TaskResult} from './TaskManager';
@@ -75,9 +75,9 @@ export class TrainingController {
   }
 
   /** Calculates the cursor projection for an already matched displayed phrase. */
-  prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse'): MatchedCursorTransition | null {
+  prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse', phrases: PhraseSchedulingSnapshot, now:number, minimumRepeatIntervalMs:number): MatchedCursorTransition | null {
     const current = this.appContext.getTaskSnapshot();
-    if (!current) return null;
+    if (!current || current.phraseUid !== phraseUid) return null;
     if ((direction === 'reverse') !== current.reverseMode) return null;
     const tasks = current.taskList.filter(task => task.name === current.selectedTaskName);
     if (tasks.length !== 1) return null;
@@ -86,9 +86,10 @@ export class TrainingController {
     const key = direction === 'reverse' ? 'indr' : 'indf';
     const cursor = task[key];
     if (!Number.isInteger(cursor) || cursor < 0 || cursor >= task.itemUids.length || task.itemUids[cursor] !== phraseUid) return null;
-    const nextCursor = (cursor + 1) % task.itemUids.length;
+    const selected = selectPhrase({itemUids: task.itemUids, direction, phrases, now, minimumRepeatIntervalMs});
+    const nextCursor = selected.status === 'selected' ? selected.index : cursor;
     return Object.freeze({taskName: task.name, direction, expectedCursor: cursor,
-      expectedRevision: current.revision, nextCursor, nextPhraseUid: task.itemUids[nextCursor] ?? null});
+      expectedRevision: current.revision, nextCursor, nextPhraseUid: selected.status === 'selected' ? selected.uid : null});
   }
 
   /** Owns one in-flight Next transition, matching the former Trainer interaction guard. */

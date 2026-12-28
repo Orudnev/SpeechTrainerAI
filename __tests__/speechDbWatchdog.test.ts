@@ -120,7 +120,7 @@ test.each([ok, failure])('timeout ignores late SQL $type and blocks retained han
   const listener = jest.fn();
   settings.subscribeTaskTrainingFatalState(listener);
   const active = settings.runTaskTrainingCommand('write', async () => {
-    await db.executeSql('UPDATE phrases SET cntf=1');
+    await db.executeSql('UPDATE phrases SET tsf=1');
     published();
   }).catch(error => error);
   await tick();
@@ -186,7 +186,7 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   // The driver prefixes standalone executeSql batches with SELECT 1.
   expect(calls[0][0].executes.map(s => s.sql)).toEqual(['SELECT 1', 'PRAGMA user_version;']);
   const reading = nextBatch();
-  calls[0][1]([ok, {type: 'success', result: {rows: [{user_version: 2}]}}]);
+  calls[0][1]([ok, {type: 'success', result: {rows: [{user_version: 3}]}}]);
   await reading;
   expect(calls).toHaveLength(2);
   expect(calls[1][0].executes.map(s => s.sql)).toEqual([
@@ -209,8 +209,8 @@ test.each(['rollback-outcome-unknown', 'callback-timeout'])('Matched %s shuts do
   const publish = jest.fn();
   const saving = settings.runTaskTrainingCommand('matched', async () => {
     await speech.persistMatchedOperationTransaction(
-      {uid: 'a', topic: 't', q: 'q', a: 'a'},
-      {},
+      {uid:'a'},
+      {dfcltF:4,intf:0},
       {},
       {answeredAt: 1, direction: 'forward', difficulty: 4, mss: 5,
         hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},

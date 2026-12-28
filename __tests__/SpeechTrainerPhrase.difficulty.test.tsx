@@ -1,3 +1,4 @@
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import React from 'react';
 import {afterEach, expect, it, jest} from '@jest/globals';
 import renderer, {act} from 'react-test-renderer';
@@ -49,7 +50,7 @@ async function mountTrainer(setPhraseDifficulty: Pick<SetPhraseDifficultyUseCase
   jest.useFakeTimers();
   const step = jest.spyOn(speechStep, 'runTrainerSpeechStep').mockResolvedValue(undefined);
   const taskState = new AppContextStore();
-  taskState.publishTaskSnapshot({taskList: [], selectedTaskName: '', phraseUid: 'a',
+  taskState.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([{uid:'a',topic:'t'}]),taskList: [], selectedTaskName: '', phraseUid: 'a',
     commandGeneration: 1, revision: 1, reverseMode: false});
   const context = {taskState, currPage: 'main', startupStatus: 'ready', isStartupReady: () => true,
     trainingController: {}, setPhraseDifficulty};
@@ -60,7 +61,7 @@ async function mountTrainer(setPhraseDifficulty: Pick<SetPhraseDifficultyUseCase
     </AppContext.Provider>);
   });
   const group = () => tree.root.findByType('RadioButtonGroup' as any).props;
-  return {tree, group, step};
+  return {tree, group, step,taskState};
 }
 
 it('admits only listening events and completes accepted changes across phase transitions', async () => {
@@ -69,7 +70,7 @@ it('admits only listening events and completes accepted changes across phase tra
     commit = () => resolve({status: 'committed'});
   });
   const execute = jest.fn(() => completion);
-  const {tree, group, step} = await mountTrainer({execute});
+  const {tree, group, step,taskState} = await mountTrainer({execute});
   const checkButtons = (disabled: boolean) => {
     const buttons = tree.root.findAll(node => typeof node.props.disabled === 'boolean' &&
       ['4', '3', '2', '1'].includes(node.props.value));
@@ -105,6 +106,9 @@ it('admits only listening events and completes accepted changes across phase tra
   expect(group().value).toBe('4');
 
   act(() => { onSpeaking(); });
+  act(()=>{ taskState.publishTaskSnapshot({taskList:[],selectedTaskName:'',revision:1,commandGeneration:2,
+    phraseScheduling:schedulingSnapshot([{uid:'a',topic:'t',dfcltF:2}])}); });
+  expect(group().value).toBe('2');
   await act(async () => { commit(); await completion; });
   expect(group().value).toBe('2');
   checkButtons(true);
@@ -141,7 +145,7 @@ it('commits an accepted Difficulty update after unmount while persistence is pen
   void pending.then(settled);
   await act(async () => { tree.unmount(); });
   expect(persisted).not.toHaveBeenCalled();
-  expect(settled).not.toHaveBeenCalled();
+  expect(settled).toHaveBeenCalledWith({status:'committed'});
 
   commit();
   await expect(pending).resolves.toEqual({status: 'committed'});

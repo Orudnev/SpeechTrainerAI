@@ -42,6 +42,11 @@ const projection = {
   reverseMode: false,
 };
 
+function settingsOf(payload: TaskTrainingPersistencePayload) {
+  if (payload.kind === 'phrase-difficulty-update') throw new Error('Expected task settings');
+  return payload.settings;
+}
+
 function setup(
   write: (
     payload: TaskTrainingPersistencePayload,
@@ -130,13 +135,10 @@ it('publishes all six transitions before admission and releases FIFO while the f
   await expect(
     matched.execute({
       phraseUid: 'a',
-      item: {uid: 'a', topic: 'topic', q: 'q', a: 'a'},
-      currentAnswer: 'a',
-      listeningStartedAt: null,
       direction: 'reverse',
-      difficultyAtAnswer: 4,
+
       hints: {hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},
-      resetStreakOnError: false,
+
       asrIdentity: null,
     }),
   ).resolves.toMatchObject({status: 'committed'});
@@ -154,7 +156,7 @@ it('publishes all six transitions before admission and releases FIFO while the f
   expect(enqueue).toHaveBeenCalledTimes(6);
   observed.forEach((snapshot, index) => {
     expect(atAdmission[index]).toBe(snapshot);
-    expect(enqueue.mock.calls[index][0].settings).toMatchObject({
+    expect(settingsOf(enqueue.mock.calls[index][0])).toMatchObject({
       taskList: snapshot.taskList,
       selectedTaskName: snapshot.selectedTaskName,
       reverseMode: snapshot.reverseMode,
@@ -169,26 +171,26 @@ it('publishes all six transitions before admission and releases FIFO while the f
   const saved = saveAppSettingsToDb();
   await runTaskTrainingCommand('after-settings', () => undefined);
   expect(writes).toHaveLength(1);
-  expect(Object.isFrozen(writes[0].settings.taskList)).toBe(true);
+  expect(Object.isFrozen(settingsOf(writes[0]).taskList)).toBe(true);
   commit();
   await saved;
   expect(writes).toHaveLength(7);
-  expect(writes[0].settings).toMatchObject({
+  expect(settingsOf(writes[0])).toMatchObject({
     reverseMode: false,
     taskList: [{indf: 0, indr: 0}],
   });
   expect(writes[5]).toMatchObject({
     kind: 'matched-operation',
     phraseUid: 'a',
-    statistics: {cntr: 1},
+    scheduling: {tsr: expect.any(Number)},
   });
-  expect(writes[6].settings).toMatchObject({
+  expect(settingsOf(writes[6])).toMatchObject({
     reverseMode: true,
     taskList: [{indf: 1, indr: 1}],
     groupingScope: 'Current Topic',
   });
-  expect(writes.map(p => p.settings)).toEqual(
-    enqueue.mock.calls.map(([p]) => p.settings),
+  expect(writes.map(p => settingsOf(p))).toEqual(
+    enqueue.mock.calls.map(([p]) => settingsOf(p)),
   );
 });
 
@@ -231,7 +233,7 @@ it('publishes imported legacy tasks before enqueue and preserves missing fields 
     phraseUid: 'old',
     reverseMode: true,
   });
-  expect(write.mock.calls[0][0].settings.taskList).toEqual([
+  expect(settingsOf(write.mock.calls[0][0]).taskList).toEqual([
     {name: 'Legacy', itemUids: ['old'], selectedTopics: [], indf: 0, indr: 0},
   ]);
 });

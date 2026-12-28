@@ -33,7 +33,8 @@ type Effects =
   | {kind: 'settings-snapshot'}
   | {
       kind: 'matched-operation';
-      statistics: Bindings;
+      scheduling: Bindings;
+      direction: 'forward' | 'reverse';
       history: Bindings;
     }
   | {
@@ -136,11 +137,10 @@ export function runTrainingTransaction(
       return;
     }
     tx.executeSql(
-      `UPDATE phrases
-        SET cntf=?, cntr=?, df=?, dr=?, dwf=?, dwr=?, tsf=?, tsr=?, correctf=?, correctr=?, streakf=?, streakr=?, intf=?, intr=?,
-            dfcltF=?, dfcltR=?, mssF=?, mssR=?
-        WHERE uid=?`,
-      effects.statistics,
+      effects.direction === 'forward'
+        ? 'UPDATE phrases SET tsf=?, intf=?, dfcltF=?, mssF=? WHERE uid=?'
+        : 'UPDATE phrases SET tsr=?, intr=?, dfcltR=?, mssR=? WHERE uid=?',
+      effects.scheduling,
       (current, update) => {
         if (settled || update?.rowsAffected !== 1) {
           return abort(current);

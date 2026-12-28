@@ -1,3 +1,4 @@
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import {describe, expect, it, jest} from '@jest/globals';
 import type {PersistenceOutcome} from '../src/application/TrainingCommandQueue';
 import {AppContextStore, SharedTaskSnapshot} from '../src/application/AppContext';
@@ -284,4 +285,19 @@ describe('ApplyTaskUseCase', () => {
     expect(actionError).toHaveBeenCalledTimes(1);
     expect(state.app.getTaskSnapshot()?.selectedTaskName).toBe('B');
   });
+});
+
+it('rechecks the preview revision inside FIFO before preparing or enqueuing',async()=>{
+  let resume!:()=>void;
+  const gate=new Promise<void>(resolve=>{resume=resolve;});
+  const runtime={run:async (_name:string,run:()=>unknown)=>{await gate;return run();},assertActiveContext:jest.fn()};
+  const state=setup(async()=>({status:'committed'}),{runtime});
+  const pending=state.useCase.execute(projection);
+  const changed=state.app.publishTaskSnapshot({...state.app.getTaskSnapshot()!,
+    phraseScheduling:schedulingSnapshot([{uid:'a',topic:'new'}])});
+  resume();
+  await expect(pending).resolves.toEqual({status:'stale-preview'});
+  expect(state.app.getTaskSnapshot()).toBe(changed);
+  expect(state.prepare).not.toHaveBeenCalled();
+  expect(state.persist).not.toHaveBeenCalled();
 });

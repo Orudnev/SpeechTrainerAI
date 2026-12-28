@@ -257,7 +257,7 @@ describe('task cursor settings persistence', () => {
       const repository = new TaskSnapshotRepository({enqueue} as any);
       await runTaskTrainingCommand('matched', context => {
         repository.enqueue(projection, context, {
-          item: {uid: 'first'}, result: {}, difficultyAfterAnswer: 1,
+          scheduling: {uid: 'first'}, settings:buildSettingsPayload(projection),
           mssHistory: {direction: 'forward', mss: 20},
         } as any);
       });
@@ -510,10 +510,16 @@ describe('task cursor settings persistence', () => {
         new AppContextStore(),
         new TaskSnapshotRepository({} as any),
       );
-    mockPersistedSettingsSnapshot({...confirmedTaskState([task], task.name, true), asrModelType, openAiApiKey: 'stored'});
+    const legacyTask = {...task,maxFreshItemCount:2};
+    mockPersistedSettingsSnapshot({...confirmedTaskState([legacyTask], task.name, true), asrModelType, openAiApiKey: 'stored'});
     const pending = runTaskTrainingCommand('startup', context => manager.load(context, true));
     await readSnapshot();
     const snapshot = await pending;
+    expect(snapshot.taskList[0]).not.toHaveProperty('maxFreshItemCount');
+    expect(buildSettingsPayload(snapshot).taskList[0]).not.toHaveProperty('maxFreshItemCount');
+    expect(snapshot.phraseSchedulingRevision).toBe(1);
+    expect(snapshot.phraseScheduling.a).toEqual({uid:'a',topic:'t',dfcltF:4,dfcltR:4,mssF:null,mssR:null,
+      tsf:0,tsr:0,intf:0,intr:0});
     expect(snapshot.reverseMode).toBe(true);
     expect(snapshot.selectedTaskName).toBe(task.name);
     expect(getAppSettingValue('asrModelType')).toBe(asrModelType);

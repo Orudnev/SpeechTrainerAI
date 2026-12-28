@@ -223,7 +223,7 @@ function ownDataValue(source: object, key: string | number): unknown {
   return descriptor.value;
 }
 
-function cloneAndFreeze<T>(value: T, ancestors = new WeakSet<object>()): DeepReadonly<T> {
+export function cloneAndFreeze<T>(value: T, ancestors = new WeakSet<object>()): DeepReadonly<T> {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
     return value as DeepReadonly<T>;
   }

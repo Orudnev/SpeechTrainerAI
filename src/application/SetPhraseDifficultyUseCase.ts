@@ -41,8 +41,7 @@ export class SetPhraseDifficultyUseCase {
         };
       }
 
-      // The command FIFO ends at admission. Only the caller waits for SQLite.
-      await receipt.completion;
+      // Admission completes the command. PersistenceCoordinator owns durable failure handling.
       return {status: 'committed'};
     } catch (reason) {
       return {status: 'not-committed', reason};

@@ -27,17 +27,17 @@ describe('SetPhraseDifficultyUseCase', () => {
       return 'done';
     });
     await expect(next).resolves.toBe('done');
-    expect(settled).not.toHaveBeenCalled();
+    await expect(pending).resolves.toEqual({status:'committed'});
+    expect(settled).toHaveBeenCalledTimes(1);
 
     if (outcome === 'success') {
       commit();
       await expect(pending).resolves.toEqual({status: 'committed'});
     } else {
       const reason = new Error('SQLite update failed');
+      const rejected = expect(completion).rejects.toBe(reason);
       fail(reason);
-      const result = await pending;
-      expect(result.status).toBe('not-committed');
-      if (result.status === 'not-committed') expect(result.reason).toBe(reason);
+      await rejected;
     }
   });
 

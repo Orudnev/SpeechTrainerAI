@@ -170,14 +170,14 @@ function createLegacySchema(database: SqliteTestDatabase) {
 }
 
 describe('speech database schema migration', () => {
-  sqliteTest('creates the complete version 2 schema from an empty database', async () => {
+  sqliteTest('creates the complete version 3 schema from an empty database', async () => {
     const database = new sqlite!.DatabaseSync(':memory:');
     try {
       const adapter = createDatabaseAdapter(database);
       await migrateSpeechDb(adapter, () => false);
 
       expect(database.prepare('PRAGMA user_version;').all()[0])
-        .toEqual({user_version: 2});
+        .toEqual({user_version: 3});
 
       const tables = database
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;")
@@ -225,9 +225,7 @@ describe('speech database schema migration', () => {
           topic: 'Travel',
           q: 'вокзал',
           a: 'station',
-          cntf: 12,
           tsf: 123456,
-          correctf: 9,
           dfcltF: 4,
           dfcltR: 4,
           mssF: null,
@@ -240,13 +238,13 @@ describe('speech database schema migration', () => {
       ).toEqual([]);
       expect(database.prepare('SELECT * FROM mssHistory;').all()).toEqual([]);
       expect(database.prepare('PRAGMA user_version;').all()[0])
-        .toEqual({user_version: 2});
+        .toEqual({user_version: 3});
     } finally {
       database.close();
     }
   });
 
-  sqliteTest('is idempotent and does not rerun DDL after version 1 is confirmed', async () => {
+  sqliteTest('is idempotent and does not rerun DDL after version 3 is confirmed', async () => {
     const database = new sqlite!.DatabaseSync(':memory:');
     try {
       const sqlLog: string[] = [];
@@ -255,18 +253,18 @@ describe('speech database schema migration', () => {
       await migrateSpeechDb(adapter, () => false);
       const firstRunSql = sqlLog.length;
       const firstRunDdl = sqlLog.filter(sql => /^(CREATE|ALTER)\s/i.test(sql.trimStart()));
-      expect(adapter.transactionCount).toBe(2);
+      expect(adapter.transactionCount).toBe(3);
       expect(firstRunDdl.length).toBeGreaterThan(0);
 
       await migrateSpeechDb(adapter, () => false);
 
-      expect(adapter.transactionCount).toBe(2);
+      expect(adapter.transactionCount).toBe(3);
       expect(sqlLog.slice(firstRunSql)).toEqual(['PRAGMA user_version;']);
       expect(sqlLog.filter(sql => /^(CREATE|ALTER)\s/i.test(sql.trimStart()))).toHaveLength(
         firstRunDdl.length,
       );
       expect(database.prepare('PRAGMA user_version;').all()[0])
-        .toEqual({user_version: 2});
+        .toEqual({user_version: 3});
     } finally {
       database.close();
     }
@@ -300,7 +298,7 @@ describe('speech database schema migration', () => {
       await migrateSpeechDb(adapter, () => false);
 
       expect(database.prepare('PRAGMA user_version;').all()[0])
-        .toEqual({user_version: 2});
+        .toEqual({user_version: 3});
       expect(database.prepare('SELECT * FROM mssHistory;').all()).toEqual([{
         uid: 'phrase-a',
         answeredAt: 123456,
@@ -319,7 +317,7 @@ describe('speech database schema migration', () => {
       expect(database.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'mssHistory_uid_direction_time';",
       ).all()).toHaveLength(1);
-      expect(adapter.transactionCount).toBe(1);
+      expect(adapter.transactionCount).toBe(2);
     } finally {
       database.close();
     }
@@ -408,4 +406,46 @@ describe('speech database schema migration', () => {
       database.close();
     }
   });
+});
+
+sqliteTest('v2 rollback, retry and exact v3 preservation without rebuilding history',async()=>{
+  const db = new sqlite!.DatabaseSync(':memory:');
+  try {
+    createLegacySchema(db);
+    db.exec(`
+      DROP TABLE result;
+      ALTER TABLE phrases ADD COLUMN dfcltF INTEGER DEFAULT 4;
+      ALTER TABLE phrases ADD COLUMN dfcltR INTEGER DEFAULT 4;
+      ALTER TABLE phrases ADD COLUMN mssF INTEGER;
+      ALTER TABLE phrases ADD COLUMN mssR INTEGER;
+      CREATE TABLE mssHistory(uid TEXT, mss REAL);
+      INSERT INTO mssHistory VALUES ('a',12.25),('b',95.75);
+      INSERT INTO phrases(uid,topic,q,a,variants,dfcltF,dfcltR,mssF,mssR,tsf,tsr,intf,intr)
+        VALUES ('a','t','q','answer','[1]',1,3,80.25,NULL,11,22,33,44),
+        ('b','r','w','a',NULL,2,4,NULL,18.75,88,77,66,55);
+      PRAGMA user_version=2;
+      CREATE VIEW injected AS SELECT cntf FROM phrases;
+    `);
+    const columns='uid,topic,q,a,variants,dfcltF,dfcltR,mssF,mssR,tsf,tsr,intf,intr';
+    const rows=()=>db.prepare('SELECT '+columns+' FROM phrases ORDER BY uid').all();
+    const history=()=>db.prepare('SELECT rowid,* FROM mssHistory').all();
+    const before=rows(), records=history();
+    await expect(migrateSpeechDb(createDatabaseAdapter(db),()=>false)).rejects.toThrow('2 -> 3');
+    expect(db.prepare('PRAGMA user_version').all()).toEqual([{user_version:2}]);
+    expect(rows()).toEqual(before);
+    expect(history()).toEqual(records);
+    db.exec('DROP VIEW injected');
+    const log:string[]=[];
+    const adapter=createDatabaseAdapter(db,log);
+    await migrateSpeechDb(adapter,()=>false);
+    await migrateSpeechDb(adapter,()=>false);
+    expect(adapter.transactionCount).toBe(1);
+    expect(db.prepare('PRAGMA user_version').all()).toEqual([{user_version:3}]);
+    const info=db.prepare('PRAGMA table_info(phrases)').all();
+    expect(info.map(r=>r.name)).toEqual(columns.split(','));
+    expect(info.filter(r=>String(r.name).startsWith('mss')).map(r=>r.type)).toEqual(['REAL','REAL']);
+    expect(rows()).toEqual(before);
+    expect(history()).toEqual(records);
+    expect(log.join(' ')).not.toMatch(/mssHistory/i);
+  } finally {db.close();}
 });

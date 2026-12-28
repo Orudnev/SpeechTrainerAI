@@ -1,5 +1,5 @@
 import type {CommandContext} from './TrainingCommandQueue';
-import type {SpItem} from '../db/speechDb';
+import type {PhraseSchedulingSnapshot} from '../tasks/PhraseSchedulingPolicy';
 import {AppContextStore, ReadonlyLearnTask, SharedTaskSnapshot} from './AppContext';
 import {LearnTask} from '../helpers/getNextItemUid';
 import {buildTaskItems} from '../tasks/taskBuilder';
@@ -66,13 +66,16 @@ export class TaskManager {
     context: CommandContext,
     phraseUid?: string | null,
     matched?: MatchedEffects,
+    phraseScheduling?: PhraseSchedulingSnapshot,
+    taskChanged = true,
   ): SharedTaskSnapshot {
     this.repository.assertActive(context);
     const prior = this.getSnapshot();
     const snapshot = this.appContext.publishTaskSnapshot({
       taskList,
       selectedTaskName,
-      revision: (prior?.revision ?? 0) + 1,
+      phraseScheduling,
+      revision: (prior?.revision ?? 0) + Number(taskChanged),
       commandGeneration: context.generation,
       ...(phraseUid !== undefined ? {phraseUid} : {}),
     });
@@ -212,6 +215,14 @@ export class TaskManager {
     ) {
       return null;
     }
+    const row = current.phraseScheduling[input.phraseUid];
+    if (!row) return null;
+    this.repository.assertActive(context);
+    const key = input.direction === 'reverse' ? 'dfcltR' : 'dfcltF';
+    if (row[key] === input.difficulty) return {unchanged:true};
+    const updated = Object.freeze({...row, [key]:input.difficulty});
+    this.appContext.publishTaskSnapshot({...current, taskList:current.taskList,
+      commandGeneration:context.generation, phraseScheduling:{...current.phraseScheduling, [row.uid]:updated}});
     return this.repository.enqueueDifficultyUpdate(
       input.phraseUid,
       input.direction,
@@ -220,7 +231,8 @@ export class TaskManager {
     );
   }
 
-  async commitMatchedOperation(input: {transition: MatchedCursorTransition; phraseUid: string; item: SpItem; result: import('../db/speechDb').SpItemResult; difficultyAfterAnswer: MatchedEffects['difficultyAfterAnswer']; mssHistory: MatchedEffects['mssHistory']}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
+  async commitMatchedOperation(input: {transition: MatchedCursorTransition; phraseUid:string;
+    phrases:PhraseSchedulingSnapshot; effects:MatchedEffects}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.transition.expectedRevision) throw new Error('Matched task revision is stale');
     const matches = current.taskList.filter(task => task.name === input.transition.taskName);
@@ -233,7 +245,8 @@ export class TaskManager {
     const taskList = current.taskList.map(value => value.name === task.name
       ? {...cloneTask(value), [cursorKey]: input.transition.nextCursor}
       : cloneTask(value));
-    if (input.item.uid !== input.phraseUid) {
+    if (current.phraseUid !== input.phraseUid || input.effects.scheduling.uid !== input.phraseUid ||
+        (input.transition.nextPhraseUid !== null && task.itemUids[input.transition.nextCursor] !== input.transition.nextPhraseUid)) {
       throw new Error('Matched item is stale');
     }
     const snapshot = this.publish(
@@ -241,7 +254,7 @@ export class TaskManager {
       current.selectedTaskName,
       context,
       input.transition.nextPhraseUid,
-      {item: input.item, result: input.result, difficultyAfterAnswer: input.difficultyAfterAnswer, mssHistory: input.mssHistory},
+      input.effects, input.phrases, input.transition.nextCursor !== input.transition.expectedCursor,
     );
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }

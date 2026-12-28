@@ -1,4 +1,5 @@
-﻿import {beforeEach, describe, expect, it, jest} from '@jest/globals';
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
+import {beforeEach, describe, expect, it, jest} from '@jest/globals';
 import {NativeModules} from 'react-native';
 import {
   openSpeechDb,
@@ -62,8 +63,7 @@ const testMssHistory = {
   fullPhraseHint: false,
 };
 const item = {uid: 'phrase-a', topic: 'topic', q: 'question', a: 'answer'};
-const result = {cntf: 1, cntr: 0, df: 10, dr: 0, dwf: 10, dwr: 0, tsf: 10, tsr: 0,
-  correctf: 1, correctr: 0, streakf: 1, streakr: 0, intf: 60000, intr: 0};
+const result = {dfcltF:4 as const,tsf:10,intf:0};
 
 function take(...sql: string[]) {
   expect(batches).toHaveLength(1);
@@ -83,7 +83,7 @@ function matched() {
   const task = {name: 'Practice', itemUids: [item.uid, 'phrase-b'], selectedTopics: ['topic'],
     plannedDayItemCount: 2, indf: 0, indr: 0};
   app.publishTaskSnapshot({
-    taskList: [task],
+    phraseScheduling:schedulingSnapshot([item,{uid:'phrase-b',topic:'topic'}]),taskList: [task],
     selectedTaskName: task.name,
     phraseUid: item.uid, revision: 1, commandGeneration: 1, reverseMode: false});
   const published = jest.fn();
@@ -99,10 +99,10 @@ function matched() {
   const manager = new TaskManager(app, new TaskSnapshotRepository(persistence));
   const controller = new TrainingController(manager, app, {run: runTaskTrainingCommand});
   const saving = new MatchedOperationUseCase(manager, controller).execute({
-    phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
-    direction: 'forward', difficultyAtAnswer: 4,
+    phraseUid: item.uid,
+    direction: 'forward',
     hints: {hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},
-    resetStreakOnError: false, asrIdentity: null,
+     asrIdentity: null,
   });
   const completion = () => {
     const receipt = enqueue.mock.results[0];
@@ -140,7 +140,7 @@ describe('persistMatchedOperationTransaction', () => {
     if (!jest.isMockFunction(db.transaction)) jest.spyOn(db, 'transaction');
   });
 
-  it('writes phrase stats, history, and settings through one SQLite transaction', async () => {
+  it('writes directional scheduling, history, and settings through one SQLite transaction', async () => {
     const db = await openSpeechDb();
     const done = jest.fn();
     const saving = persistMatchedOperationTransaction(item, result, {taskList: [{name: 'Practice', indf: 1}]}, testMssHistory);
@@ -340,7 +340,7 @@ describe('persistMatchedOperationTransaction', () => {
               ? Number(lastInsertRowid) : undefined;
             return ok({rowsAffected: Number(changes), insertId});
           } catch (error) {
-            return {type: 'error', result: {message: String(error)}};
+            return {type: 'error' as const, result: {message: String(error)}};
           }
         });
         // The native bridge delivers its batch callback asynchronously.
@@ -354,14 +354,9 @@ describe('persistMatchedOperationTransaction', () => {
       db.exec(`
         CREATE TABLE phrases (
           uid TEXT PRIMARY KEY, topic TEXT, q TEXT, a TEXT,
-          cntf INTEGER DEFAULT 0, cntr INTEGER DEFAULT 0,
           dfcltF INTEGER NOT NULL DEFAULT 4, dfcltR INTEGER NOT NULL DEFAULT 4,
           mssF REAL NULL, mssR REAL NULL,
-          df REAL DEFAULT 0, dr REAL DEFAULT 0,
-          dwf REAL DEFAULT 0, dwr REAL DEFAULT 0,
           tsf INTEGER DEFAULT 0, tsr INTEGER DEFAULT 0,
-          correctf INTEGER DEFAULT 0, correctr INTEGER DEFAULT 0,
-          streakf INTEGER DEFAULT 0, streakr INTEGER DEFAULT 0,
           intf INTEGER DEFAULT 0, intr INTEGER DEFAULT 0
         );
         CREATE TABLE mssHistory (
@@ -391,7 +386,7 @@ describe('persistMatchedOperationTransaction', () => {
       expect(outcome.status).toBe(committed ? 'committed' : 'not-committed');
       expect(commands.filter(sql => sql === 'BEGIN')).toHaveLength(1);
       expect(commands[commands.length - 1]).toBe(committed ? 'COMMIT' : 'ROLLBACK');
-      expect(db.prepare('SELECT cntf FROM phrases').get()).toEqual({cntf: committed ? 1 : 0});
+      expect(db.prepare('SELECT tsf FROM phrases').get()).toEqual({tsf: committed ? 10 : 0});
       expect(db.prepare('SELECT uid, answeredAt, direction, difficulty, mss, hintedWordCount, totalWordCount, fullPhraseHint FROM mssHistory').all()).toEqual(committed ? [{uid: item.uid, ...testMssHistory, fullPhraseHint: 0}] : []);
       expect(rows()).toEqual(committed ? [{rowid: 72, settings: JSON.stringify(payload)}] : before);
     } finally {

@@ -458,6 +458,7 @@ export function TaskEditor() {
       setApplyLocked(true);
       return;
     }
+    if (applyingRef.current) return;
     setApplyError('');
     try {
       if (!appContext) throw new Error('Task application services are unavailable');
@@ -731,7 +732,7 @@ export function TaskEditor() {
                 <View style={styles.previewActions}>
                   <Button
                     mode="contained"
-                    disabled={!isPreviewDirty || applyLocked || draftStale}
+                    disabled={(!isPreviewDirty && confirmedSnapshot?.phraseSchedulingRevision === previewRevision.current) || applyLocked || draftStale}
                     onPress={() => {
                       applyTaskPreview().catch(err => {
                         console.warn(
