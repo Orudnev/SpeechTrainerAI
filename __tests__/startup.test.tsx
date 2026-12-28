@@ -30,7 +30,8 @@ jest.mock('../src/db/settings', () => ({
 const runtime = () => createTrainingCommandRuntime(async () => ({}), () => true);
 let mockRuntime: ReturnType<typeof runtime>;
 const bridge = NativeModules.RnJavaConnector;
-const manager = {load: jest.fn(), getSnapshot: () => ({reverseMode: false})};
+let currentPhraseUid: string | null = 'a';
+const manager = {load: jest.fn(), getSnapshot: () => ({reverseMode: false, phraseUid: currentPhraseUid})};
 const controller = {selectCurrentPhrase: jest.fn()};
 let startup: ReturnType<typeof useStartup>;
 let tree: renderer.ReactTestRenderer;
@@ -49,6 +50,7 @@ beforeEach(() => {
   mockRuntime = runtime();
   engine = 'vosk';
   key = '';
+  currentPhraseUid = 'a';
   (getAppSettingValue as any).mockImplementation((name: string) => name === 'asrModelType' ? engine : key);
   bridge.init.mockResolvedValue(true);
   bridge.prepareModel.mockResolvedValue('/model');
@@ -195,7 +197,7 @@ it('does not publish ready for a missing phrase', async () => {
 
 
 it('does not reactivate a phrase after a restored no-eligible state during settings refresh', async () => {
-  manager.getSnapshot = () => ({reverseMode: false, phraseUid: null});
+  currentPhraseUid = null;
   controller.selectCurrentPhrase.mockReturnValue({status: 'empty', phraseUid: null});
   await mount();
 
