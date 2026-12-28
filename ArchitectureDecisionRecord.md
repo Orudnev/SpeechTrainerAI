@@ -220,7 +220,7 @@ AppContext is the shared state store and read view. TaskManager owns task/cursor
 
 ### 4.2 AppContext Snapshot and Persistence Payload
 
-A task snapshot represents the current published runtime state, whether or not its corresponding SQLite transaction has completed. It includes the TaskManager `revision`/version that identifies task-state transitions. The shared AppContext snapshot also carries the phrase scheduling projection defined in §13. The versioning mechanism for that projection is not yet selected; it must not silently repurpose TaskManager's task revision (see §13.2). Both the task snapshot and scheduling projection must be immutable (or defensively isolated) before they are handed to asynchronous persistence.
+A task snapshot represents the current published runtime state, whether or not its corresponding SQLite transaction has completed. It includes the TaskManager `revision`/version that identifies task-state transitions. The shared AppContext snapshot also carries the phrase scheduling projection defined in §13 and its separate runtime `phraseSchedulingRevision`. The TaskManager `revision` retains task-state semantics and is not incremented for scheduling-only changes. Both the task snapshot and scheduling projection must be immutable (or defensively isolated) before they are handed to asynchronous persistence.
 
 TaskManager and application use cases publish the complete coordinated state to AppContext. They then derive an immutable persistence payload from that exact transition. Later AppContext changes must not mutate or replace the meaning of a payload already queued for persistence.
 
@@ -654,7 +654,7 @@ This ADR defines the target contract. It does not claim that the current impleme
 
 **Normative source:** [Stage 05.3.1. AppContext PhraseSchedulingSnapshot и новая модель phrases](https://github.com/Orudnev/MyNotes/blob/main/01%20Projects/SpeechTrainerAI/Prompt/Update%20MSS%20Algorithm/%D0%90%D0%BD%D0%B0%D0%BB%D0%B8%D0%B7/Stage%2005.3.1.%20AppContext%20PhraseSchedulingSnapshot%20%D0%B8%20%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D0%BE%D0%B4%D0%B5%D0%BB%D1%8C%20phrases.md)
 
-This section records the approved Stage 05.3.1 decisions and supersedes earlier target wording that retained legacy phrase statistics columns or described Matched as updating the old statistics and `result` table. Sections 13.1 and 13.3–13.6 are normative for the approved choices. Section 13.2 is an explicit design proposal pending user confirmation and must not be treated as an approved revision contract.
+This section records the approved Stage 05.3.1 decisions and supersedes earlier target wording that retained legacy phrase statistics columns or described Matched as updating the old statistics and `result` table. Sections 13.1–13.6 are normative for the approved choices. Section 13.2 records the approved separate revision contract and the remaining TaskEditor preview behavior question.
 
 ### 13.1 AppContext phrase scheduling projection
 
@@ -671,11 +671,17 @@ Task composition, scheduling, Matched and manual Difficulty operations read sche
 
 ### 13.2 Separate revisions
 
-The existing TaskManager `revision` has task-state semantics and should not be silently repurposed to represent phrase scheduling changes.
+The existing TaskManager `revision` has task-state semantics and represents task-state transitions. It is not repurposed to represent phrase scheduling changes.
 
-**Proposal pending confirmation:** introduce a separate `phraseSchedulingRevision` for changes to the phrase scheduling projection. A possible alternative is a broader AppContext publication generation covering both task and scheduling state. The choice between these mechanisms has not yet been approved.
+**Approved decision:** AppContext carries a separate runtime `phraseSchedulingRevision` for the `PhraseSchedulingSnapshot`.
 
-**Related proposal pending confirmation:** TaskEditor preview should capture the version of the scheduling projection used for its candidate set. Apply should detect a stale preview and either recalculate from the latest AppContext snapshot or return an explicit stale-preview result. The exact versioning and UI behavior must be resolved before implementation depends on it.
+- The revision changes exactly when a new AppContext publication changes the scheduling projection. A single publication increments it once, even when that publication changes multiple phrase records or scheduling fields.
+- Changes to any scheduling record field (`uid`, `topic`, `dfcltF/R`, `mssF/R`, `tsf/tsr`, or `intf/intr`), as well as phrase additions/removals, change the projection and therefore increment `phraseSchedulingRevision`.
+- Task-only publications do not increment `phraseSchedulingRevision`. Scheduling-only publications do not increment the TaskManager `revision`; when one atomic transition changes both task state and the scheduling projection, each revision follows its own semantics.
+- The scheduling projection and its revision are published atomically as part of the same AppContext snapshot. The revision is runtime metadata; it is not a phrase column, SQLite schema version, or durable phrase value.
+- Consumers that need to determine whether a scheduling projection is still the one they previously observed compare the captured `phraseSchedulingRevision` with the current AppContext value.
+
+**TaskEditor preview behavior remains open:** a preview should capture the `phraseSchedulingRevision` on which it was built, and Apply must be able to detect that the scheduling projection has since changed. The remaining decision is whether Apply recalculates the candidate against the latest AppContext snapshot or returns an explicit stale-preview result with corresponding UI handling. This UX/flow choice must be resolved before implementation depends on it.
 
 ### 13.3 Startup and state ownership
 
