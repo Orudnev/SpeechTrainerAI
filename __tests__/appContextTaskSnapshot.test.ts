@@ -2,7 +2,7 @@ import {describe, expect, it, jest} from '@jest/globals';
 import {AppContextStore} from '../src/application/AppContext';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
-const task: LearnTask = {name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 5, maxFreshItemCount: 2, itemUids: ['u1'], indf: 0, indr: 0};
+const task: LearnTask = {name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 5, itemUids: ['u1'], indf: 0, indr: 0};
 
 describe('AppContextStore task snapshot', () => {
   it('assigns the prepared object before notifying the original set of listeners', () => {

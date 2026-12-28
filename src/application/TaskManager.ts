@@ -13,7 +13,7 @@ import type {MatchedCursorTransition} from './TrainingController';
 
 export type PreparedTaskProjection = Readonly<{
   baseRevision: number; reverseMode: boolean; taskName: string; selectedTopics: readonly string[];
-  plannedDayItemCount: number; maxFreshItemCount: number; itemUids: readonly string[];
+  plannedDayItemCount: number; phraseSchedulingRevision: number; itemUids: readonly string[];
 }>;
 export type TaskResult<T> =
   | {status: 'committed'; value: T; snapshot: SharedTaskSnapshot; selectionRequest?: 'preserve-current' | 'select-created'}
@@ -92,20 +92,20 @@ export class TaskManager {
     }
     const loaded = await this.repository.read(context, startup);
     this.repository.publish(loaded.taskList, loaded.selectedTaskName, context);
-    return this.appContext.publishTaskSnapshot({taskList: loaded.taskList, selectedTaskName: loaded.selectedTaskName,
+    return this.appContext.publishTaskSnapshot({phraseScheduling: loaded.phraseScheduling, taskList: loaded.taskList, selectedTaskName: loaded.selectedTaskName,
       revision: (this.getSnapshot()?.revision ?? 0) + 1, commandGeneration: context.generation, reverseMode: loaded.reverseMode});
   }
 
-  prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number; maxFreshItemCount: number}; items: readonly SpItem[]; now: number}): PreparedTaskProjection {
+  prepareProjection(input: {draft: {taskName: string; selectedTopics: readonly string[]; plannedDayItemCount: number}}): PreparedTaskProjection {
     const confirmed = this.getSnapshot();
     if (!confirmed) throw new Error('Task snapshot must be loaded before preparing a projection');
     const reverseMode = confirmed.reverseMode;
-    const itemUids = buildTaskItems({items: input.items.map(item => ({...item})), selectedTopics: [...input.draft.selectedTopics],
-      plannedDayItemCount: input.draft.plannedDayItemCount, maxFreshItemCount: input.draft.maxFreshItemCount,
-      isReverse: reverseMode, now: input.now}).map(item => item.uid);
+    const itemUids = buildTaskItems({items: Object.values(confirmed.phraseScheduling), selectedTopics: [...input.draft.selectedTopics],
+      plannedDayItemCount: input.draft.plannedDayItemCount,
+      isReverse: reverseMode}).map(item => item.uid);
     return freezeProjection({baseRevision: confirmed.revision, reverseMode, taskName: input.draft.taskName,
       selectedTopics: input.draft.selectedTopics, plannedDayItemCount: input.draft.plannedDayItemCount,
-      maxFreshItemCount: input.draft.maxFreshItemCount, itemUids});
+      phraseSchedulingRevision: confirmed.phraseSchedulingRevision, itemUids});
   }
 
   private async save(taskList: LearnTask[], selected: string, context: CommandContext): Promise<TaskResult<SharedTaskSnapshot['taskList']>> {
@@ -125,6 +125,7 @@ export class TaskManager {
     resolvePhrase: ResolveAppliedPhrase): SharedTaskSnapshot {
     const current = this.getSnapshot();
     if (!current || current.revision !== projection.baseRevision) throw new Error('Prepared task projection is stale');
+    if (current.phraseSchedulingRevision !== projection.phraseSchedulingRevision) throw new Error('Prepared preview is stale');
     if (current.reverseMode !== projection.reverseMode) throw new Error('Prepared task projection direction is stale');
     const selectedTaskName = projection.taskName;
     if (!selectedTaskName.trim() || current.taskList.filter(task => task.name === selectedTaskName).length !== 1) {
@@ -135,12 +136,12 @@ export class TaskManager {
       const source = applied ? projection : task;
       return Object.freeze({...task,
         selectedTopics: Object.freeze([...source.selectedTopics]),
-        plannedDayItemCount: source.plannedDayItemCount, maxFreshItemCount: source.maxFreshItemCount,
+        plannedDayItemCount: source.plannedDayItemCount,
         itemUids: Object.freeze([...source.itemUids]),
         indf: applied ? 0 : task.indf, indr: applied ? 0 : task.indr,
       });
     }));
-    const candidate = {taskList, selectedTaskName, revision: current.revision + 1,
+    const candidate = {...current, taskList, selectedTaskName, revision: current.revision + 1,
       commandGeneration: context.generation, reverseMode: current.reverseMode, phraseUid: null as string | null};
     candidate.phraseUid = resolvePhrase(candidate);
     return Object.freeze(candidate);
@@ -153,9 +154,10 @@ export class TaskManager {
   async saveAs(input: {name: string; projection: PreparedTaskProjection; selection: 'preserve-current' | 'select-created'}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.projection.baseRevision) throw new Error('Prepared task projection is stale');
+    if (current.phraseSchedulingRevision !== input.projection.phraseSchedulingRevision) throw new Error('Prepared preview is stale');
     if (current.taskList.some(task => task.name === input.name)) throw new Error('Task name already exists');
     const created: LearnTask = {name: input.name, selectedTopics: [...input.projection.selectedTopics], plannedDayItemCount: input.projection.plannedDayItemCount,
-      maxFreshItemCount: input.projection.maxFreshItemCount, itemUids: [...input.projection.itemUids], indf: 0, indr: 0};
+      itemUids: [...input.projection.itemUids], indf: 0, indr: 0};
     // Save as always persists task creation against the currently confirmed selection.
     // The explicit policy is retained for the application caller to coordinate any activation.
     const selected = current.selectedTaskName;
@@ -183,7 +185,8 @@ export class TaskManager {
     if (matches.length !== 1) throw new Error('Task name is missing or ambiguous');
     const task = matches[0], key = input.direction === 'reverse' ? 'indr' : 'indf';
     if (task[key] !== input.expectedCursor) throw new Error('Task cursor is stale');
-    const nextCursor = task.itemUids.length ? (task[key] + 1) % task.itemUids.length : 0;
+    const nextCursor = task.itemUids.indexOf(input.phraseUid ?? '');
+    if (nextCursor < 0) throw new Error('Selected phrase is outside the task');
     const list = current.taskList.map(value =>
       value.name === task.name
         ? {...cloneTask(value), [key]: nextCursor}

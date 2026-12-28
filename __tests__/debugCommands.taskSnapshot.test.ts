@@ -38,12 +38,12 @@ async function flushCommandWork(): Promise<void> {
 
 function snapshot(reverseMode: boolean, selectedTopics: string[], revision: number): SharedTaskSnapshot {
   return Object.freeze({
-    revision,
+    phraseScheduling:{}, phraseSchedulingRevision:0, revision,
     commandGeneration: revision,
     reverseMode,
     taskList: Object.freeze([Object.freeze({
       name: 'Selected', selectedTopics: Object.freeze(selectedTopics), itemUids: Object.freeze(['phrase-1']),
-      plannedDayItemCount: 1, maxFreshItemCount: 1, indf: 0, indr: 0,
+      plannedDayItemCount: 1, indf: 0, indr: 0,
     })]),
     selectedTaskName: 'Selected',
     phraseUid: 'phrase-1',
@@ -127,7 +127,7 @@ describe('debug task-state consumers use the current AppContext snapshot', () =>
   it('skips the topic query when the snapshot has no valid selected task or topic list', async () => {
     store.publishTaskSnapshot({
       taskList: snapshot(false, ['blue'], 1).taskList,
-      selectedTaskName: 'missing', revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'phrase-1',
+      phraseScheduling:{}, phraseSchedulingRevision:0, selectedTaskName: 'missing', revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'phrase-1',
     });
     await expect((globalThis as any).dbg.getSelTopicItems()).resolves.toEqual([]);
     expect(db.executeSql).not.toHaveBeenCalled();

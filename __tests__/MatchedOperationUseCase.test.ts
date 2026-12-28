@@ -5,9 +5,9 @@ import {TaskManager} from '../src/application/TaskManager';
 import {TrainingController} from '../src/application/TrainingController';
 
 const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 2,
-  maxFreshItemCount: 1, itemUids: ['phrase-a', 'phrase-b'], indf: 0, indr: 0};
+  itemUids: ['phrase-a', 'phrase-b'], indf: 0, indr: 0};
 const legacyErrorTask = {name: 'ErrorItems', selectedTopics: ['ErrorItems'], plannedDayItemCount: 10,
-  maxFreshItemCount: 0, itemUids: ['legacy-error'], indf: 0, indr: 0};
+  itemUids: ['legacy-error'], indf: 0, indr: 0};
 const item = {uid: 'phrase-a', topic: 'topic', q: 'question', a: 'answer'};
 const intent: MatchedIntent = {phraseUid: item.uid, item, currentAnswer: 'answer', listeningStartedAt: 10,
   direction: 'forward', difficultyAtAnswer: 4, hints: {hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false}, resetStreakOnError: false,

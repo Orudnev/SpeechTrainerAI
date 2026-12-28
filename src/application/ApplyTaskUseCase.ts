@@ -17,6 +17,7 @@ export type ApplyTaskResult =
       snapshot: SharedTaskSnapshot;
       error: unknown;
     }
+  | {status: 'stale-preview'}
   | {status: 'cancelled'}
   | {
       status: 'failed';
@@ -64,6 +65,9 @@ export class ApplyTaskUseCase {
             return {status: 'cancelled'};
           }
           const current = this.taskManager.getSnapshot();
+          if (current && current.phraseSchedulingRevision !== projection.phraseSchedulingRevision) {
+            return {status: 'stale-preview'};
+          }
           if (
             !current ||
             current.revision !== projection.baseRevision ||

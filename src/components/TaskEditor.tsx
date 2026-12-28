@@ -14,18 +14,24 @@ import {AppContext} from '../application/AppReactContext';
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import { runTaskTrainingCommand } from '../db/settings';
 import {
-  initSpeechDb,
   loadAllPhrases,
-  openSpeechDb,
   SpItem,
 } from '../db/speechDb';
 import { Dropdown } from 'react-native-element-dropdown';
 import {
-  convertToTaskDisplayItem,
   LearnTask,
-  TaskDisplayItem,
 } from '../helpers/getNextItemUid';
 import { buildTaskItems } from '../tasks/taskBuilder';
+
+import type {PhraseSchedulingState} from '../tasks/PhraseSchedulingPolicy';
+type PreviewRow = PhraseSchedulingState & {a:string; q:string};
+function convertToTaskDisplayItem(item:PreviewRow, reverse:boolean) {
+  const ts = reverse ? item.tsr : item.tsf;
+  const difficulty = reverse ? item.dfcltR : item.dfcltF;
+  return {uid:item.uid, a:reverse ? item.q : item.a, difficulty,
+    mss:reverse ? item.mssR : item.mssF, scheduledTime:new Date(ts)};
+}
+type TaskDisplayItem = ReturnType<typeof convertToTaskDisplayItem>;
 
 type CalculatedTaskState = {
   tableData: TaskDisplayItem[];
@@ -75,13 +81,11 @@ function updateTaskDraft(
 }
 
 function calculateTaskEditorTableData(
-  allItems: SpItem[],
+  allItems: PreviewRow[],
   sourceTaskList: LearnTask[],
   selectedTaskName: string,
   plannedDayItemCountInput: number,
-  maxFreshItemCountInput: number,
   isReverse: boolean,
-  now: number,
 ): CalculatedTaskState {
   const currentTask = sourceTaskList.find(
     task => task.name === selectedTaskName,
@@ -91,19 +95,16 @@ function calculateTaskEditorTableData(
     items: allItems,
     selectedTopics,
     plannedDayItemCount: plannedDayItemCountInput,
-    maxFreshItemCount: maxFreshItemCountInput,
     isReverse,
-    now,
   });
   const nextTaskList = updateTaskDraft(sourceTaskList, selectedTaskName, {
     plannedDayItemCount: plannedDayItemCountInput,
-    maxFreshItemCount: maxFreshItemCountInput,
     itemUids: nextTaskItems.map(item => item.uid),
   });
 
   return {
     tableData: nextTaskItems.map(item =>
-      convertToTaskDisplayItem(item, isReverse, now),
+      convertToTaskDisplayItem(item, isReverse),
     ),
     taskList: nextTaskList,
   };
@@ -211,13 +212,10 @@ export function TaskEditor() {
   const appContext = React.useContext(AppContext);
   const screenSize = useWindowDimensions();
   const [hasData, setHasData] = useState(false);
-  const [topics, setTopics] = useState<string[]>([]);
-  const [allItems, setAllItems] = useState<SpItem[]>([]);
   const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
   const [taskList, setTaskList] = useState<LearnTask[]>([]);
   const [selectedTaskName, setSelectedTaskName] = useState('Default Task');
   const [plannedDayItemCountInput, setPlannedDayItemCountInput] = useState(0);
-  const [maxFreshItemCountInput, setMaxFreshItemCountInput] = useState(0);
   const [tableData, setTableData] = useState<TaskDisplayItem[]>([]);
   const [isPreviewDirty, setIsPreviewDirty] = useState(false);
   const [showSaveAs, setShowSaveAs] = useState(false);
@@ -234,17 +232,23 @@ export function TaskEditor() {
   const [phrasesLoaded, setPhrasesLoaded] = useState(false);
   const [isReverse, setIsReverse] = useState(false);
   const hasDataRef = useRef(hasData);
-  const allItemsRef = useRef(allItems);
+  const content = useRef(new Map<string, Pick<SpItem,'a'|'q'>>());
+  const previewRevision = useRef(0);
+  function previewRows(snapshot = appContext?.taskManager.getSnapshot()): PreviewRow[] {
+    if (!snapshot) return [];
+    previewRevision.current = snapshot.phraseSchedulingRevision;
+    return Object.values(snapshot.phraseScheduling).map(row => ({
+      ...row, a:content.current.get(row.uid)?.a ?? '', q:content.current.get(row.uid)?.q ?? '',
+    }));
+  }
   const isReverseRef = useRef(isReverse);
   hasDataRef.current = hasData;
-  allItemsRef.current = allItems;
   isReverseRef.current = isReverse;
   const draftBaseRevisionRef = useRef<number | null>(null);
   const applyingRef = useRef(false);
   const taskListRef = useRef<LearnTask[]>([]);
   const selectedTaskNameRef = useRef('Default Task');
   const plannedDayItemCountInputRef = useRef(0);
-  const maxFreshItemCountInputRef = useRef(0);
 
   useEffect(() => {
     if (!appContext) return;
@@ -264,13 +268,11 @@ export function TaskEditor() {
       if (!hasDataRef.current) return;
 
       const recalculated = calculateTaskEditorTableData(
-        allItemsRef.current,
+        previewRows(snapshot),
         taskListRef.current,
         selectedTaskNameRef.current,
         plannedDayItemCountInputRef.current,
-        maxFreshItemCountInputRef.current,
         snapshot.reverseMode,
-        Date.now(),
       );
       applyLocalTaskState(recalculated.taskList, recalculated.tableData);
     };
@@ -311,29 +313,23 @@ export function TaskEditor() {
     );
     const nextSelectedTopics = [...(nextTask?.selectedTopics ?? [])];
     const nextPlannedDayItemCountInput = nextTask?.plannedDayItemCount ?? 0;
-    const nextMaxFreshItemCountInput = nextTask?.maxFreshItemCount ?? 0;
 
     setSelectedTopics(nextSelectedTopics);
     setPlannedDayItemCountInput(nextPlannedDayItemCountInput);
-    setMaxFreshItemCountInput(nextMaxFreshItemCountInput);
     plannedDayItemCountInputRef.current = nextPlannedDayItemCountInput;
-    maxFreshItemCountInputRef.current = nextMaxFreshItemCountInput;
   }
 
   function recalculateTaskEditorState(
     sourceTaskList: LearnTask[],
     nextSelectedTaskName: string,
     nextPlannedDayItemCountInput: number,
-    nextMaxFreshItemCountInput: number,
   ): LearnTask[] {
     const calculatedState = calculateTaskEditorTableData(
-      allItems,
+      previewRows(),
       sourceTaskList,
       nextSelectedTaskName,
       nextPlannedDayItemCountInput,
-      nextMaxFreshItemCountInput,
       isReverseRef.current,
-      Date.now(),
     );
 
     applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
@@ -342,24 +338,8 @@ export function TaskEditor() {
 
   useEffect(() => {
     async function load() {
-      await initSpeechDb();
-      const db = await openSpeechDb();
-      const res = await db.executeSql(
-        'SELECT DISTINCT topic FROM phrases ORDER BY topic;',
-      );
       const loadedItems = await loadAllPhrases();
-
-      const dbTopics: string[] = [];
-      for (let i = 0; i < res[0].rows.length; i++) {
-        const row = res[0].rows.item(i);
-        if (typeof row.topic === 'string' && row.topic.trim()) {
-          dbTopics.push(row.topic);
-        }
-      }
-
-      setTopics(dbTopics);
-      setAllItems(loadedItems);
-      allItemsRef.current = loadedItems;
+      content.current = new Map(loadedItems.map(({uid,q,a}) => [uid,{q,a}]));
       setPhrasesLoaded(true);
     }
 
@@ -388,13 +368,11 @@ export function TaskEditor() {
     const selectedTask = taskListSnapshot.find(task => task.name === selectedName)!;
     const direction = latest.reverseMode;
     const calculated = calculateTaskEditorTableData(
-      allItemsRef.current,
+      previewRows(latest),
       taskListSnapshot,
       selectedName,
       selectedTask.plannedDayItemCount,
-      selectedTask.maxFreshItemCount,
       direction,
-      Date.now(),
     );
     isReverseRef.current = direction;
     setIsReverse(direction);
@@ -409,6 +387,7 @@ export function TaskEditor() {
     setHasData(true);
   }, [appContext, confirmedSnapshot, phrasesLoaded]);
 
+  const topics = [...new Set(Object.values(confirmedSnapshot?.phraseScheduling ?? {}).map(row => row.topic))].sort();
   const selectedTopicsSet = new Set(selectedTopics);
   const currentTask = taskList.find(task => task.name === selectedTaskName);
   const taskOptions = useMemo(
@@ -435,7 +414,6 @@ export function TaskEditor() {
       nextTaskList,
       selectedTaskNameRef.current,
       plannedDayItemCountInputRef.current,
-      maxFreshItemCountInputRef.current,
     );
     syncCurrentTaskInputs(recalculatedTaskList, selectedTaskNameRef.current);
     setIsPreviewDirty(true);
@@ -449,14 +427,12 @@ export function TaskEditor() {
       task => task.name === nextSelectedTaskName,
     );
     const nextPlannedDayItemCountInput = nextTask?.plannedDayItemCount ?? 0;
-    const nextMaxFreshItemCountInput = nextTask?.maxFreshItemCount ?? 0;
 
     syncCurrentTaskInputs(taskListRef.current, nextSelectedTaskName);
     const recalculatedTaskList = recalculateTaskEditorState(
       taskListRef.current,
       nextSelectedTaskName,
       nextPlannedDayItemCountInput,
-      nextMaxFreshItemCountInput,
     );
     const resetTaskList = resetCurrentTaskIndices(
       recalculatedTaskList,
@@ -472,19 +448,6 @@ export function TaskEditor() {
     recalculateTaskEditorState(
       taskListRef.current,
       selectedTaskNameRef.current,
-      value,
-      maxFreshItemCountInputRef.current,
-    );
-    setIsPreviewDirty(true);
-  }
-
-  function handleMaxFreshItemCountChange(value: number) {
-    setMaxFreshItemCountInput(value);
-    maxFreshItemCountInputRef.current = value;
-    recalculateTaskEditorState(
-      taskListRef.current,
-      selectedTaskNameRef.current,
-      plannedDayItemCountInputRef.current,
       value,
     );
     setIsPreviewDirty(true);
@@ -509,20 +472,15 @@ export function TaskEditor() {
           taskName: selectedTaskNameRef.current,
           selectedTopics: [...selectedTopics],
           plannedDayItemCount: plannedDayItemCountInputRef.current,
-          maxFreshItemCount: maxFreshItemCountInputRef.current,
         },
-        items: allItems,
-        now: Date.now(),
       });
       if (projection.reverseMode !== isReverseRef.current) {
         const recalculated = calculateTaskEditorTableData(
-          allItemsRef.current,
+          previewRows(),
           taskListRef.current,
           selectedTaskNameRef.current,
           plannedDayItemCountInputRef.current,
-          maxFreshItemCountInputRef.current,
           projection.reverseMode,
-          Date.now(),
         );
         isReverseRef.current = projection.reverseMode;
         setIsReverse(projection.reverseMode);
@@ -531,9 +489,15 @@ export function TaskEditor() {
         return;
       }
       applyingRef.current = true;
-      const result = await appContext.applyTask.execute(projection);
+      const result = await appContext.applyTask.execute({...projection, phraseSchedulingRevision:previewRevision.current});
       applyingRef.current = false;
 
+      if (result.status === 'stale-preview') {
+        recalculateTaskEditorState(taskListRef.current, selectedTaskNameRef.current, plannedDayItemCountInputRef.current);
+        setIsPreviewDirty(true);
+        setApplyError('Preview refreshed. Review the new phrases and press Apply again.');
+        return;
+      }
       if (result.status === 'cancelled') return;
       if (result.status === 'failed') {
         const messages = {
@@ -561,10 +525,10 @@ export function TaskEditor() {
         itemUids: [...task.itemUids],
       }));
       const activeTask = confirmedTasks.find(task => task.name === result.snapshot.selectedTaskName);
-      const itemsByUid = new Map(allItems.map(item => [item.uid, item]));
+      const itemsByUid = new Map(previewRows(result.snapshot).map(item => [item.uid, item]));
       const confirmedTable = (activeTask?.itemUids ?? []).flatMap(uid => {
         const item = itemsByUid.get(uid);
-        return item ? [convertToTaskDisplayItem(item, result.snapshot.reverseMode, Date.now())] : [];
+        return item ? [convertToTaskDisplayItem(item, result.snapshot.reverseMode)] : [];
       });
 
       isReverseRef.current = result.snapshot.reverseMode;
@@ -590,9 +554,6 @@ export function TaskEditor() {
         return;
       }
       const baseRevision = baseSnapshot.revision;
-      const loadedItems = await loadAllPhrases();
-      setAllItems(loadedItems);
-      allItemsRef.current = loadedItems;
       const taskListSnapshot: LearnTask[] = baseSnapshot.taskList.map(task => ({
         ...task,
         selectedTopics: [...task.selectedTopics],
@@ -611,13 +572,11 @@ export function TaskEditor() {
         selectedName,
       );
       const calculatedState = calculateTaskEditorTableData(
-        loadedItems,
+        previewRows(baseSnapshot),
         taskListSnapshot,
         selectedName,
         selectedTask.plannedDayItemCount,
-        selectedTask.maxFreshItemCount,
         currentDirection,
-        Date.now(),
       );
       applyLocalTaskState(calculatedState.taskList, calculatedState.tableData);
       syncCurrentTaskInputs(calculatedState.taskList, selectedName);
@@ -669,10 +628,7 @@ export function TaskEditor() {
             taskName: trimmedTaskName,
             selectedTopics: [...selectedTopics],
             plannedDayItemCount: plannedDayItemCountInputRef.current,
-            maxFreshItemCount: maxFreshItemCountInputRef.current,
           },
-          items: allItemsRef.current,
-          now: Date.now(),
         });
         return appContext.taskManager.saveAs({
           name: trimmedTaskName,
@@ -694,10 +650,10 @@ export function TaskEditor() {
       }));
       const createdTask = savedTaskList.find(task => task.name === trimmedTaskName);
       if (!createdTask) throw new Error('Saved task is missing from the confirmed snapshot.');
-      const itemsByUid = new Map(allItemsRef.current.map(item => [item.uid, item]));
+      const itemsByUid = new Map(previewRows(savedSnapshot).map(item => [item.uid, item]));
       const savedTable = createdTask.itemUids.flatMap(uid => {
         const item = itemsByUid.get(uid);
-        return item ? [convertToTaskDisplayItem(item, savedSnapshot.reverseMode, Date.now())] : [];
+        return item ? [convertToTaskDisplayItem(item, savedSnapshot.reverseMode)] : [];
       });
       isReverseRef.current = savedSnapshot.reverseMode;
       setIsReverse(savedSnapshot.reverseMode);
@@ -771,13 +727,7 @@ export function TaskEditor() {
                   max={100}
                   onChange={handlePlannedDayItemCountChange}
                 />
-                <TaskSlider
-                  label="Max fresh item count"
-                  value={maxFreshItemCountInput}
-                  min={0}
-                  max={50}
-                  onChange={handleMaxFreshItemCountChange}
-                />
+                {confirmedSnapshot?.phraseSchedulingRevision !== previewRevision.current && <Text>Preview is stale. Press Apply to refresh.</Text>}
                 <View style={styles.previewActions}>
                   <Button
                     mode="contained"
@@ -861,10 +811,10 @@ export function TaskEditor() {
                         <Text style={styles.headerTextRight}>mss</Text>
                       </View>
                       <View style={[styles.typeColumn, styles.cellBox]}>
-                        <Text style={styles.headerTextLeft}>itmType</Text>
+                        <Text style={styles.headerTextLeft}>difficulty</Text>
                       </View>
                       <View style={[styles.typeColumn, styles.cellBox]}>
-                        <Text style={styles.headerTextLeft}>schedule</Text>
+                        <Text style={styles.headerTextLeft}>Last seen</Text>
                       </View>
                     </View>
                     {tableData.map((item, index) => (
@@ -884,17 +834,17 @@ export function TaskEditor() {
                         </View>
                         <View style={[styles.mssColumn, styles.cellBox]}>
                           <Text style={styles.cellTextRight}>
-                            {item.mss.toFixed(2)}
+                            {item.mss?.toFixed(2) ?? '—'}
                           </Text>
                         </View>
                         <View style={[styles.typeColumn, styles.cellBox]}>
                           <Text style={styles.cellTextLeft}>
-                            {item.itmType}
+                            {item.difficulty}
                           </Text>
                         </View>
                         <View style={[styles.schdTimeColumn, styles.cellBox]}>
                           <Text style={styles.cellTextLeft}>
-                            {formatScheduledTime(item.scheduledTime)}
+                            {item.scheduledTime.getTime() ? formatScheduledTime(item.scheduledTime) : '—'}
                           </Text>
                         </View>
                       </View>

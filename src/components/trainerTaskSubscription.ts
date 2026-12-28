@@ -48,7 +48,6 @@ function canKeepActivation(previous: SharedTaskSnapshot, next: SharedTaskSnapsho
   const before = previous.taskList.find(task => task.name === previous.selectedTaskName)!;
   const after = next.taskList.find(task => task.name === next.selectedTaskName)!;
   return before.plannedDayItemCount === after.plannedDayItemCount &&
-    before.maxFreshItemCount === after.maxFreshItemCount &&
     sameValues(before.selectedTopics, after.selectedTopics) &&
     sameValues(before.itemUids, after.itemUids);
 }

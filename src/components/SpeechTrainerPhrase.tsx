@@ -309,9 +309,12 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     },
     getTrainingEngineId: getConfirmedTrainingEngineId,
     isActive: canTrain,
-    nextPhrase: isCancelled => runNextPhraseAction(() => {
-      if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return Promise.resolve(undefined);
-      return ctx?.trainingController.nextPhrase(isCancelled) ?? Promise.resolve(undefined);
+    nextPhrase: isCancelled => runNextPhraseAction(async () => {
+      const result = await ctx?.trainingController.nextPhrase(isCancelled);
+      if (result?.status === 'no-eligible' && canTrain()) {
+        Alert.alert('No phrases available', 'Try again after the repeat interval.');
+      }
+      return result;
     }),
   });
   if (!commandSessionManagerRef.current) {

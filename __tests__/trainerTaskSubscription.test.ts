@@ -4,7 +4,7 @@ import {canStartTrainerSpeech, findTrainerPhraseRowIndex, hasSelectedTrainerPhra
   captureTrainerActivationGuard, subscribeToTrainerPhraseChanges, subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
 const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 2,
-  maxFreshItemCount: 1, itemUids: ['phrase-a', 'phrase-b', 'phrase-c'], indf: 0, indr: 0};
+  itemUids: ['phrase-a', 'phrase-b', 'phrase-c'], indf: 0, indr: 0};
 
 describe('Trainer task snapshot subscription', () => {
   it('maps the published UID to its loaded row and leaves missing or null UIDs idle', () => {
@@ -60,7 +60,7 @@ describe('Trainer task snapshot subscription', () => {
   });
 
   it.each([
-    {selectedTopics: ['other']}, {maxFreshItemCount: 0}, {plannedDayItemCount: 3},
+    {selectedTopics: ['other']}, {plannedDayItemCount: 3},
     {itemUids: ['phrase-a', 'phrase-c', 'phrase-b']},
   ])('reactivates on active configuration changes even with the same UID: %j', change => {
     const state = new AppContextStore();

@@ -1,3 +1,4 @@
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import {AppContextStore} from '../src/application/AppContext';
 import {SetTrainingDirectionUseCase} from '../src/application/SetTrainingDirectionUseCase';
 import {TrainingController} from '../src/application/TrainingController';
@@ -5,12 +6,12 @@ import {createTrainingCommandRuntime} from '../src/application/TrainingCommandQu
 import type {TaskManager} from '../src/application/TaskManager';
 import {describe, expect, it, jest} from '@jest/globals';
 
-const task = {name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 4, maxFreshItemCount: 2,
+const task = {name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 4,
   itemUids: ['u0', 'u1', 'u2', 'u3', 'u4'], indf: 1, indr: 3};
 
 function makeStore() {
   const store = new AppContextStore();
-  store.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', phraseUid: 'u1', reverseMode: false,
+  store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(task.itemUids.map(uid=>({uid,topic:'t',dfcltF:uid==='u2'?4:2,dfcltR:uid==='u4'?4:2}))),taskList: [task], selectedTaskName: 'A', phraseUid: 'u1', reverseMode: false,
     revision: 7, commandGeneration: 4});
   return store;
 }
@@ -58,8 +59,8 @@ describe('SetTrainingDirectionUseCase', () => {
         const current = store.getTaskSnapshot()!;
         const key = input.direction === 'reverse' ? 'indr' : 'indf';
         const nextTask = {...current.taskList[0], selectedTopics: [...current.taskList[0].selectedTopics],
-          itemUids: [...current.taskList[0].itemUids], [key]: input.expectedCursor + 1};
-        const snapshot = store.publishTaskSnapshot({taskList: [nextTask], selectedTaskName: 'A',
+          itemUids: [...current.taskList[0].itemUids], [key]: task.itemUids.indexOf(input.phraseUid)};
+        const snapshot = store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(task.itemUids.map(uid=>({uid,topic:'t',dfcltF:uid==='u2'?4:2,dfcltR:uid==='u4'?4:2}))),taskList: [nextTask], selectedTaskName: 'A',
           reverseMode: current.reverseMode, phraseUid: input.phraseUid, revision: current.revision + 1,
           commandGeneration: input.expectedRevision + 1});
         return {status: 'committed', value: nextTask, snapshot};

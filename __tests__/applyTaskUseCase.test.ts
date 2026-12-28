@@ -14,9 +14,9 @@ import {
 } from '../src/db/settings';
 
 const task = (name: string, uid: string | string[], indf = 0, indr = 0) => ({name, selectedTopics: ['a'], plannedDayItemCount: 3,
-  maxFreshItemCount: 2, itemUids: Array.isArray(uid) ? uid : [uid], indf, indr});
-const projection: PreparedTaskProjection = Object.freeze({baseRevision: 1, reverseMode: false, taskName: 'B', selectedTopics: Object.freeze(['a']),
-  plannedDayItemCount: 3, maxFreshItemCount: 2, itemUids: Object.freeze(['new-0', 'new-1'])});
+  itemUids: Array.isArray(uid) ? uid : [uid], indf, indr});
+const projection: PreparedTaskProjection = Object.freeze({phraseSchedulingRevision: 0, baseRevision: 1, reverseMode: false, taskName: 'B', selectedTopics: Object.freeze(['a']),
+  plannedDayItemCount: 3, itemUids: Object.freeze(['new-0', 'new-1'])});
 
 function setup(commit: (context: unknown) => Promise<unknown>, options: {assertActive?: (context: unknown) => void; after?: (snapshot: SharedTaskSnapshot) => void | Promise<void>; onError?: (error: unknown) => void; runtime?: any; reverse?: boolean; candidateTask?: ReturnType<typeof task>} = {}) {
   const app = new AppContextStore();

@@ -1,3 +1,4 @@
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import {expect, it, jest} from '@jest/globals';
 import {
   AppContextStore,
@@ -29,7 +30,7 @@ const task = {
   name: 'A',
   selectedTopics: ['topic'],
   plannedDayItemCount: 3,
-  maxFreshItemCount: 2,
+
   itemUids: ['a', 'b'],
   indf: 1,
   indr: 1,
@@ -37,7 +38,7 @@ const task = {
 const projection = {
   ...task,
   taskName: task.name,
-  baseRevision: 1,
+  phraseSchedulingRevision: 1, baseRevision: 1,
   reverseMode: false,
 };
 
@@ -48,6 +49,7 @@ function setup(
 ) {
   const app = new AppContextStore();
   app.publishTaskSnapshot({
+    phraseScheduling:schedulingSnapshot([{uid:'a',topic:'topic',dfcltF:2},{uid:'b',topic:'topic'}]),
     taskList: [task],
     selectedTaskName: task.name,
     phraseUid: 'b',

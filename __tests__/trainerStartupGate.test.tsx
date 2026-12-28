@@ -95,7 +95,7 @@ it('checks live readiness before manual speech, cursor changes, automatic speech
 });
 
 const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 2,
-  maxFreshItemCount: 1, itemUids: ['a', 'b'], indf: 0, indr: 0};
+  itemUids: ['a', 'b'], indf: 0, indr: 0};
 const items = [{uid: 'a', topic: 'topic', q: 'first', a: 'hello'},
   {uid: 'b', topic: 'topic', q: 'second', a: 'world'}];
 

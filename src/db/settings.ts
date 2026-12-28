@@ -117,7 +117,6 @@ const AppSettings: TsettingsItem[] = [
       selectedTopics: defaultTaskSelectedTopics,
       itemUids: defaultTaskItemUids,
       plannedDayItemCount: 30,
-      maxFreshItemCount: 10,
       indf:0,
       indr:0
     }],
@@ -234,7 +233,6 @@ function normalizeTaskList(
       ? task.selectedTopics.filter((topic: unknown) => typeof topic === 'string')
       : [...legacySelectedTopics],
     plannedDayItemCount:task.plannedDayItemCount,
-    maxFreshItemCount:task.maxFreshItemCount,
     indf: typeof task.indf === 'number' ? task.indf : 0,
     indr: typeof task.indr === 'number' ? task.indr : 0,
     itemUids: [...task.itemUids]    
@@ -580,11 +578,10 @@ export function buildSettingsPayload(
     if (item.name === 'taskList') {
       // Legacy tasks can lack count fields. Preserve the JSON omission of undefined values.
       settings.taskList = snapshot.taskList.map(task => {
-        const {plannedDayItemCount, maxFreshItemCount, ...fields} = task;
+        const {plannedDayItemCount, ...fields} = task;
         return {
           ...fields,
           ...(plannedDayItemCount === undefined ? {} : {plannedDayItemCount}),
-          ...(maxFreshItemCount === undefined ? {} : {maxFreshItemCount}),
         };
       });
     } else if (

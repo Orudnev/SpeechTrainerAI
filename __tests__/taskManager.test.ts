@@ -1,3 +1,4 @@
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import {AppContextStore} from '../src/application/AppContext';
 import {TaskManager} from '../src/application/TaskManager';
 import {runTaskTrainingCommand} from '../src/db/settings';
@@ -5,11 +6,11 @@ import * as SettingsApi from '../src/db/settings';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 import {describe, expect, it, jest} from '@jest/globals';
 
-const seed: LearnTask = {name: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 4, maxFreshItemCount: 2, itemUids: ['one', 'two'], indf: 0, indr: 1};
+const seed: LearnTask = {name: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 4, itemUids: ['one', 'two'], indf: 0, indr: 1};
 
 function setup() {
   const context = new AppContextStore();
-  context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, revision: 1, commandGeneration: 0});
+  context.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([{uid:'new',topic:'a'}]),taskList: [seed], selectedTaskName: seed.name, revision: 1, commandGeneration: 0});
   const repository = {
     read: jest.fn(),
     assertActive: jest.fn(),
@@ -40,9 +41,8 @@ describe('TaskManager', () => {
 
   it('prepares an isolated projection without publishing and rejects stale projections', async () => {
     const {context, manager} = setup();
-    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 3, maxFreshItemCount: 1},
-      items: [{uid: 'x', topic: 'a', q: 'x', a: 'x'}], now: 100});
-    expect(projection.itemUids).toEqual(['x']);
+    const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'], plannedDayItemCount: 3}});
+    expect(projection.itemUids).toEqual(['new']);
     expect(context.getTaskSnapshot()?.revision).toBe(1);
     context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, revision: 2, commandGeneration: 1});
     await expect(
@@ -64,10 +64,11 @@ describe('TaskManager', () => {
       {uid: 'reverse-only', topic: 'a', q: 'q', a: 'a', cntf: 1, correctf: 0, intf: 300_000, tsf: now,
         cntr: 1, correctr: 0, intr: 300_000, tsr: now - 600_000},
     ];
+    context.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(directionalItems), taskList:[seed],selectedTaskName:seed.name,revision:1,commandGeneration:0});
     if (reverseMode) context.publishTrainingDirection(1, true, 'two');
 
     const projection = manager.prepareProjection({draft: {taskName: 'Initial', selectedTopics: ['a'],
-      plannedDayItemCount: 3, maxFreshItemCount: 2}, items: directionalItems, now});
+      plannedDayItemCount: 1}});
 
     expect(projection.reverseMode).toBe(reverseMode);
     expect(projection.itemUids).toEqual([expectedUid]);
@@ -85,10 +86,8 @@ describe('TaskManager', () => {
           taskName: 'Initial',
           selectedTopics: ['a'],
           plannedDayItemCount: 1,
-          maxFreshItemCount: 1,
+
         },
-        items: [],
-        now: 0,
       });
       const confirmed = context.getTaskSnapshot()!;
       context.publishTrainingDirection(
@@ -108,8 +107,7 @@ describe('TaskManager', () => {
 
   it('saves with an explicit selection policy and advances the expected direction cursor', async () => {
     const {context, manager, repository} = setup();
-    const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 2, maxFreshItemCount: 1},
-      items: [{uid: 'new', topic: 'a', q: 'q', a: 'a'}], now: 100});
+    const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 2}});
     await runTaskTrainingCommand('save-as-test', command => manager.saveAs({name: 'New', projection, selection: 'preserve-current'}, command));
     expect(context.getTaskSnapshot()?.selectedTaskName).toBe('Initial');
     expect(context.getTaskSnapshot()?.taskList[1].indf).toBe(0);
@@ -151,7 +149,7 @@ describe('TaskManager', () => {
     context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, phraseUid: 'two', reverseMode: true,
       revision: 8, commandGeneration: 12});
     const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
-      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [{uid: 'new', topic: 'a', q: '', a: ''}], now: 100});
+      plannedDayItemCount: 2}});
     const observed: number[] = [];
     context.subscribeTask(snapshot => observed.push(snapshot.revision));
 
@@ -169,7 +167,7 @@ describe('TaskManager', () => {
   it('rejects stale and duplicate Save As projections before persistence', async () => {
     const stale = setup();
     const projection = stale.manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
-      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [], now: 100});
+      plannedDayItemCount: 2}});
     stale.context.publishTaskSnapshot({taskList: [seed], selectedTaskName: seed.name, revision: 2, commandGeneration: 1});
     await expect(runTaskTrainingCommand('save-as-stale', command => stale.manager.saveAs({
       name: 'New', projection, selection: 'preserve-current',
@@ -178,7 +176,7 @@ describe('TaskManager', () => {
 
     const duplicate = setup();
     const duplicateProjection = duplicate.manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'],
-      plannedDayItemCount: 2, maxFreshItemCount: 1}, items: [], now: 100});
+      plannedDayItemCount: 2}});
     await expect(runTaskTrainingCommand('save-as-duplicate', command => duplicate.manager.saveAs({
       name: 'Initial', projection: duplicateProjection, selection: 'preserve-current',
     }, command))).rejects.toThrow('already exists');
@@ -187,14 +185,13 @@ describe('TaskManager', () => {
 
   it('requires a loaded snapshot and prepares ordinary tasks without reading ErrorItems', () => {
     const empty = new TaskManager(new AppContextStore(), {read: jest.fn(), persist: jest.fn(), persistCursor: jest.fn(), publish: jest.fn()} as any);
-    const input = {draft: {taskName: 'T', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1}, items: [], now: 0};
+    const input = {draft: {taskName: 'T', selectedTopics: ['a'], plannedDayItemCount: 1}};
     expect(() => empty.prepareProjection(input)).toThrow('must be loaded');
     const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [seed, {...seed, name: 'ErrorItems', itemUids: ['legacy']}, {...seed, name: 'ErrorItems', itemUids: ['other']}],
+    store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([{uid:'ordinary',topic:'a'},{uid:'legacy',topic:'b'}]),taskList: [seed, {...seed, name: 'ErrorItems', itemUids: ['legacy']}, {...seed, name: 'ErrorItems', itemUids: ['other']}],
       selectedTaskName: seed.name, revision: 1, commandGeneration: 0});
     const projection = new TaskManager(store, {} as any).prepareProjection({
       ...input,
-      items: [{uid: 'ordinary', topic: 'a', q: '', a: ''}, {uid: 'legacy', topic: 'b', q: '', a: ''}],
     });
     expect(projection.itemUids).toEqual(['ordinary']);
   });
@@ -202,8 +199,7 @@ describe('TaskManager', () => {
   it('does not activate a Save as task for either unresolved policy', async () => {
     for (const selection of ['preserve-current', 'select-created'] as const) {
       const {context, manager} = setup();
-      const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 1, maxFreshItemCount: 1},
-        items: [{uid: 'new', topic: 'a', q: '', a: ''}], now: 1});
+      const projection = manager.prepareProjection({draft: {taskName: 'New', selectedTopics: ['a'], plannedDayItemCount: 1}});
       const result = await runTaskTrainingCommand(`save-as-${selection}`, command => manager.saveAs({name: 'New', projection, selection}, command));
       expect(context.getTaskSnapshot()?.selectedTaskName).toBe('Initial');
       expect(result.status === 'committed' && result.selectionRequest).toBe(selection);

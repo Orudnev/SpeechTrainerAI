@@ -1,3 +1,4 @@
+import {schedulingSnapshot, type PhraseSchedulingSnapshot, type PhraseSchedulingState} from '../tasks/PhraseSchedulingPolicy';
 import type {LearnTask} from '../helpers/getNextItemUid';
 
 export type ReadonlyLearnTask = Readonly<Omit<LearnTask, 'selectedTopics' | 'itemUids'> & {
@@ -6,6 +7,8 @@ export type ReadonlyLearnTask = Readonly<Omit<LearnTask, 'selectedTopics' | 'ite
 }>;
 
 export type SharedTaskSnapshot = Readonly<{
+  phraseScheduling: PhraseSchedulingSnapshot;
+  phraseSchedulingRevision: number;
   revision: number;
   commandGeneration: number;
   reverseMode: boolean;
@@ -57,10 +60,20 @@ export class AppContextStore {
     return this.publishTaskSnapshot({...current, taskList, reverseMode, phraseUid});
   }
 
-  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode'> & {
+  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode' | 'phraseScheduling' | 'phraseSchedulingRevision'> & {
+    phraseScheduling?: PhraseSchedulingSnapshot;
     taskList: readonly LearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
   }): SharedTaskSnapshot {
+    const prior = this.snapshot?.phraseScheduling ?? schedulingSnapshot([]);
+    const incoming = input.phraseScheduling ?? prior;
+    const changed = incoming !== prior && (Object.keys(incoming).length !== Object.keys(prior).length ||
+      Object.keys(incoming).some(uid => {
+        const row = incoming[uid];
+        return !prior[uid] || (Object.keys(row) as (keyof PhraseSchedulingState)[]).some(key => row[key] !== prior[uid][key]);
+      }));
     const next = Object.freeze({
+      phraseScheduling: changed ? schedulingSnapshot(Object.values(incoming)) : prior,
+      phraseSchedulingRevision: (this.snapshot?.phraseSchedulingRevision ?? 0) + Number(changed),
       revision: input.revision,
       commandGeneration: input.commandGeneration,
       reverseMode: input.reverseMode ?? this.snapshot?.reverseMode ?? false,

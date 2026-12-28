@@ -1,4 +1,5 @@
 // @ts-nocheck
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {AppContext} from '../src/application/AppReactContext';
@@ -11,7 +12,7 @@ import {TaskEditor} from '../src/components/TaskEditor';
 import {LearnTask} from '../src/helpers/getNextItemUid';
 
 const mockInitialTask: LearnTask = {name: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 4,
-  maxFreshItemCount: 2, itemUids: ['phrase-1'], indf: 2, indr: 3};
+  itemUids: ['phrase-1'], indf: 2, indr: 3};
 const mockPhrases = [{uid: 'phrase-1', topic: 'topic-a', q: 'question', a: 'answer'}];
 let mockPhraseRows = mockPhrases;
 function directionalPhrases() {
@@ -67,16 +68,16 @@ function makeTree(
   existingStore?: AppContextStore,
 ) {
   const store = existingStore ?? new AppContextStore();
-  if (!existingStore) store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', reverseMode: false, revision: 1, commandGeneration: 1});
+  if (!existingStore) store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([...mockPhraseRows,{uid:'b',topic:'topic-b'}]),taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1', reverseMode: false, revision: 1, commandGeneration: 1});
   const projection = {baseRevision: 1, taskName: 'Default Task', selectedTopics: ['topic-a'], plannedDayItemCount: 5,
-    maxFreshItemCount: 2, itemUids: ['phrase-1']};
+    itemUids: ['phrase-1']};
   const manager = {
     getSnapshot: () => store.getTaskSnapshot(),
     publishAppliedCompatibilityProjection: jest.fn(),
     saveAs: jest.fn(async ({name, projection, selection}: any, command: any) => {
       const current = store.getTaskSnapshot();
       const created = {name, selectedTopics: [...projection.selectedTopics],
-        plannedDayItemCount: projection.plannedDayItemCount, maxFreshItemCount: projection.maxFreshItemCount,
+        plannedDayItemCount: projection.plannedDayItemCount,
         itemUids: [...projection.itemUids], indf: 0, indr: 0};
       const taskList = (current?.taskList ?? []).map(task => ({...task,
         selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]}));
@@ -101,7 +102,7 @@ function makeTree(
     prepareAppliedSnapshot: jest.fn((preparedProjection: any) => {
       const tasks = [{...mockInitialTask, plannedDayItemCount: 5, itemUids: [...preparedProjection.itemUids], indf: 0, indr: 0}];
       const candidateStore = new AppContextStore();
-      const candidate = candidateStore.publishTaskSnapshot({taskList: tasks, selectedTaskName: 'Default Task', phraseUid: null,
+      const candidate = candidateStore.publishTaskSnapshot({phraseScheduling:store.getTaskSnapshot().phraseScheduling,taskList: tasks, selectedTaskName: 'Default Task', phraseUid: null,
         reverseMode: store.getTaskSnapshot()?.reverseMode ?? false,
         revision: (store.getTaskSnapshot()?.revision ?? 1) + 1, commandGeneration: (store.getTaskSnapshot()?.commandGeneration ?? 1) + 1});
       return candidate;
@@ -230,7 +231,7 @@ describe('TaskEditor Apply migration', () => {
   ) => {
     mockPhraseRows = directionalPhrases();
     const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [{...mockInitialTask, itemUids: ['forward-only', 'reverse-only']}],
+    store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([...mockPhraseRows,{uid:'b',topic:'topic-b',tsf:Date.now(),tsr:Date.now()}]),taskList: [{...mockInitialTask, plannedDayItemCount:1, itemUids: ['forward-only', 'reverse-only']}],
       selectedTaskName: 'Default Task', phraseUid: initialReverse ? 'reverse-only' : 'forward-only',
       reverseMode: initialReverse, revision: 1, commandGeneration: 1});
     const {tree} = await renderReady(undefined, store);
@@ -304,24 +305,15 @@ describe('TaskEditor Apply migration', () => {
     await act(async () => { tree.unmount(); });
   });
 
-  it('keeps a Reload draft stale when the revision changes in flight, then allows Apply after a clean Reload', async () => {
+  it('reloads without SQLite and marks a subsequent task revision stale, then allows Apply after a clean Reload', async () => {
     const {tree, store, useCase} = await renderReady();
     const loadPhrases = require('../src/db/speechDb').loadAllPhrases as jest.Mock;
-    const loading = deferred<typeof mockPhrases>();
-    let signalStarted!: () => void;
-    const started = new Promise<void>(resolve => { signalStarted = resolve; });
-    loadPhrases.mockImplementationOnce(() => { signalStarted(); return loading.promise; });
-    let reload!: () => Promise<void>;
-    await act(async () => {
-      reload = tree.root.findByProps({testID: 'button-Reload'}).props.onPress;
-      void reload();
-      await started;
-    });
+    const reads = loadPhrases.mock.calls.length;
+    await act(async () => { await tree.root.findByProps({testID:'button-Reload'}).props.onPress(); });
+    expect(loadPhrases).toHaveBeenCalledTimes(reads);
     await act(async () => {
       store.publishTaskSnapshot({taskList: [{...mockInitialTask, indf: 4}], selectedTaskName: 'Default Task',
         phraseUid: 'phrase-1', revision: 2, commandGeneration: 2});
-      loading.resolve(mockPhrases);
-      await Promise.resolve();
     });
     await act(async () => { tree.root.findByProps({testID: 'chip-topic-a'}).props.onPress(); });
     expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
@@ -360,7 +352,7 @@ describe('TaskEditor Apply migration', () => {
 
   it('initializes and Reloads from the latest AppContext snapshot without settings persistence', async () => {
     const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [mockInitialTask, {...mockInitialTask, name: 'Second Task', itemUids: ['phrase-1']}],
+    store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(mockPhraseRows),taskList: [mockInitialTask, {...mockInitialTask, name: 'Second Task', itemUids: ['phrase-1']}],
       selectedTaskName: 'Default Task', phraseUid: 'phrase-1', reverseMode: false, revision: 1, commandGeneration: 1});
     const {tree, useCase} = await renderReady(undefined, store);
     const settings = require('../src/db/settings');
@@ -368,7 +360,7 @@ describe('TaskEditor Apply migration', () => {
 
     let latestSnapshot!: ReturnType<AppContextStore['getTaskSnapshot']>;
     await act(async () => {
-      latestSnapshot = store.publishTaskSnapshot({taskList: [mockInitialTask, {...mockInitialTask, name: 'Latest Task'}],
+      latestSnapshot = store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(mockPhraseRows),taskList: [mockInitialTask, {...mockInitialTask, name: 'Latest Task'}],
         selectedTaskName: 'Latest Task', phraseUid: 'phrase-1', reverseMode: true, revision: 3, commandGeneration: 3});
     });
     await act(async () => { await tree.root.findByProps({testID: 'button-Reload'}).props.onPress(); });
@@ -390,7 +382,7 @@ describe('TaskEditor Apply migration', () => {
     expect(require('../src/db/settings').getAppSettingValue).not.toHaveBeenCalled();
 
     await act(async () => {
-      store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
+      store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([...mockPhraseRows,{uid:'b',topic:'topic-b'}]),taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
         reverseMode: true, revision: 1, commandGeneration: 1});
     });
     expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Default Task');
@@ -401,7 +393,7 @@ describe('TaskEditor Apply migration', () => {
   it('routes Save As through TaskManager in the shared command with preserve-current selection', async () => {
     mockPhraseRows = directionalPhrases();
     const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'forward-only',
+    store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([...mockPhraseRows,{uid:'b',topic:'topic-b'}]),taskList: [mockInitialTask], selectedTaskName: 'Default Task', phraseUid: 'forward-only',
       reverseMode: true, revision: 1, commandGeneration: 1});
     const {tree, manager} = await renderReady(undefined, store);
     const settings = require('../src/db/settings');
@@ -469,7 +461,7 @@ describe('TaskEditor Apply migration', () => {
   it('previews Err by phrase topic regardless of the UIDs stored in ErrorItems', async () => {
     mockPhraseRows = [...mockPhrases, {uid: 'phrase-2', topic: 'Err', q: 'second', a: 'answer'}];
     const store = new AppContextStore();
-    store.publishTaskSnapshot({taskList: [mockInitialTask,
+    store.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(mockPhraseRows),taskList: [mockInitialTask,
       {...mockInitialTask, name: 'ErrorItems', selectedTopics: ['Err'], indf: 0, indr: 0}],
       selectedTaskName: 'Default Task', phraseUid: 'phrase-1',
       reverseMode: false, revision: 1, commandGeneration: 1});
@@ -498,7 +490,7 @@ describe('TaskEditor Apply migration', () => {
     await act(async () => { tree.root.findByProps({testID: 'input-New task name'}).props.onChangeText('Err practice'); });
     await act(async () => { await tree.root.findByProps({testID: 'button-OK'}).props.onPress(); });
     expect(require('../src/db/settings').runTaskTrainingCommand).toHaveBeenCalledWith('task-editor-save-as', expect.any(Function));
-    expect(manager.prepareProjection).toHaveBeenCalledWith(expect.objectContaining({items: mockPhraseRows}));
+    expect(manager.prepareProjection).toHaveBeenCalledWith(expect.objectContaining({draft:expect.objectContaining({selectedTopics:['Err']})}));
     expect(manager.saveAs).toHaveBeenCalledWith(expect.objectContaining({
       name: 'Err practice', selection: 'preserve-current',
       projection: expect.objectContaining({selectedTopics: ['Err'], itemUids: ['phrase-2']}),
@@ -507,4 +499,27 @@ describe('TaskEditor Apply migration', () => {
     expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Err practice');
     await act(async () => { tree.unmount(); });
   });
+});
+
+it('keeps edits, rejects a stale preview and waits for explicit re-apply', async () => {
+  mockPhraseRows = mockPhrases;
+  const {tree,store,manager} = await renderReady();
+  const chip = () => tree.root.findByProps({testID:'chip-topic-b'});
+  await act(async () => {chip().props.onPress();});
+  const prior = store.getTaskSnapshot();
+  await act(async () => {
+    store.publishTaskSnapshot({...prior,phraseScheduling:schedulingSnapshot([
+      ...Object.values(prior.phraseScheduling),{uid:'added',topic:'topic-b'},
+    ])});
+  });
+  const changed = store.getTaskSnapshot();
+  const apply = () => tree.root.findByProps({testID:'button-Apply'}).props.onPress();
+  await act(async () => {await apply();});
+  expect(store.getTaskSnapshot()).toBe(changed);
+  expect(manager.enqueuePublished).not.toHaveBeenCalled();
+  expect(chip().props.accessibilityState.selected).toBe(true);
+  expect(tree.root.findAllByProps({children:'added'}).length).toBeGreaterThan(0);
+  await act(async () => {await apply();});
+  expect(manager.enqueuePublished).toHaveBeenCalledTimes(1);
+  tree.unmount();
 });

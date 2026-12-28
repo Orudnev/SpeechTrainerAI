@@ -1,3 +1,4 @@
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import {AppContextStore} from '../src/application/AppContext';
 import {resolvePhraseSelection, TrainingController} from '../src/application/TrainingController';
 import type {TaskManager} from '../src/application/TaskManager';
@@ -7,20 +8,22 @@ import {describe, expect, it, jest} from '@jest/globals';
 import {subscribeToTrainerTaskRevisionChanges} from '../src/components/trainerTaskSubscription';
 
 const makeTask = (indf = 0, indr = 1, itemUids = ['u1', 'u2', 'u3']) => ({
-  name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 3, maxFreshItemCount: 2,
+  name: 'A', selectedTopics: ['topic'], plannedDayItemCount: 3,
   itemUids, indf, indr,
 });
 
 function setup(options: {reverse?: boolean; task?: ReturnType<typeof makeTask>} = {}) {
   const state = new AppContextStore();
-  state.publishTaskSnapshot({taskList: [options.task ?? makeTask()], selectedTaskName: 'A', phraseUid: 'u1', reverseMode: options.reverse ?? false, revision: 4, commandGeneration: 2});
+  state.publishTaskSnapshot({phraseScheduling:schedulingSnapshot([
+    {uid:'u1',topic:'a',dfcltF:2,dfcltR:2},{uid:'u2',topic:'a',dfcltR:2},{uid:'u3',topic:'a',dfcltF:2}
+  ]),taskList: [options.task ?? makeTask()], selectedTaskName: 'A', phraseUid: 'u1', reverseMode: options.reverse ?? false, revision: 4, commandGeneration: 2});
   const runtime = {run: jest.fn(async (_name: string, execute: (context: any) => unknown) => execute({commandId: 8, generation: 9, command: _name}))} as any;
   const manager = {
     advanceCursor: jest.fn(async (input: any, _context: any) => {
       const current = state.getTaskSnapshot()!;
       const cursor = input.direction === 'reverse' ? 'indr' : 'indf';
       const task = {...current.taskList[0], selectedTopics: [...current.taskList[0].selectedTopics], itemUids: [...current.taskList[0].itemUids],
-        [cursor]: (current.taskList[0][cursor] + 1) % current.taskList[0].itemUids.length};
+        [cursor]: current.taskList[0].itemUids.indexOf(input.phraseUid)};
       const snapshot = state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', phraseUid: input.phraseUid,
         revision: current.revision + 1, commandGeneration: 9});
       return {status: 'committed', value: task, snapshot};
@@ -78,7 +81,7 @@ describe('TrainingController nextPhrase', () => {
 
     const empty = setup({task: makeTask(0, 0, [])});
     const before = empty.state.getTaskSnapshot();
-    expect(await empty.controller.nextPhrase()).toEqual({status: 'empty'});
+    expect(await empty.controller.nextPhrase()).toEqual({status: 'no-eligible'});
     expect(empty.manager.advanceCursor).not.toHaveBeenCalled();
     expect(empty.state.getTaskSnapshot()).toBe(before);
   });

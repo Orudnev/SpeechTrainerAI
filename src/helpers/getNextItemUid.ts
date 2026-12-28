@@ -126,7 +126,6 @@ export type LearnTask = {
   name: string;
   selectedTopics: string[];
   plannedDayItemCount: number;
-  maxFreshItemCount: number;
   itemUids: string[];
   indf: number;
   indr: number;

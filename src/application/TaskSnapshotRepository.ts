@@ -11,6 +11,8 @@ import {
   publishTaskSettings,
   readTaskSettingsSnapshot,
 } from '../db/settings';
+import {loadAllPhrases} from '../db/speechDb';
+import {schedulingSnapshot} from '../tasks/PhraseSchedulingPolicy';
 import type {SpItem, SpItemResult} from '../db/speechDb';
 
 export type MatchedEffects = Readonly<{
@@ -30,8 +32,10 @@ export class TaskSnapshotRepository {
     assertActiveTaskTrainingCommandContext(context);
   }
 
-  read(context: CommandContext, startup = false) {
-    return readTaskSettingsSnapshot(context, startup);
+  async read(context: CommandContext, startup = false) {
+    const settings = await readTaskSettingsSnapshot(context, startup);
+    const phraseScheduling = startup ? schedulingSnapshot(await loadAllPhrases()) : undefined;
+    return {...settings, phraseScheduling};
   }
 
   enqueue(

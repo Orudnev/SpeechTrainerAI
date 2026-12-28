@@ -81,7 +81,7 @@ async function begin() {
 function matched() {
   const app = new AppContextStore();
   const task = {name: 'Practice', itemUids: [item.uid, 'phrase-b'], selectedTopics: ['topic'],
-    plannedDayItemCount: 2, maxFreshItemCount: 1, indf: 0, indr: 0};
+    plannedDayItemCount: 2, indf: 0, indr: 0};
   app.publishTaskSnapshot({
     taskList: [task],
     selectedTaskName: task.name,

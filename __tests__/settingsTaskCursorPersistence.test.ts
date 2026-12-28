@@ -4,6 +4,7 @@ jest.mock('../src/db/speechDb', () => {
   const mockDb = {executeSql: jest.fn(), transaction: jest.fn()};
   return {
     seedSpeechDbIfEmpty: jest.fn(async () => undefined),
+    loadAllPhrases: jest.fn(async () => [{uid:'a',topic:'t'}]),
     initSpeechDb: jest.fn(async () => undefined),
     openSpeechDb: jest.fn(async () => mockDb),
     registerSpeechDbRuntime: jest.fn(),
@@ -66,7 +67,7 @@ const select = 'SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;';
 const cleanup = 'DELETE FROM appSettings WHERE rowid <> ?;';
 
 const task: LearnTask = {
-  name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2, maxFreshItemCount: 2,
+  name: 'Cursor task', selectedTopics: [], plannedDayItemCount: 2,
   itemUids: ['first', 'second'], indf: 0, indr: 0,
 };
 
@@ -202,7 +203,7 @@ describe('task cursor settings persistence', () => {
     const replaceSecond = (row: unknown) => [custom[0], row, ...custom.slice(2)];
     const changeSecond = (fields: object) => replaceSecond({...custom[1], ...fields});
 
-    const projection = {...confirmedTaskState(), revision: 1, commandGeneration: 1, phraseUid: null};
+    const projection = {...confirmedTaskState(), phraseScheduling:{}, phraseSchedulingRevision:0, revision: 1, commandGeneration: 1, phraseUid: null};
     const outgoing = () => buildSettingsPayload(projection).mssIntervalTable;
     const malformed = [{intervalDays: -1}];
 

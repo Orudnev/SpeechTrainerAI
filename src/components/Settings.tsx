@@ -18,7 +18,6 @@ import type {MssIntervalTable} from '../db/settings';
 import {AppContext} from '../application/AppReactContext';
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import { initSpeechDb } from '../db/speechDb';
-import { synchCloudToLocal, synchLocalToCloud } from '../debug/debugCommands';
 
 export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const app = useContext(AppContext);
@@ -29,7 +28,6 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const screenSize = useWindowDimensions();
     const [hasData, setHasData] = useState(Boolean(onContinue));
     const [, setSettingsVersion] = useState(0);
-    const [commandStage, setCommandStage] = useState<'idle' | 'processing'>('idle');
     const [asrModelType, setAsrModelType] = useState(getAppSettingValue('asrModelType'));
     const [openAiApiKeyDraft, setOpenAiApiKeyDraft] = useState(getAppSettingValue('openAiApiKey'));
     const [rowsCloudDataSourceDraft, setRowsCloudDataSourceDraft] = useState(getAppSettingValue('rowsCloudDataSource'));
@@ -264,37 +262,8 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                 />
 
                                 <View style={styles.actionsRow}>
-                                    <Button mode="contained-tonal" onPress={async () => {
-                                        setCommandStage('processing');
-                                        try {
-                                            await synchCloudToLocal();
-                                            Alert.alert('Success', 'Data from the Cloud synchonized to local database');
-                                        } catch (err: any) {
-                                            Alert.alert('Error', `Failed to upload data to cloud: ${err.message}`);
-                                            return;
-                                        }
-                                        finally {
-                                            setCommandStage('idle');
-                                        }
-                                    }}>
-                                        {commandStage === 'idle' ? 'Synchronize Local db from Cloud' : '.........  processing  ...........'}
-                                    </Button>
-                                    <Button mode="contained-tonal" onPress={async () => {
-                                        setCommandStage('processing');
-                                        try {
-                                            await synchLocalToCloud();
-                                            Alert.alert('Success', 'Data uploaded to cloud successfully');
-                                        } catch (err: any) {
-                                            Alert.alert('Error', `Failed to upload data to cloud: ${err.message}`);
-                                            return;
-                                        }
-                                        finally {
-                                            setCommandStage('idle');
-                                        }
-
-                                    }}>
-                                        {commandStage === 'idle' ? 'Upload Local db to Cloud' : '.........  processing  ...........'}
-                                    </Button>
+                                    <Button disabled>Synchronize Local DB from Cloud (temporarily unavailable)</Button>
+                                    <Button disabled>Upload Local DB to Cloud (temporarily unavailable)</Button>
                                 </View>
                             </>
                         )}
