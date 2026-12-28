@@ -293,7 +293,7 @@ The existing TaskManager `revision) retains task-state semantics. AppContext mai
 
 TaskManager continues to own task identity, `itemUids`,  and cursor semantics. Pure scheduling policy evaluates an explicit candidate set and immutable scheduling snapshot and returns a selection result; it does not read SQLite or mutate cursor state. The coordinating application/controller obtains the result and requests the corresponding TaskManager cursor transition.
 
-The target `phrases` table retains `uid`, `topic`, `q`, `a`, `variants`, `dfcltF/R`, nullable/fractional `mssF`, `mssR`,  `tsf`, `tsr`,  and `intf/intr). It physically removes `cntf/cntr`, `df/dr`, `dwf/dwr`, `correctf`, `correctr`,  and `streakf`, `streakr`. The old `result` table is not restored. `mssHistory` is the only history for completed answers.
+The target `phrases` table retains: `uid`, `topic`, `q`, `a`, `variants`, `dfcltF`, `dfcltR`, `mssF`, `mssR`, `tsf`, `tsr`, `intf`, and `intr`. It physically removes: `cntf`, `cntr`, `df`, `dr`, `dwf`, `dwr`, `correctf`, `correctr`, `streakf`, and `streakr`. The old `result` table is not restored; `mssHistory` is the only history for completed answers.
 
 At the current Stage 05.3.1 baseline, the schema is version 2. A versioned v2→v3 migration must rebuild `phrases` transactionally while preserving every retained value/UID and all rows, including nullable and fractional MSS, and omitting the ten legacy columns. Existing migrations are not edited; `mssHistory` is preserved. Cloud Sync remains disabled until the local MSS refactor is complete.
 
