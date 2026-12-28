@@ -654,7 +654,7 @@ This ADR defines the target contract. It does not claim that the current impleme
 
 **Normative source:** [Stage 05.3.1. AppContext PhraseSchedulingSnapshot и новая модель phrases](https://github.com/Orudnev/MyNotes/blob/main/01%20Projects/SpeechTrainerAI/Prompt/Update%20MSS%20Algorithm/%D0%90%D0%BD%D0%B0%D0%BB%D0%B8%D0%B7/Stage%2005.3.1.%20AppContext%20PhraseSchedulingSnapshot%20%D0%B8%20%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D0%BE%D0%B4%D0%B5%D0%BB%D1%8C%20phrases.md)
 
-This section is normative and supersedes earlier target wording that retained the legacy phrase statistics columns or described the matched transaction as updating the legacy statistics and `result` table.
+This section records the approved Stage 05.3.1 decisions and supersedes earlier target wording that retained legacy phrase statistics columns or described Matched as updating the old statistics and `result` table. Sections 13.1 and 13.3–13.6 are normative for the approved choices. Section 13.2 is an explicit design proposal pending user confirmation and must not be treated as an approved revision contract.
 
 ### 13.1 AppContext phrase scheduling projection
 
@@ -671,9 +671,11 @@ Task composition, scheduling, Matched and manual Difficulty operations read sche
 
 ### 13.2 Separate revisions
 
-The existing TaskManager `revision` retains its task-state meaning. The scheduling projection has a separate `phraseSchedulingRevision`. A scheduling-state change increments the latter without pretending that task definition/identity changed. A Matched transition that changes both scheduling state and cursor/task snapshot updates both respective revisions atomically.
+The existing TaskManager `revision` has task-state semantics and should not be silently repurposed to represent phrase scheduling changes.
 
-TaskEditor previews record the `phraseSchedulingRevision` on which their candidate projection was built. Apply must not publish a projection calculated from a stale scheduling revision; it recalculates against the latest AppContext snapshot before publication. UI treatment of a preview recalculated by Apply remains an implementation/UI detail.
+**Proposal pending confirmation:** introduce a separate `phraseSchedulingRevision` for changes to the phrase scheduling projection. A possible alternative is a broader AppContext publication generation covering both task and scheduling state. The choice between these mechanisms has not yet been approved.
+
+**Related proposal pending confirmation:** TaskEditor preview should capture the version of the scheduling projection used for its candidate set. Apply should detect a stale preview and either recalculate from the latest AppContext snapshot or return an explicit stale-preview result. The exact versioning and UI behavior must be resolved before implementation depends on it.
 
 ### 13.3 Startup and state ownership
 
