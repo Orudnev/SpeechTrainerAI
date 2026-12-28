@@ -221,7 +221,7 @@ Remaining legacy ErrorItems code may be removed in a separate cleanup. Its tempo
 
 ## 9. Persistence, external replacement, and reconciliation
 
-TaskManager owns task-specific business operations and prepares the task-state changes that are published to AppContext. PersistenceCoordinator owns their asynchronous durable writes through the existing persistence/storage boundary and persisted format. Phrase/result persistence remains part of the matched transaction payload under §7. This contract defines the target `phrases` schema and the v2→v3 table-rebuild migration in ADR §13 and Stage 05.3.1. The actual SQLite migration remains a separately bounded implementation step; no unrelated schema or Cloud Sync protocol migration is implied.
+TaskManager owns task-specific business operations and prepares the task-state changes that are published to AppContext. PersistenceCoordinator owns their asynchronous durable writes through the existing persistence/storage boundary and persisted format. Phrase scheduling-state and `mssHistory` persistence remain part of the matched transaction payload under §7. This contract defines the target `phrases` schema and the v2→v3 table-rebuild migration in ADR §13 and Stage 05.3.1. The actual SQLite migration remains a separately bounded implementation step; no unrelated schema or Cloud Sync protocol migration is implied.
 
 External task-state replacement, including cloud restore, must enter the same shared business-command queue, calculate a candidate using the applicable product policy, publish its normalized runtime snapshot to AppContext, and enqueue its immutable persistence payload. TaskManager does not perform network calls. The exact cloud replacement behavior for selected task, cursors, and active phrase remains an open policy question; Stage 04 does not change those Stage 03 product semantics or authorize a new merge/version protocol.
 
@@ -243,7 +243,7 @@ Conformance requires that:
 - A business-command slot ends after atomic publication and payload acceptance, not after SQLite commit.
 - A persistence failure does not roll AppContext back. Retry the same payload only after a positively confirmed non-commit; an unknown transaction outcome is immediately fatal and is never retried. Retry exhaustion for confirmed non-commits is also fatal.
 - Apply, Save as, Reload, deletion, Next, direction changes, matched processing, activation, and separately defined recovery follow the boundaries above and ADR §§5–12.
-- The matched transaction contains exactly the phrase scheduling-state update, one `mssHistory` row, and task cursor/state effects; it excludes legacy phrase statistics, the old `result` table, and ErrorItems; no receipt/operation ID/deduplication path is added.
+- The matched transaction contains the phrase scheduling-state update, one `mssHistory` row, task cursor/state effects, and the same immutable full `AppSettings` snapshot used for calculation; it excludes legacy phrase statistics, the old `result` table, and ErrorItems; no receipt/operation ID/deduplication path is added.
 - No code path treats legacy ErrorItems as a matched or target Task/Training responsibility.
 
 Implementation status and actual callers must be verified against current GitHub source and reported in the relevant Stage 5.6 audit, not inferred from this target contract.
@@ -290,7 +290,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 
 Stage 05.3.1 adds the immutable `PhraseSchedulingSnapshot` to the shared AppContext read view. It contains only scheduling state for all phrases: `uid`, `topic`, `dfcltF/R`, nullable `mssF/R`, `tsf/tsr`, and `intf/intr`. Phrase content (`q`, `a`, `variants`) remains outside this projection. UI `SpItem` values are not a business source for scheduler/MSS inputs.
 
-The existing TaskManager `revision) retains task-state semantics. AppContext maintains a separate `phraseSchedulingRevision) for the scheduling projection. A scheduling-only update increments the latter; a Matched transition that also moves cursor/phrase identity updates both revisions atomically. TaskEditor preview captures its scheduling revision; before Apply publishes a candidate, it must recompute that candidate from the latest AppContext snapshot if the scheduling revision has changed.
+The existing TaskManager `revision` retains task-state semantics. AppContext maintains a separate `phraseSchedulingRevision` for the scheduling projection. A scheduling-only update increments the latter; a Matched transition that also moves cursor/phrase identity updates both revisions atomically. TaskEditor preview captures its scheduling revision; before Apply publishes a candidate, it must recompute that candidate from the latest AppContext snapshot if the scheduling revision has changed.
 
 TaskManager continues to own task identity, `itemUids`,  and cursor semantics. Pure scheduling policy evaluates an explicit candidate set and immutable scheduling snapshot and returns a selection result; it does not read SQLite or mutate cursor state. The coordinating application/controller obtains the result and requests the corresponding TaskManager cursor transition.
 
