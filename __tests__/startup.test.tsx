@@ -195,12 +195,14 @@ it('does not publish ready for a missing phrase', async () => {
 
 
 it('does not reactivate a phrase after a restored no-eligible state during settings refresh', async () => {
+  manager.getSnapshot = () => ({reverseMode: false, phraseUid: null});
   controller.selectCurrentPhrase.mockReturnValue({status: 'empty', phraseUid: null});
   await mount();
 
   expect(startup.state.status).toBe('ready');
   expect(controller.selectCurrentPhrase).toHaveBeenCalledTimes(1);
 
+  engine = 'android';
   await act(async () => {
     await startup.run('settings');
   });
