@@ -280,7 +280,8 @@ After a successful Apply:
 
 - The shared `phraseUid` is reset.
 - Both cursors (`indf` and `indr`) of the applied task are reset to `0`.
-- Training proceeds from the first phrase in the selected direction. In the current UI, the automatic loop starts when TTS is initialized, phrase data is loaded, and the current page is `main`; no separate Start button is required.
+- For a non-empty applied task, the initial `phraseUid` is `itemUids[0]`, the first UID in the task's prepared composition order. Apply does not invoke the runtime scheduler to choose a different initial UID. Runtime scheduler eligibility and priority rules govern subsequent next-phrase selection as specified in Stage 03.
+- In the current UI, the automatic loop starts when TTS is initialized, phrase data is loaded, and the current page is `main`; no separate Start button is required.
 - If the applied task is empty, `phraseUid` becomes `null`.
 
 ### 5.2 Persistence Failure and Fatal Handling
@@ -304,6 +305,8 @@ All components continue reading the same AppContext values. Do not add an Apply 
 ### 5.5 Application Startup and Training Activation
 
 On startup, load and normalize the persisted confirmed settings/task state, then publish the shared values into AppContext before training commands consume them. The current `App.tsx` defaults `currPage` to `main`. `SpeechTrainerPhrase` loads settings and phrase rows, waits for `TtsService.waitReady()`, and its trainer-loop effect calls `speakAndListen()` after TTS is ready, data is present, and the current page is `main`.
+
+Startup resumes the persisted training position; it is not a new Apply operation. After restoring the active task and `reverseMode`, resolve the initial `phraseUid` from the saved cursor for that direction: `indf` in Forward mode or `indr` in Reverse mode, using the UID at that cursor in the unchanged `itemUids` order. Do not reset either cursor to `0` and do not replace cursor restoration with an initial runtime-scheduler scan. An empty task resolves to `phraseUid = null`.
 
 After process restart, the previous process's ASR/TTS operation is not resumed. When those existing readiness conditions hold, the application starts a new speech operation with a new runtime/session identity. Do not model startup as waiting for a Start button or assert a dedicated `isTrainingActive` flag; neither exists in the current code.
 

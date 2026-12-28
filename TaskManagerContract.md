@@ -142,7 +142,7 @@ Apply then:
 3. Completes the Apply business-command slot when the enqueue is accepted; it does not wait for SQLite, phrase preparation, TTS, or ASR.
 4. Reports durable-save completion separately when PersistenceCoordinator confirms the SQLite transaction.
 
-If the applied task is empty, `phraseUid` is `null`; otherwise training begins from the first phrase in the selected direction. Include `reverseMode` only if it changes in that transition. No task snapshot is copied into TrainingController (ADR §§3.4, 4.1, 4.4, 5.1, 12).
+If the applied task is empty, `phraseUid` is `null`; otherwise `phraseUid` is the first UID, `itemUids[0]`, in the task's prepared composition order. Apply does not invoke the runtime scheduler to choose a different initial UID; runtime scheduler rules govern subsequent next-phrase selection. Include `reverseMode` only if it changes in that transition. No task snapshot is copied into TrainingController (ADR §§3.4, 4.1, 4.4, 5.1, 12).
 
 A later persistence failure does not undo the applied runtime state or convert the business transition into an unpublished failure. PersistenceCoordinator retries the same immutable payload. If retries are exhausted, the application informs the user and enters fatal shutdown; it does not continue training in a degraded state.
 
@@ -158,7 +158,7 @@ Save as follows the Stage 04 ordering: publish the updated task-list state to Ap
 
 Reload discards the TaskEditor draft and reconstructs it from the latest AppContext runtime snapshot. It is read-only and does not Apply, persist, or change training state.
 
-Initial startup hydration and an explicit external database refresh are distinct operations. Startup reads and normalizes SQLite before initializing AppContext. A runtime refresh must be explicitly coordinated and must not silently replace a newer AppContext snapshot with an older persisted snapshot while queued writes remain pending.
+Initial startup hydration and an explicit external database refresh are distinct operations. Startup reads and normalizes SQLite before initializing AppContext. After restoring the active task and direction, startup resumes the saved training position by resolving `phraseUid` from the persisted cursor for that direction (`indf` for Forward, `indr` for Reverse) in the unchanged `itemUids` order. It does not reset the cursor to `0`, apply the Apply first-UID rule, or start a new runtime-scheduler scan. An empty task resolves to `phraseUid = null`. A runtime refresh must be explicitly coordinated and must not silently replace a newer AppContext snapshot with an older persisted snapshot while queued writes remain pending.
 
 ### 5.4 Deletion and selection
 
