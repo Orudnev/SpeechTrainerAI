@@ -236,7 +236,7 @@ This contract defines the destination, not a statement that every requirement is
 Conformance requires that:
 
 - AppContext remains the one current runtime task/training state store; its published snapshot is distinct from durable-save status.
-- TaskManager owns task identity, task revision, task operations and cursor semantics; AppContext carries both the task state and the separately versioned `PhraseSchedulingSnapshot`; TrainingController owns training navigation/lifecycle; PersistenceCoordinator owns asynchronous durable-write FIFO/retries. None retains a duplicate authoritative task/training state.
+- TaskManager owns task identity, task revision, task operations and cursor semantics; AppContext carries both the task state and the immutable `PhraseSchedulingSnapshot`; TrainingController owns training navigation/lifecycle; PersistenceCoordinator owns asynchronous durable-write FIFO/retries. The exact versioning relationship between task state and phrase scheduling projection remains open as noted in §13. None retains a duplicate authoritative task/training state.
 - TaskEditor drafts remain local and confirmed/published runtime changes go through application contracts.
 - Conflicting business changes use the one TrainingCommandQueue; durable writes use the one PersistenceCoordinator; no second queue is introduced.
 - Every persisted shared business-state transition publishes its complete candidate to AppContext before enqueueing an immutable payload.
@@ -256,7 +256,7 @@ The following decisions remain unresolved unless separately recorded:
 
 - Replacement selection when deleting the selected task or the last task.
 - Task identity and duplicate-name handling, including whether any persisted identity change is warranted.
-- Exact counter/publication implementation for the separate TaskManager `revision` and AppContext `phraseSchedulingRevision`.
+- Whether phrase scheduling needs a separate `phraseSchedulingRevision` or should use a broader AppContext publication generation; stale TaskEditor preview handling must use the approved mechanism.
 - Cloud/external task replacement behavior for selection, cursors, and active phrase.
 - Validation/normalization policy for imported task data and cursor bounds beyond requirements explicitly established in the ADR.
 - Concrete persistence payload/type design, retry count/backoff, queue capacity, UI notification, and platform-specific fatal-shutdown mechanism. These are implementation details Stage 04 leaves open; they must not change the accepted ownership/order/failure semantics.
@@ -290,7 +290,7 @@ For implementation stages, verify the relevant criteria with focused tests and r
 
 Stage 05.3.1 adds the immutable `PhraseSchedulingSnapshot` to the shared AppContext read view. It contains only scheduling state for all phrases: `uid`, `topic`, `dfcltF/R`, nullable `mssF/R`, `tsf/tsr`, and `intf/intr`. Phrase content (`q`, `a`, `variants`) remains outside this projection. UI `SpItem` values are not a business source for scheduler/MSS inputs.
 
-The existing TaskManager `revision` retains task-state semantics. AppContext maintains a separate `phraseSchedulingRevision` for the scheduling projection. A scheduling-only update increments the latter; a Matched transition that also moves cursor/phrase identity updates both revisions atomically. TaskEditor preview captures its scheduling revision; before Apply publishes a candidate, it must recompute that candidate from the latest AppContext snapshot if the scheduling revision has changed.
+The existing TaskManager `revision` retains task-state semantics. **Versioning proposal pending user confirmation:** use a separate `phraseSchedulingRevision` for changes to the scheduling projection, or alternatively introduce a broader AppContext publication generation. The selection between these alternatives is unresolved and must be recorded in the ADR before implementation relies on it. Likewise, TaskEditor must not publish a candidate based on stale scheduling inputs, but the mechanism (recalculation versus explicit stale-preview result) remains to be selected.
 
 TaskManager continues to own task identity, `itemUids`,  and cursor semantics. Pure scheduling policy evaluates an explicit candidate set and immutable scheduling snapshot and returns a selection result; it does not read SQLite or mutate cursor state. The coordinating application/controller obtains the result and requests the corresponding TaskManager cursor transition.
 
