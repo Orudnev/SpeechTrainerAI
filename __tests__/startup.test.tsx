@@ -193,6 +193,24 @@ it('does not publish ready for a missing phrase', async () => {
   expect(startup.state.status).toBe('fatal');
 });
 
+
+it('does not reactivate a phrase after a restored no-eligible state during settings refresh', async () => {
+  controller.selectCurrentPhrase.mockReturnValue({status: 'empty', phraseUid: null});
+  await mount();
+
+  expect(startup.state.status).toBe('ready');
+  expect(controller.selectCurrentPhrase).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    await startup.run('settings');
+  });
+
+  expect(startup.state.status).toBe('ready');
+  expect(controller.selectCurrentPhrase).toHaveBeenCalledTimes(1);
+  expect(loadAllPhrases).toHaveBeenCalledTimes(2);
+  expect(mockRuntime.getFatalState()).toBeNull();
+});
+
 it('does not act on late TTS rejection after unmount', async () => {
   let reject!: (error: Error) => void;
   jest.mocked(TtsService.waitReady).mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
