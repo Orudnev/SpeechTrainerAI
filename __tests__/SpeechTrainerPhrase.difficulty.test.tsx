@@ -3,6 +3,8 @@ import {afterEach, expect, it, jest} from '@jest/globals';
 import renderer, {act} from 'react-test-renderer';
 import {AppContext} from '../src/application/AppReactContext';
 import {AppContextStore} from '../src/application/AppContext';
+import {SetPhraseDifficultyUseCase} from '../src/application/SetPhraseDifficultyUseCase';
+import {createTrainingCommandRuntime} from '../src/application/TrainingCommandQueue';
 import * as speechStep from '../src/components/trainerSpeechStep';
 import SpeechTrainerPhrase from '../src/components/SpeechTrainerPhrase';
 
@@ -43,19 +45,14 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-it('admits only listening events and completes accepted changes across phase transitions', async () => {
+async function mountTrainer(setPhraseDifficulty: Pick<SetPhraseDifficultyUseCase, 'execute'>) {
   jest.useFakeTimers();
   const step = jest.spyOn(speechStep, 'runTrainerSpeechStep').mockResolvedValue(undefined);
   const taskState = new AppContextStore();
   taskState.publishTaskSnapshot({taskList: [], selectedTaskName: '', phraseUid: 'a',
     commandGeneration: 1, revision: 1, reverseMode: false});
-  let commit!: () => void;
-  const completion = new Promise<{status: 'committed'}>(resolve => {
-    commit = () => resolve({status: 'committed'});
-  });
-  const execute = jest.fn(() => completion);
   const context = {taskState, currPage: 'main', startupStatus: 'ready', isStartupReady: () => true,
-    trainingController: {}, setPhraseDifficulty: {execute}};
+    trainingController: {}, setPhraseDifficulty};
   let tree!: renderer.ReactTestRenderer;
   await act(async () => {
     tree = renderer.create(<AppContext.Provider value={context as any}>
@@ -63,6 +60,16 @@ it('admits only listening events and completes accepted changes across phase tra
     </AppContext.Provider>);
   });
   const group = () => tree.root.findByType('RadioButtonGroup' as any).props;
+  return {tree, group, step};
+}
+
+it('admits only listening events and completes accepted changes across phase transitions', async () => {
+  let commit!: () => void;
+  const completion = new Promise<{status: 'committed'}>(resolve => {
+    commit = () => resolve({status: 'committed'});
+  });
+  const execute = jest.fn(() => completion);
+  const {tree, group, step} = await mountTrainer({execute});
   const checkButtons = (disabled: boolean) => {
     const buttons = tree.root.findAll(node => typeof node.props.disabled === 'boolean' &&
       ['4', '3', '2', '1'].includes(node.props.value));
@@ -104,4 +111,40 @@ it('admits only listening events and completes accepted changes across phase tra
   act(() => { onListening(Date.now()); });
   checkButtons(false);
   act(() => tree.unmount());
+});
+
+it('commits an accepted Difficulty update after unmount while persistence is pending', async () => {
+  const runtime = createTrainingCommandRuntime(async () => null, () => true);
+  let commit!: () => void;
+  const completion = new Promise<void>(resolve => { commit = resolve; });
+  const persisted = jest.fn();
+  void completion.then(persisted);
+  const manager = {setPhraseDifficulty: jest.fn(() => ({sequence: 1, completion}))};
+  const useCase = new SetPhraseDifficultyUseCase(manager as any, runtime);
+  const execute = jest.spyOn(useCase, 'execute');
+  const {tree, group, step} = await mountTrainer(useCase);
+
+  act(() => { jest.advanceTimersByTime(300); });
+  act(() => { step.mock.calls[0][0].onListening(Date.now()); });
+  await act(async () => { group().onValueChange('2'); });
+
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(manager.setPhraseDifficulty).toHaveBeenCalledTimes(1);
+  expect(manager.setPhraseDifficulty).toHaveBeenCalledWith(
+    {phraseUid: 'a', direction: 'forward', difficulty: 2},
+    expect.objectContaining({command: 'set-phrase-difficulty'}),
+  );
+  const result = execute.mock.results[0];
+  if (result.type !== 'return') throw new Error('Expected execute to return a promise');
+  const pending = result.value;
+  const settled = jest.fn();
+  void pending.then(settled);
+  await act(async () => { tree.unmount(); });
+  expect(persisted).not.toHaveBeenCalled();
+  expect(settled).not.toHaveBeenCalled();
+
+  commit();
+  await expect(pending).resolves.toEqual({status: 'committed'});
+  expect(persisted).toHaveBeenCalledTimes(1);
+  expect(manager.setPhraseDifficulty).toHaveBeenCalledTimes(1);
 });
