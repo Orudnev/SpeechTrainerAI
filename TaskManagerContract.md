@@ -130,7 +130,7 @@ A transition affecting multiple shared values publishes the consistent set atomi
 
 TrainingReconciliationCoordinator is not the fallback retry owner for ordinary queued writes. Any exceptional reconciliation path must preserve the newer runtime state and must not replay business effects.
 
-## 5. Apply, Save as, and Reload
+## 5. Apply, Save as, Reload, and Startup
 
 ### 5.1 Apply
 
@@ -158,9 +158,13 @@ Save as follows the Stage 04 ordering: publish the updated task-list state to Ap
 
 Reload discards the TaskEditor draft and reconstructs it from the latest AppContext runtime snapshot. It is read-only and does not Apply, persist, or change training state.
 
-Initial startup hydration and an explicit external database refresh are distinct operations. Startup reads and normalizes SQLite before initializing AppContext. After restoring the active task and direction, startup resumes the saved training position by resolving `phraseUid` from the persisted cursor for that direction (`indf` for Forward, `indr` for Reverse) in the unchanged `itemUids` order. It does not reset the cursor to `0`, apply the Apply first-UID rule, or start a new runtime-scheduler scan. An empty task resolves to `phraseUid = null`. A runtime refresh must be explicitly coordinated and must not silently replace a newer AppContext snapshot with an older persisted snapshot while queued writes remain pending.
+### 5.4 Startup activation
 
-### 5.4 Deletion and selection
+Initial startup hydration and an explicit external database refresh are distinct operations. Startup reads and normalizes SQLite before initializing AppContext. After restoring the active task and direction, startup resumes the saved training position by resolving `phraseUid` from the persisted cursor for that direction (`indf` for Forward, `indr` for Reverse) in the unchanged `itemUids` order. It does not reset the cursor to `0`, apply the Apply first-UID rule, or start a new runtime-scheduler scan. An empty task resolves to `phraseUid = null`.
+
+A runtime refresh must be explicitly coordinated and must not silently replace a newer AppContext snapshot with an older persisted snapshot while queued writes remain pending.
+
+### 5.5 Deletion and selection
 
 TaskManager owns task deletion and selection operations, but replacement behavior when deleting the selected task or the last task is not settled here. Do not silently choose a fallback or publish a training transition without an explicit policy.
 
