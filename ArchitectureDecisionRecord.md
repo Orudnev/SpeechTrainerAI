@@ -1,6 +1,6 @@
 ﻿# Architecture Decision Record — Task Management and Training Architecture
 
-**Status:** Approved architectural decisions through Stage 04 (2026-12-26); target architecture, implementation incomplete
+**Status:** Approved architectural decisions through Stage 05.3.1 (2026-12-28); target architecture, implementation incomplete
 **Scope:** Task management, training lifecycle, speech orchestration, persistence, and coordination
 **Purpose:** Establish explicit ownership boundaries, application-level coordination contracts, and consistency guarantees for Task and Training operations.
 
@@ -209,17 +209,18 @@ The current source inventory identifies the following multi-consumer state for t
 - Task list, selected task/active task view, `itemUids`, and persisted `indf`/`indr`: read through settings/helpers by TaskEditor, SpeechTrainerPhrase, Score, debug selectors, and task operations. TaskManager owns task and cursor operations; AppContext stores the single current runtime values.
 - `reverseMode`: read by Settings, SpeechTrainerPhrase, Score, result computation, and ASR engine selection. The direction application operation publishes the resulting runtime direction and coordinates training/speech behavior, then enqueues its immutable persistence payload; AppContext stores the current direction.
 - Current phrase identity (`phraseUid`): `AppContextStore.SharedTaskSnapshot` already includes this field together with `revision`, `commandGeneration`, `reverseMode`, `taskList`, and `selectedTaskName`. UI components may still maintain local presentation indexes; those do not replace the shared phrase identity. This is a current source inventory, not evidence that Stage 04 asynchronous persistence is implemented.
+- Phrase scheduling projection (target added by §13): the immutable `PhraseSchedulingSnapshot` for all phrases, containing only `uid`, `topic`, both directions' Difficulty/MSS/timestamps/intervals. It is shared business state required by task composition, scheduler, Matched and manual Difficulty updates; it is not the phrase content model.
 - `asrModelType` and `openAiApiKey`: read by Settings and `AsrService`.
 - `groupingPeriod` and `groupingScope`: edited in BarChart and read by statistics helpers.
 - `currPage`: already stored in current AppContext and consumed by SpeechTrainerPhrase.
 
-`matched` is not currently an independent multi-component state value: matched-word/comparison data is held by `SpeechTrainerPhrase` and its `SpeechCompareEngine`. Treat matched as an operation/result unless multiple consumers are later identified. `synonyms` currently have one comparison-engine consumer. TTS readiness, phrase rows, phrase index, comparison buffers, current word, display counters, and editor draft are currently local to one component or service and are not added to shared state without a demonstrated multi-consumer need. This is a code inventory, not a claim that these values already reside in AppContext.
+`matched` is not currently an independent multi-component state value: matched-word/comparison data is held by `SpeechTrainerPhrase` and its `SpeechCompareEngine`. Treat matched as an operation/result unless multiple consumers are later identified. `synonyms` currently have one comparison-engine consumer. TTS readiness, phrase content rows, phrase index, comparison buffers, current word, display counters, and editor draft are currently local to one component or service and are not added to shared state without a demonstrated multi-consumer need. Phrase scheduling fields are the explicit exception defined in §13; full phrase content is not copied into AppContext. This is a code inventory, not a claim that these values already reside in AppContext.
 
 AppContext is the shared state store and read view. TaskManager owns task/cursor operations and runtime publication; PersistenceCoordinator owns asynchronous persistence; TrainingController owns navigation/training operations; application use cases coordinate transitions. A transition that changes multiple shared values publishes the consistent set atomically (for Apply: active task, both applied cursors, and phrase identity; include `reverseMode` only if that transition changes it). Do not turn AppContext into a business service. No concrete publication method or additional per-field access restriction is prescribed.
 
 ### 4.2 AppContext Snapshot and Persistence Payload
 
-A task snapshot represents the current published runtime state, whether or not its corresponding SQLite transaction has completed. It includes a revision/version that identifies the in-process state transition. The snapshot must be immutable (or defensively isolated) before it is handed to asynchronous persistence.
+A task snapshot represents the current published runtime state, whether or not its corresponding SQLite transaction has completed. It includes the TaskManager `revision`/version that identifies task-state transitions. The shared AppContext snapshot also carries a separate `phraseSchedulingRevision` for the phrase scheduling projection defined in §13; this counter is not a replacement for TaskManager's task revision. Both the task snapshot and scheduling projection must be immutable (or defensively isolated) before they are handed to asynchronous persistence.
 
 TaskManager and application use cases publish the complete coordinated state to AppContext. They then derive an immutable persistence payload from that exact transition. Later AppContext changes must not mutate or replace the meaning of a payload already queued for persistence.
 
@@ -396,8 +397,8 @@ All persistent effects belonging to one matched operation that remain in scope m
 
 These effects include:
 
-- The phrase statistics update.
-- The result/history record.
+- The current phrase scheduling-state update (Difficulty/MSS/timestamps/intervals as applicable).
+- One immutable `mssHistory` record for the completed answer.
 - The task cursor transition.
 
 The transaction must not include `ErrorItems`, which are excluded from this Stage 4B work.
@@ -624,7 +625,7 @@ No later AppContext mutation may change the contents or meaning of an already en
 
 ### 12.4 Matched transaction and other related effects
 
-A matched operation publishes its complete runtime result (including the cursor/phrase transition) to AppContext before the persistence transaction runs. Its immutable payload is then enqueued. The payload retains the accepted atomic persistence scope: phrase statistics, result/history, and task cursor, committed together in one SQLite transaction; `ErrorItems` remains excluded. No matched receipt, `operationId`, or additional deduplication mechanism is introduced. A retry writes the same payload and does not repeat matched business logic.
+A matched operation publishes its complete runtime result (including the updated phrase scheduling record, cursor and next phrase identity) to AppContext before the persistence transaction runs. Its immutable payload is then enqueued. Under Stage 05.3.1, the atomic persistence scope is the current phrase scheduling-state update, one `mssHistory` record, and task cursor/state effects, committed together in one SQLite transaction; `ErrorItems` remains excluded. The removed legacy phrase statistics and old `result` table are not part of this transaction. No matched receipt, `operationId`, or additional deduplication mechanism is introduced. A retry writes the same payload and does not repeat matched business logic.
 
 The same publish-then-enqueue rule applies to Apply, Save as, Next/cursor changes, direction changes, and other shared business-state changes requiring persistence. Their operation-specific product semantics (selection, cursor choice, phrase identity, speech lifecycle) remain as specified elsewhere in this ADR unless expressly superseded by Stage 04.
 
@@ -638,7 +639,7 @@ The same publish-then-enqueue rule applies to Apply, Save as, Next/cursor change
 
 ### 12.6 Startup and retained product decisions
 
-Startup remains read/normalize from SQLite followed by initialization/publication of AppContext before training commands consume it. Stage 04 changes runtime mutation ordering; it does not alter the accepted Stage 03 decisions concerning MSS, Difficulty, scheduling, phrase data, or Cloud Sync except where those decisions depended on publish-after-persist ordering. It does not prescribe a database schema migration or exact TypeScript interfaces.
+Startup remains read/normalize from SQLite followed by initialization/publication of AppContext before training commands consume it. Stage 04 changes runtime mutation ordering. Stage 05.3.1 further refines the accepted phrase data model, AppContext scheduling projection, matched persistence scope, and SQLite migration. Other Stage 03 product decisions concerning MSS, Difficulty, scheduler ordering, and Cloud Sync remain in force unless explicitly superseded. Exact TypeScript implementation details remain outside the ADR where not specified in §13.
 
 ### 12.7 Implementation status
 
@@ -647,3 +648,63 @@ This ADR defines the target contract. It does not claim that the current impleme
 ---
 
 **End of ADR**
+
+
+## 13. Stage 05.3.1 — PhraseSchedulingSnapshot and phrase progress schema
+
+**Normative source:** [Stage 05.3.1. AppContext PhraseSchedulingSnapshot и новая модель phrases](https://github.com/Orudnev/MyNotes/blob/main/01%20Projects/SpeechTrainerAI/Prompt/Update%20MSS%20Algorithm/%D0%90%D0%BD%D0%B0%D0%BB%D0%B8%D0%B7/Stage%2005.3.1.%20AppContext%20PhraseSchedulingSnapshot%20%D0%B8%20%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D0%BE%D0%B4%D0%B5%D0%BB%D1%8C%20phrases.md)
+
+This section is normative and supersedes earlier target wording that retained the legacy phrase statistics columns or described the matched transaction as updating the legacy statistics and `result` table.
+
+### 13.1 AppContext phrase scheduling projection
+
+AppContext includes an immutable `PhraseSchedulingSnapshot` for all phrases. Each entry contains exactly the scheduling inputs/state:
+- `uid`, `topic`;
+- `dfcltF`, `dfcltR`;
+- `mssF`, `mssR) (nullable);
+- `tsf`, `tsr`;
+- `intf`, `intr`.
+
+The projection excludes phrase presentation/content (`q`, `a`, `variants`), UI state, and all legacy statistics. Phrase content remains on its separate data path. The projection is a part of the same published AppContext state as task/direction/cursor/current phrase identity; it is not a separate authoritative store or mutable cache.
+
+Task composition, scheduling, Matched and manual Difficulty operations read scheduling data from the latest AppContext snapshot, never from potentially stale React `SpItem` state or from SQLite while the app is running. MSS and scheduler policies remain domain/application logic, not AppContext responsibilities.
+
+### 13.2 Separate revisions
+
+The existing TaskManager `revision` retains its task-state meaning. The scheduling projection has a separate `phraseSchedulingRevision). A scheduling-state change increments the latter without pretending that task definition/identity changed. A Matched transition that changes both scheduling state and cursor/task snapshot updates both respective revisions atomically.
+
+TaskEditor previews record the `phraseSchedulingRevision` on which their candidate projection was built. Apply must not publish a projection calculated from a stale scheduling revision; it recalculates against the latest AppContext snapshot before publication. UI treatment of a preview recalculated by Apply remains an implementation/UI detail.
+
+### 13.3 Startup and state ownership
+
+Startup loads and normalizes phrase data from SQLite and publishes the complete phrase scheduling projection to AppContext before task composition or phrase selection commands can run. Thereafter AppContext is the runtime source of scheduling truth. Persisted SQLite data may lag while immutable persistence payloads wait in PersistenceCoordinator.
+
+TaskManager remains owner of task identity, task revision, `itemUids`, and cursor semantics. TrainingController remains owner of training navigation/lifecycle. Application use cases coordinate phrase scheduling transitions and publish them atomically to AppContext. PersistenceCoordinator owns only FIFO durable writes and their retry/fatal policy. No second owner, scheduler cache, or cursor store is introduced.
+
+### 13.4 Matched and manual Difficulty transitions
+
+Matched calculates the new scheduling state from the latest AppContext phrase record and accepted answer facts. It publishes the resulting scheduling record, cursor, and selected next `phraseUid` (or `null` for the accepted no-eligible case) in one AppContext transition, then enqueues the corresponding immutable persistence payload.
+
+The Matched SQLite transaction commits the current phrase scheduling fields, exactly one immutable `mssHistory` row, and the corresponding task cursor/state effects atomically. The transaction does not update legacy statistics, the removed `result` table, or `ErrorItems`. It introduces no receipt table, `operationId`, or new ASR deduplication.
+
+Manual Difficulty updates only `dfcltF` or `dfcltR` for the specified phrase. It does not change MSS, timestamps, intervals, or `mssHistory). As with other Stage 04 business-state changes, the new value is first published to AppContext, then an immutable payload is enqueued.
+
+### 13.5 Target phrase schema and migration
+
+The target `phrases` table retains:
+- `uid`, `topic`, `q`, `a`, `variants`;
+- `dfcltF`, `dfcltR`;
+- nullable `mssF`, `mssR);
+- `tsf`, `tsr`, `intf`, `intr).
+
+The following ten legacy statistics columns are removed physically: `cntf`, `cntr`, `df`, `dr`, `dwf`, `dwr`, `correctf`, `correctr`, `streakf`, `streakr`.
+
+MSS may be fractional; the target SQLite columns `mssF` and `mssR` use REAL affinity and preserve `NULL). No old statistics are backfilled into current MSS/history. The old `result` table remains deleted; `mssHistory) is the only history for completed answers.
+
+The current migration chain at the Stage 05.3.1 baseline is at schema version 2. A new versioned v2→v3 migration must rebuild `phrases) transactionally, copy all retained content and scheduling fields exactly, preserve every UID and all rows, preserve nullable/fractional MSS, and omit the ten legacy fields. Existing migrations must not be rewritten. `mssHistory) is retained and is not recreated by this migration.
+
+Cloud Sync remains deferred until the local MSS refactor is complete; both directions of the existing UI sync entry points must be disabled during the incompatible local migration period. The local database and training remain usable.
+
+### 13.6 Implementation boundary
+
+This is an approved target architecture/schema decision, not implementation evidence. It does not authorize changing production TypeScript or SQLite migrations by itself. Implementation remains a separately bounded stage with migration, hydration, scheduler, Matched, manual Difficulty, writer, Cloud Sync disabling, and test acceptance criteria.
