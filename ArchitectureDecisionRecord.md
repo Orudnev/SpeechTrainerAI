@@ -220,7 +220,7 @@ AppContext is the shared state store and read view. TaskManager owns task/cursor
 
 ### 4.2 AppContext Snapshot and Persistence Payload
 
-A task snapshot represents the current published runtime state, whether or not its corresponding SQLite transaction has completed. It includes the TaskManager `revision`/version that identifies task-state transitions. The shared AppContext snapshot also carries a separate `phraseSchedulingRevision` for the phrase scheduling projection defined in §13; this counter is not a replacement for TaskManager's task revision. Both the task snapshot and scheduling projection must be immutable (or defensively isolated) before they are handed to asynchronous persistence.
+A task snapshot represents the current published runtime state, whether or not its corresponding SQLite transaction has completed. It includes the TaskManager `revision`/version that identifies task-state transitions. The shared AppContext snapshot also carries the phrase scheduling projection defined in §13. The versioning mechanism for that projection is not yet selected; it must not silently repurpose TaskManager's task revision (see §13.2). Both the task snapshot and scheduling projection must be immutable (or defensively isolated) before they are handed to asynchronous persistence.
 
 TaskManager and application use cases publish the complete coordinated state to AppContext. They then derive an immutable persistence payload from that exact transition. Later AppContext changes must not mutate or replace the meaning of a payload already queued for persistence.
 
