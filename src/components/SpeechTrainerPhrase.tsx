@@ -229,6 +229,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     if (
       !ctx ||
       !canTrain() ||
+      phaseRef.current !== 'listening' ||
       !rawItem ||
       manualDifficultyUpdateInFlightRef.current ||
       handlingMatchRef.current ||
@@ -915,7 +916,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
               <Text style={{marginRight: 6}}>Difficulty</Text>
               {([4, 3, 2, 1] as const).map(difficulty => (
                 <View key={difficulty} style={{flexDirection: 'row', alignItems: 'center'}}>
-                  <RadioButton value={String(difficulty)} disabled={manualDifficultyUpdatePending} />
+                  <RadioButton value={String(difficulty)} disabled={phase !== 'listening' || manualDifficultyUpdatePending} />
                   <Text>D{difficulty}</Text>
                 </View>
               ))}

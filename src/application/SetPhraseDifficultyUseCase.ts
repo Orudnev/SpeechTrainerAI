@@ -1,5 +1,5 @@
 import type {DifficultyLevel} from '../tasks/mssAlgorithm';
-import type {TrainingCommandRuntime, CommandContext} from './TrainingCommandQueue';
+import type {TrainingCommandRuntime} from './TrainingCommandQueue';
 import {runTaskTrainingCommand} from '../db/settings';
 import type {TaskManager} from './TaskManager';
 
@@ -26,27 +26,26 @@ export class SetPhraseDifficultyUseCase {
     private readonly runtime: Runtime = {run: runTaskTrainingCommand},
   ) {}
 
-  execute(input: SetPhraseDifficultyInput): Promise<SetPhraseDifficultyResult> {
-    return this.runtime.run(
-      'set-phrase-difficulty',
-      async (context: CommandContext) => {
-        const receipt = this.taskManager.setPhraseDifficulty(input, context);
-        if (!receipt) {
-          return {
-            status: 'not-committed',
-            reason: 'phrase-is-not-current-in-the-requested-direction',
-          } as const;
-        }
+  async execute(input: SetPhraseDifficultyInput): Promise<SetPhraseDifficultyResult> {
+    try {
+      const receipt = await this.runtime.run(
+        'set-phrase-difficulty',
+        context => this.taskManager.setPhraseDifficulty(input, context),
+        undefined,
+        'application',
+      );
+      if (!receipt) {
+        return {
+          status: 'not-committed',
+          reason: 'phrase-is-not-current-in-the-requested-direction',
+        };
+      }
 
-        try {
-          await receipt.completion;
-          return {status: 'committed'} as const;
-        } catch (reason) {
-          return {status: 'not-committed', reason} as const;
-        }
-      },
-      undefined,
-      'application',
-    ).catch(reason => ({status: 'not-committed' as const, reason}));
+      // The command FIFO ends at admission. Only the caller waits for SQLite.
+      await receipt.completion;
+      return {status: 'committed'};
+    } catch (reason) {
+      return {status: 'not-committed', reason};
+    }
   }
 }
