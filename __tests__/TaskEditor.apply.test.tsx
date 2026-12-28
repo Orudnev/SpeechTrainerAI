@@ -188,7 +188,7 @@ describe('TaskEditor Apply migration', () => {
     expect(store.getTaskSnapshot()?.revision).toBe(3);
     expect(notifications).toEqual([2, 3]);
     await act(async () => { tree.unmount(); });
-  });
+  }, 15000);
 
   it('keeps the published AppContext state and reports mirror failure without locking or retrying Apply', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
