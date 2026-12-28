@@ -236,7 +236,7 @@ This contract defines the destination, not a statement that every requirement is
 Conformance requires that:
 
 - AppContext remains the one current runtime task/training state store; its published snapshot is distinct from durable-save status.
-- TaskManager owns task identity, task revision, task operations and cursor semantics; AppContext carries both the task state and the immutable `PhraseSchedulingSnapshot`; TrainingController owns training navigation/lifecycle; PersistenceCoordinator owns asynchronous durable-write FIFO/retries. The exact versioning relationship between task state and phrase scheduling projection remains open as noted in §13. None retains a duplicate authoritative task/training state.
+- TaskManager owns task identity, task revision, task operations and cursor semantics; AppContext carries both the task state and the immutable `PhraseSchedulingSnapshot` with its separate runtime `phraseSchedulingRevision`. The two revisions have independent semantics: task-only transitions change TaskManager `revision`, scheduling-projection changes increment `phraseSchedulingRevision` once per atomic publication, and a publication changing both updates both independently. TrainingController owns training navigation/lifecycle; PersistenceCoordinator owns asynchronous durable-write FIFO/retries. None retains a duplicate authoritative task/training state.
 - TaskEditor drafts remain local and confirmed/published runtime changes go through application contracts.
 - Conflicting business changes use the one TrainingCommandQueue; durable writes use the one PersistenceCoordinator; no second queue is introduced.
 - Every persisted shared business-state transition publishes its complete candidate to AppContext before enqueueing an immutable payload.
