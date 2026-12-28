@@ -661,7 +661,7 @@ This section is normative and supersedes earlier target wording that retained th
 AppContext includes an immutable `PhraseSchedulingSnapshot` for all phrases. Each entry contains exactly the scheduling inputs/state:
 - `uid`, `topic`;
 - `dfcltF`, `dfcltR`;
-- `mssF`, `mssR) (nullable);
+- `mssF`, `mssR` (nullable);
 - `tsf`, `tsr`;
 - `intf`, `intr`.
 
@@ -671,7 +671,7 @@ Task composition, scheduling, Matched and manual Difficulty operations read sche
 
 ### 13.2 Separate revisions
 
-The existing TaskManager `revision` retains its task-state meaning. The scheduling projection has a separate `phraseSchedulingRevision). A scheduling-state change increments the latter without pretending that task definition/identity changed. A Matched transition that changes both scheduling state and cursor/task snapshot updates both respective revisions atomically.
+The existing TaskManager `revision` retains its task-state meaning. The scheduling projection has a separate `phraseSchedulingRevision`. A scheduling-state change increments the latter without pretending that task definition/identity changed. A Matched transition that changes both scheduling state and cursor/task snapshot updates both respective revisions atomically.
 
 TaskEditor previews record the `phraseSchedulingRevision` on which their candidate projection was built. Apply must not publish a projection calculated from a stale scheduling revision; it recalculates against the latest AppContext snapshot before publication. UI treatment of a preview recalculated by Apply remains an implementation/UI detail.
 
@@ -687,21 +687,21 @@ Matched calculates the new scheduling state from the latest AppContext phrase re
 
 The Matched SQLite transaction commits the current phrase scheduling fields, exactly one immutable `mssHistory` row, and the corresponding task cursor/state effects atomically. The transaction does not update legacy statistics, the removed `result` table, or `ErrorItems`. It introduces no receipt table, `operationId`, or new ASR deduplication.
 
-Manual Difficulty updates only `dfcltF` or `dfcltR` for the specified phrase. It does not change MSS, timestamps, intervals, or `mssHistory). As with other Stage 04 business-state changes, the new value is first published to AppContext, then an immutable payload is enqueued.
+Manual Difficulty updates only `dfcltF` or `dfcltR` for the specified phrase. It does not change MSS, timestamps, intervals, or `mssHistory`. As with other Stage 04 business-state changes, the new value is first published to AppContext, then an immutable payload is enqueued.
 
 ### 13.5 Target phrase schema and migration
 
 The target `phrases` table retains:
 - `uid`, `topic`, `q`, `a`, `variants`;
 - `dfcltF`, `dfcltR`;
-- nullable `mssF`, `mssR);
-- `tsf`, `tsr`, `intf`, `intr).
+- nullable `mssF`, `mssR`;
+- `tsf`, `tsr`, `intf`, `intr`.
 
 The following ten legacy statistics columns are removed physically: `cntf`, `cntr`, `df`, `dr`, `dwf`, `dwr`, `correctf`, `correctr`, `streakf`, `streakr`.
 
-MSS may be fractional; the target SQLite columns `mssF` and `mssR` use REAL affinity and preserve `NULL). No old statistics are backfilled into current MSS/history. The old `result` table remains deleted; `mssHistory) is the only history for completed answers.
+MSS may be fractional; the target SQLite columns `mssF` and `mssR` use REAL affinity and preserve `NULL`. No old statistics are backfilled into current MSS/history. The old `result` table remains deleted; `mssHistory` is the only history for completed answers.
 
-The current migration chain at the Stage 05.3.1 baseline is at schema version 2. A new versioned v2→v3 migration must rebuild `phrases) transactionally, copy all retained content and scheduling fields exactly, preserve every UID and all rows, preserve nullable/fractional MSS, and omit the ten legacy fields. Existing migrations must not be rewritten. `mssHistory) is retained and is not recreated by this migration.
+The current migration chain at the Stage 05.3.1 baseline is at schema version 2. A new versioned v2→v3 migration must rebuild `phrases` transactionally, copy all retained content and scheduling fields exactly, preserve every UID and all rows, preserve nullable/fractional MSS, and omit the ten legacy fields. Existing migrations must not be rewritten. `mssHistory` is retained and is not recreated by this migration.
 
 Cloud Sync remains deferred until the local MSS refactor is complete; both directions of the existing UI sync entry points must be disabled during the incompatible local migration period. The local database and training remain usable.
 
