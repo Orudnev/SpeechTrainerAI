@@ -6,6 +6,8 @@
 
 This contract defines target responsibilities, state ownership, operation boundaries, and persistence/publication guarantees for task and training state. It must be read consistently with [`ArchitectureDecisionRecord.md`](ArchitectureDecisionRecord.md), which is authoritative for accepted architecture and behavior. Stage 04 of the SpeechTrainerAI project documentation records the accepted AppContext-first/asynchronous-persistence model and is incorporated into ADR §12.
 
+**Temporary refactoring-completion scope:** The approved interim delivery policy is recorded in [`RefactoringCompletionStrategy.md`](RefactoringCompletionStrategy.md). It governs the remaining work of the current refactoring: on any SQLite persistence failure, log the failure, show a critical user-visible error, and enter fatal shutdown; do not expand the current scope with additional retry/recovery hardening or research into hypothetical failures. The linked directive is temporary and does not replace the ADR's long-term target architecture.
+
 The factual implementation status, actual call chains, legacy mechanisms, and gaps are recorded in [`Stage5.6LegacyTaskStateCleanupAudit.md`](Stage5.6LegacyTaskStateCleanupAudit.md) and other stage-specific audit documents. Those documents are point-in-time implementation snapshots, not normative architecture. They must not be used to restore an earlier persistence-before-publication rule.
 
 This contract preserves the existing persisted task/settings representation unless a separately reviewed decision changes it. It does not authorize source changes or imply that a target requirement is already implemented.
