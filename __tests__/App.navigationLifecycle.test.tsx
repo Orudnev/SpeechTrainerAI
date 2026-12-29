@@ -1,10 +1,17 @@
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {afterEach, beforeEach, describe, expect, it, jest} from '@jest/globals';
-import {Alert} from 'react-native';
+import {Alert, BackHandler} from 'react-native';
 import {createTrainingCommandRuntime} from '../src/application/TrainingCommandQueue';
 import {saveAppSettingsToDb} from '../src/db/settings';
 import App from '../App';
+import type {TaskSnapshotRepository} from '../src/application/TaskSnapshotRepository';
+import {writeTaskTrainingPersistencePayload} from '../src/db/taskTrainingPersistenceWriter';
+
+let mockRepository: TaskSnapshotRepository;
+jest.mock('../src/db/taskTrainingPersistenceWriter', () => ({
+  writeTaskTrainingPersistencePayload: jest.fn(),
+}));
 
 const createRuntime = () => createTrainingCommandRuntime(async () => ({}), () => true);
 let mockRuntime: ReturnType<typeof createRuntime>;
@@ -44,6 +51,7 @@ jest.mock('../src/speech/asr/AsrService', () => ({
 jest.mock('../src/speech/tts/TtsService', () => ({TtsService: {waitReady: () => mockWaitReady()}}));
 jest.mock('../src/db/speechDb', () => ({loadAllPhrases: () => mockRows()}));
 jest.mock('../src/db/settings', () => ({
+  assertActiveTaskTrainingCommandContext: jest.fn(),
   getTaskTrainingFatalState: () => mockRuntime.getFatalState(),
   subscribeTaskTrainingFatalState: (listener: () => void) => mockRuntime.subscribeFatalState(listener),
   enterTaskTrainingFatalState: (reason: unknown) => mockRuntime.enterFatalState(reason),
@@ -58,6 +66,9 @@ jest.mock('../src/db/settings', () => ({
   })),
 }));
 jest.mock('../src/application/TaskManager', () => ({TaskManager: class {
+  constructor(_app: unknown, repository: TaskSnapshotRepository) {
+    mockRepository = repository;
+  }
   load = (...args: unknown[]) => mockLoadTaskSnapshot(...args);
   getSnapshot = () => ({reverseMode: true});
 }}));
@@ -138,14 +149,39 @@ describe('App navigation lifecycle', () => {
     act(() => tree.unmount());
   });
 
+  it('replaces training with the critical screen after a runtime persistence failure', async () => {
+    const exit = jest.spyOn(BackHandler, 'exitApp').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const write = jest.mocked(writeTaskTrainingPersistencePayload);
+    const pending = deferred<Awaited<ReturnType<typeof write>>>();
+    write.mockReturnValueOnce(pending.promise);
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => { tree = renderer.create(<App />); });
+    expect(tree.root.findByProps({testID: 'active-route'}).props.children).toBe('main');
+    await act(async () => {
+      const receipt = await mockRuntime.run('difficulty', context =>
+        mockRepository.enqueueDifficultyUpdate('a', 'forward', 1, context));
+      pending.resolve({status: 'not-committed', reason: 'SQLITE_FULL'});
+      await expect(receipt.completion).rejects.toMatchObject({state: {attempts: 1}});
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(mockRuntime.getFatalState()?.reason).toMatchObject({kind: 'not-committed'});
+    expect(tree.root.findAllByProps({testID: 'active-route'})).toHaveLength(0);
+    expect(tree.root.findAllByProps({children: 'Critical application error'}).length).toBeGreaterThan(0);
+    tree.root.findByProps({children: 'Close application'}).props.onPress();
+    expect(exit).toHaveBeenCalledTimes(1);
+    act(() => tree.unmount());
+  });
+
   it('keeps the runtime fatal screen for a fatal SQLite save failure', async () => {
     const {tree, leave} = await openChangedSettings();
     const error = Object.assign(new Error('SQLite callback timeout'), {requiresFatalShutdown: true});
-    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     jest.mocked(saveAppSettingsToDb).mockImplementationOnce(() =>
       mockRuntime.run('save-app-settings', () => { throw error; }));
     await act(async () => { leave(); });
     expect(mockRuntime.getFatalState()?.reason).toBe(error);
+    expect(warn).not.toHaveBeenCalledWith('Failed to save app settings', error);
     expect(mockReadConfig).not.toHaveBeenCalled();
     expect(Alert.alert).not.toHaveBeenCalled();
     expect(tree.root.findAllByProps({children: 'Critical application error'}).length).toBeGreaterThan(0);

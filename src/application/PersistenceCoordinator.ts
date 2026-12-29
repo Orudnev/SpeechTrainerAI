@@ -1,7 +1,4 @@
-/**
- * Persistence attempts are classified by the storage adapter.
- * Only a positively confirmed non-commit is safe to retry.
- */
+/** Storage classifies each write. The temporary completion policy allows one attempt. */
 export type PersistenceAttemptOutcome =
   | Readonly<{status: 'committed'}>
   | Readonly<{status: 'not-committed'; reason: unknown}>
@@ -15,7 +12,7 @@ export type DeepReadonly<T> = T extends (...args: never[]) => unknown
       ? {readonly [K in keyof T]: DeepReadonly<T[K]>}
       : T;
 
-export type PersistenceFatalKind = 'unknown-outcome' | 'retry-exhausted';
+export type PersistenceFatalKind = 'unknown-outcome' | 'not-committed';
 
 export type PersistenceFatalState = Readonly<{
   kind: PersistenceFatalKind;
@@ -27,10 +24,6 @@ export type PersistenceFatalState = Readonly<{
 
 export type PersistenceCoordinatorOptions<TPayload> = Readonly<{
   write: (payload: DeepReadonly<TPayload>) => Promise<PersistenceAttemptOutcome>;
-  /** Number of retries after the initial attempt. Defaults to 2. */
-  maxRetries?: number;
-  /** Fixed delay between confirmed non-commit retries. Defaults to 250 ms. */
-  retryDelayMs?: number;
   onFatal?: (state: PersistenceFatalState) => void;
 }>;
 
@@ -53,7 +46,7 @@ export class PersistenceCoordinatorFatalError extends Error {
   constructor(state: PersistenceFatalState) {
     super(state.kind === 'unknown-outcome'
       ? 'Persistence outcome is unknown for queue entry ' + state.sequence
-      : 'Persistence retries exhausted for queue entry ' + state.sequence);
+      : 'Persistence was not committed for queue entry ' + state.sequence);
     this.name = 'PersistenceCoordinatorFatalError';
     this.state = state;
   }
@@ -66,25 +59,13 @@ export class PersistenceCoordinatorFatalError extends Error {
 export class PersistenceCoordinator<TPayload> {
   private readonly queue: QueueEntry<TPayload>[] = [];
   private readonly write: PersistenceCoordinatorOptions<TPayload>['write'];
-  private readonly maxRetries: number;
-  private readonly retryDelayMs: number;
   private readonly onFatal?: PersistenceCoordinatorOptions<TPayload>['onFatal'];
   private nextSequence = 1;
   private processing = false;
   private fatalState: PersistenceFatalState | null = null;
 
   constructor(options: PersistenceCoordinatorOptions<TPayload>) {
-    const maxRetries = options.maxRetries ?? 2;
-    const retryDelayMs = options.retryDelayMs ?? 250;
-    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
-      throw new RangeError('maxRetries must be a non-negative integer');
-    }
-    if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
-      throw new RangeError('retryDelayMs must be a finite non-negative number');
-    }
     this.write = options.write;
-    this.maxRetries = maxRetries;
-    this.retryDelayMs = retryDelayMs;
     this.onFatal = options.onFatal;
   }
 
@@ -143,61 +124,39 @@ export class PersistenceCoordinator<TPayload> {
   }
 
   private async persistEntry(entry: QueueEntry<TPayload>): Promise<boolean> {
-    const maxAttempts = this.maxRetries + 1;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      let outcome: PersistenceAttemptOutcome;
-      try {
-        outcome = await this.write(entry.payload);
-      } catch (error) {
-        this.enterFatal(entry, 'unknown-outcome', attempt, error);
-        return false;
+    try {
+      const outcome = await this.write(entry.payload);
+      if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) {
+        throw new Error('Invalid persistence outcome');
       }
-
-      if (!outcome || typeof outcome !== 'object' || !('status' in outcome)) {
-        this.enterFatal(entry, 'unknown-outcome', attempt,
-          new Error('Persistence adapter returned an invalid outcome'));
-        return false;
+      switch (outcome.status) {
+        case 'committed':
+          return true;
+        case 'not-committed':
+          this.enterFatal(entry, 'not-committed', outcome.reason);
+          break;
+        case 'unknown':
+          this.enterFatal(entry, 'unknown-outcome', outcome.error);
+          break;
+        default:
+          throw new Error('Unsupported persistence outcome');
       }
-      const status = (outcome as {status?: unknown}).status;
-      if (status === 'committed') return true;
-      if (status === 'unknown') {
-        this.enterFatal(entry, 'unknown-outcome', attempt, (outcome as {error?: unknown}).error);
-        return false;
-      }
-      if (status !== 'not-committed') {
-        this.enterFatal(entry, 'unknown-outcome', attempt,
-          new Error('Unsupported persistence outcome: ' + String(status)));
-        return false;
-      }
-
-      if (attempt === maxAttempts) {
-        this.enterFatal(entry, 'retry-exhausted', attempt, (outcome as {reason?: unknown}).reason);
-        return false;
-      }
-      await this.waitBeforeRetry();
+    } catch (error) {
+      this.enterFatal(entry, 'unknown-outcome', error);
     }
     return false;
-  }
-
-  private async waitBeforeRetry(): Promise<void> {
-    if (this.retryDelayMs === 0) {
-      await Promise.resolve();
-      return;
-    }
-    await new Promise<void>(resolve => setTimeout(resolve, this.retryDelayMs));
   }
 
   private enterFatal(
     activeEntry: QueueEntry<TPayload>,
     kind: PersistenceFatalKind,
-    attempts: number,
     error: unknown,
   ): void {
     if (this.fatalState) return;
     const state: PersistenceFatalState = Object.freeze({
       kind,
       sequence: activeEntry.sequence,
-      attempts,
+      attempts: 1,
       error,
       occurredAt: Date.now(),
     });
@@ -206,11 +165,41 @@ export class PersistenceCoordinator<TPayload> {
     activeEntry.reject(fatalError);
     for (const queued of this.queue.splice(0)) queued.reject(fatalError);
     try {
+      console.error('SQLite persistence failure', {
+        sequence: state.sequence,
+        kind,
+        attempts: state.attempts,
+        timestamp: state.occurredAt,
+        error: safeFailureReason(error),
+      });
+    } catch {
+      // Logging must never suppress runtime notification.
+    }
+    try {
       this.onFatal?.(state);
     } catch {
       // An observer must not prevent the coordinator from remaining fail-closed.
     }
   }
+}
+
+// Driver messages can contain SQL, settings or phrase text. Keep the raw cause
+// in fatal state only and log known diagnostics without arbitrary object fields.
+function safeFailureReason(error: unknown) {
+  const reason = error instanceof Error ? error.message : error;
+  if (typeof reason === 'string' && [
+    'Invalid persistence outcome', 'Unsupported persistence outcome', 'rollback',
+    'database is locked', 'database or disk is full', 'disk I/O error',
+    'SQLITE_BUSY', 'SQLITE_FULL', 'SQLITE_IOERR', 'SQLITE_LOCKED',
+    'SQLITE_READONLY', 'SQLITE_CORRUPT',
+  ].includes(reason)) return reason;
+  if (error && typeof error === 'object') {
+    const {kind, code} = error as {kind?: unknown; code?: unknown};
+    if (typeof kind === 'string' && ['commit-outcome-unknown', 'rollback-outcome-unknown',
+      'unclassified-outcome', 'callback-timeout'].includes(kind)) return kind;
+    if (typeof code === 'number' && Number.isInteger(code)) return {code};
+  }
+  return error instanceof Error ? 'Error (message redacted)' : typeof error;
 }
 
 function ownDataValue(source: object, key: string | number): unknown {

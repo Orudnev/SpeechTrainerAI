@@ -151,8 +151,8 @@ export default function App() {
         try {
           await saveAppSettingsToDb(nextPage === 'task' ? clearTrainingCommands : undefined);
         } catch (error) {
-          console.warn('Failed to save app settings', error);
           if (isReady()) {
+            console.warn('Failed to save app settings', error);
             Alert.alert(
               'Settings not saved',
               'You’re still on Settings. Select the destination again to retry saving.',

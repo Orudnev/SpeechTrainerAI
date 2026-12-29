@@ -62,8 +62,6 @@ describe('startup when SQLite schema migration fails', () => {
     const writePersistence = jest.fn(async () => ({status: 'committed'} as const));
     const persistence = new PersistenceCoordinator({
       write: writePersistence,
-      maxRetries: 0,
-      retryDelayMs: 0,
     });
     const repository = new TaskSnapshotRepository(persistence);
     const manager = new TaskManager(appContext, repository);

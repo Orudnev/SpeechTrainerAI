@@ -65,7 +65,6 @@ function setup(
     new PersistenceCoordinator<TaskTrainingPersistencePayload>({
       write,
       onFatal: enterTaskTrainingFatalState,
-      retryDelayMs: 0,
     });
   const repository = new TaskSnapshotRepository(persistence);
   const manager = new TaskManager(app, repository);
@@ -238,31 +237,33 @@ it('publishes imported legacy tasks before enqueue and preserves missing fields 
   ]);
 });
 
-it('exhausts retries without replaying Apply, rolling back, or starting reconciliation', async () => {
+it('fails immediately without replaying Apply, rolling back, or starting reconciliation', async () => {
   const attempts: TaskTrainingPersistencePayload[] = [];
   const state = setup(async payload => {
     attempts.push(payload);
     return {status: 'not-committed', reason: 'rollback'};
   });
-  expect((await state.apply.execute(projection)).status).toBe('applied');
+  // The failure reaches the runtime before the active command releases its slot.
+  await expect(state.apply.execute(projection)).resolves.toMatchObject({
+    status: 'failed', error: {kind: 'not-committed', attempts: 1},
+  });
   const receipt = state.enqueue.mock.results[0];
   if (receipt.type !== 'return') {
     throw new Error('Expected a receipt');
   }
   await expect(receipt.value.completion).rejects.toMatchObject({
-    state: {kind: 'retry-exhausted'},
+    state: {kind: 'not-committed'},
   });
-  expect(attempts).toHaveLength(3);
-  expect(attempts.every(payload => payload === attempts[0])).toBe(true);
-  expect(state.after).toHaveBeenCalledTimes(1);
+  expect(attempts).toHaveLength(1);
+  expect(state.after).not.toHaveBeenCalled();
   expect(state.observed).toHaveLength(1);
   expect(state.app.getTaskSnapshot()).toBe(state.observed[0]);
   expect(getTaskTrainingFatalState()?.reason).toMatchObject({
-    kind: 'retry-exhausted',
-    attempts: 3,
+    kind: 'not-committed',
+    attempts: 1,
   });
   expect(getTaskTrainingReconciliationDiagnostics()).toEqual([]);
   await expect(state.direction.execute(true)).rejects.toMatchObject({
-    kind: 'retry-exhausted',
+    kind: 'not-committed',
   });
 });

@@ -78,7 +78,7 @@ async function begin() {
   take('BEGIN', 'SELECT 1').finish([ok(), ok()]);
 }
 
-function matched() {
+function matched(onFatal = enterTaskTrainingFatalState) {
   const app = new AppContextStore();
   const task = {name: 'Practice', itemUids: [item.uid, 'phrase-b'], selectedTopics: ['topic'],
     plannedDayItemCount: 2, indf: 0, indr: 0};
@@ -92,8 +92,7 @@ function matched() {
   const persistence =
     new PersistenceCoordinator<TaskTrainingPersistencePayload>({
       write,
-      retryDelayMs: 0,
-      onFatal: enterTaskTrainingFatalState,
+      onFatal,
     });
   const enqueue = jest.spyOn(persistence, 'enqueue');
   const manager = new TaskManager(app, new TaskSnapshotRepository(persistence));
@@ -167,10 +166,12 @@ describe('persistMatchedOperationTransaction', () => {
   });
 
   it.each(effects)(
-    'retries the identical payload after rollback at %s without repeating publication',
+    'stops immediately after rollback at %s without repeating publication',
     async failAt => {
       const db = await openSpeechDb();
-      const {app, published, saving, write, enqueue, completion} = matched();
+      // Keep the shared runtime available for the other rollback cases.
+      const onFatal = jest.fn();
+      const {app, published, saving, write, enqueue, completion} = matched(onFatal);
       await expect(saving).resolves.toMatchObject({status: 'committed'});
       const snapshot = app.getTaskSnapshot();
       expect(snapshot?.phraseUid).toBe('phrase-b');
@@ -183,18 +184,15 @@ describe('persistMatchedOperationTransaction', () => {
         }
         batch.finish([ok({rowsAffected: 1, insertId: 73})]);
       }
-      const rollback = take('ROLLBACK');
-      started = new Promise(resolve => {
-        signalStart = resolve;
+      take('ROLLBACK').finish([ok()]);
+      await expect(completion()).rejects.toMatchObject({
+        state: {kind: 'not-committed', attempts: 1},
       });
-      rollback.finish([ok()]);
-      await begin();
-      finishEffects();
-      take('COMMIT').finish([ok()]);
-      await completion();
-      expect(db.transaction).toHaveBeenCalledTimes(2);
+      expect(onFatal).toHaveBeenCalledTimes(1);
+      expect(db.transaction).toHaveBeenCalledTimes(1);
       expect(enqueue).toHaveBeenCalledTimes(1);
-      expect(write.mock.calls[0][0]).toBe(write.mock.calls[1][0]);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(batches).toHaveLength(0);
       expect(app.getTaskSnapshot()).toBe(snapshot);
       expect(published).toHaveBeenCalledTimes(1);
     },
