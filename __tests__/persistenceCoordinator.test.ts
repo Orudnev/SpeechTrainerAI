@@ -1,4 +1,4 @@
-import {describe, expect, it, jest} from '@jest/globals';
+import {afterEach, describe, expect, it, jest} from '@jest/globals';
 import {
   PersistenceCoordinator,
   PersistenceCoordinatorFatalError,
@@ -114,8 +114,6 @@ describe('PersistenceCoordinator', () => {
         if (payload.value === 1) return firstWrite.promise;
         return committed;
       }),
-      maxRetries: 0,
-      retryDelayMs: 0,
     });
 
     const first = coordinator.enqueue({value: 1});
@@ -131,20 +129,14 @@ describe('PersistenceCoordinator', () => {
     expect(coordinator.getPendingCount()).toBe(0);
   });
 
-  it('retries the same detached immutable payload only after a confirmed non-commit', async () => {
+  it('writes a detached immutable payload', async () => {
     const original = {task: {name: 'A'}, cursors: [1, 2]};
     const attempts: Array<DeepReadonly<typeof original>> = [];
-    let count = 0;
     const coordinator = new PersistenceCoordinator<typeof original>({
       write: async payload => {
         attempts.push(payload);
-        count += 1;
-        return count === 1
-          ? {status: 'not-committed', reason: new Error('transaction rolled back')}
-          : committed;
+        return committed;
       },
-      maxRetries: 2,
-      retryDelayMs: 0,
     });
 
     const receipt = coordinator.enqueue(original);
@@ -152,8 +144,7 @@ describe('PersistenceCoordinator', () => {
     original.cursors.push(3);
     await receipt.completion;
 
-    expect(attempts).toHaveLength(2);
-    expect(attempts[0]).toBe(attempts[1]);
+    expect(attempts).toHaveLength(1);
     expect(attempts[0]).toEqual({task: {name: 'A'}, cursors: [1, 2]});
     expect(Object.isFrozen(attempts[0])).toBe(true);
     expect(Object.isFrozen(attempts[0].task)).toBe(true);
@@ -161,60 +152,57 @@ describe('PersistenceCoordinator', () => {
     expect(coordinator.getFatalState()).toBeNull();
   });
 
-  it('does not retry an unknown transaction outcome and rejects later queued writes', async () => {
-    const writer = jest.fn(async (): Promise<PersistenceAttemptOutcome> => ({
-      status: 'unknown', error: new Error('commit result unknown'),
-    }));
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  it.each([
+    {label: 'confirmed rollback', outcome: {status: 'not-committed', reason: 'SQLITE_FULL'}},
+    {label: 'unknown', outcome: {status: 'unknown', error: new Error('database is locked')}},
+    {label: 'rejection', outcome: new Error('disk I/O error')},
+    {label: 'null', outcome: null},
+    {label: 'missing status', outcome: {}},
+    {label: 'unsupported', outcome: {status: 'unexpected'}},
+  ])('fails once and rejects active, pending and future writes on $label', async ({outcome}) => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const pending = deferred<PersistenceAttemptOutcome>();
+    const write = jest.fn(() => pending.promise);
     const onFatal = jest.fn();
-    const coordinator = new PersistenceCoordinator<{value: number}>({
-      write: writer,
-      maxRetries: 3,
-      retryDelayMs: 0,
-      onFatal,
-    });
+    const coordinator = new PersistenceCoordinator<number>({write, onFatal});
+    const receipts = [1, 2, 3].map(value => coordinator.enqueue(value));
+    if (outcome instanceof Error) pending.reject(outcome);
+    else pending.resolve(outcome as PersistenceAttemptOutcome);
 
-    const first = coordinator.enqueue({value: 1});
-    const second = coordinator.enqueue({value: 2});
-    await expect(first.completion).rejects.toBeInstanceOf(PersistenceCoordinatorFatalError);
-    await expect(second.completion).rejects.toBeInstanceOf(PersistenceCoordinatorFatalError);
-
-    expect(writer).toHaveBeenCalledTimes(1);
+    for (const receipt of receipts) {
+      await expect(receipt.completion).rejects.toBeInstanceOf(PersistenceCoordinatorFatalError);
+    }
+    const kind = outcome && 'reason' in outcome ? 'not-committed' : 'unknown-outcome';
+    const state = coordinator.getFatalState();
+    expect(state).toMatchObject({kind, sequence: 1, attempts: 1});
     expect(onFatal).toHaveBeenCalledTimes(1);
-    expect(coordinator.getFatalState()).toMatchObject({kind: 'unknown-outcome', sequence: 1, attempts: 1});
-    expect(() => coordinator.enqueue({value: 3})).toThrow(PersistenceCoordinatorFatalError);
+    expect(onFatal).toHaveBeenCalledWith(state);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith('SQLite persistence failure', {
+      sequence: 1, kind, attempts: 1, timestamp: state?.occurredAt,
+      error: state?.error instanceof Error ? state.error.message : state?.error,
+    });
+    expect(() => coordinator.enqueue(4)).toThrow(PersistenceCoordinatorFatalError);
+    expect(coordinator.getPendingCount()).toBe(0);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(1);
   });
 
-  it('enters fatal state after the configured number of confirmed non-commit attempts', async () => {
-    const writer = jest.fn(async (): Promise<PersistenceAttemptOutcome> => ({
-      status: 'not-committed', reason: new Error('confirmed rollback'),
-    }));
-    const coordinator = new PersistenceCoordinator<{value: number}>({
-      write: writer,
-      maxRetries: 2,
-      retryDelayMs: 0,
-    });
-
-    const receipt = coordinator.enqueue({value: 7});
-    await expect(receipt.completion).rejects.toMatchObject({
-      name: 'PersistenceCoordinatorFatalError',
-      state: {kind: 'retry-exhausted', sequence: 1, attempts: 3},
-    });
-    expect(writer).toHaveBeenCalledTimes(3);
-  });
-
-  it('treats a rejected storage promise as an unknown outcome rather than retrying', async () => {
-    const writer = jest.fn(async (): Promise<PersistenceAttemptOutcome> => {
-      throw new Error('bridge rejected after dispatch');
-    });
-    const coordinator = new PersistenceCoordinator<{value: number}>({
-      write: writer,
-      maxRetries: 5,
-      retryDelayMs: 0,
-    });
-
-    await expect(coordinator.enqueue({value: 1}).completion)
-      .rejects.toMatchObject({state: {kind: 'unknown-outcome', attempts: 1}});
-    expect(writer).toHaveBeenCalledTimes(1);
+  it('notifies the runtime even when write and logging both throw synchronously', async () => {
+    const cause = new Error('private text');
+    const write = jest.fn(() => { throw cause; });
+    const log = jest.spyOn(console, 'error').mockImplementation(() => { throw new Error('logger'); });
+    const onFatal = jest.fn();
+    const coordinator = new PersistenceCoordinator<string>({write, onFatal});
+    const receipt = coordinator.enqueue('private payload');
+    expect(onFatal).toHaveBeenCalledTimes(1);
+    expect(coordinator.getFatalState()?.error).toBe(cause);
+    await expect(receipt.completion).rejects.toMatchObject({state: {attempts: 1}});
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private');
   });
 
   it('rejects non-JSON-like payloads before accepting them', () => {

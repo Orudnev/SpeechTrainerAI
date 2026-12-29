@@ -1,3 +1,4 @@
+import {schedulingSnapshot, type PhraseSchedulingSnapshot, type PhraseSchedulingState} from '../tasks/PhraseSchedulingPolicy';
 import type {LearnTask} from '../helpers/getNextItemUid';
 
 export type ReadonlyLearnTask = Readonly<Omit<LearnTask, 'selectedTopics' | 'itemUids'> & {
@@ -6,6 +7,8 @@ export type ReadonlyLearnTask = Readonly<Omit<LearnTask, 'selectedTopics' | 'ite
 }>;
 
 export type SharedTaskSnapshot = Readonly<{
+  phraseScheduling: PhraseSchedulingSnapshot;
+  phraseSchedulingRevision: number;
   revision: number;
   commandGeneration: number;
   reverseMode: boolean;
@@ -14,7 +17,7 @@ export type SharedTaskSnapshot = Readonly<{
   phraseUid: string | null;
 }>;
 
-function isolate(tasks: readonly LearnTask[]): LearnTask[] {
+function isolate(tasks: readonly ReadonlyLearnTask[]): LearnTask[] {
   return tasks.map(task => ({...task, selectedTopics: [...task.selectedTopics], itemUids: [...task.itemUids]}));
 }
 
@@ -57,10 +60,20 @@ export class AppContextStore {
     return this.publishTaskSnapshot({...current, taskList, reverseMode, phraseUid});
   }
 
-  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode'> & {
-    taskList: readonly LearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
+  publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode' | 'phraseScheduling' | 'phraseSchedulingRevision'> & {
+    phraseScheduling?: PhraseSchedulingSnapshot;
+    taskList: readonly ReadonlyLearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
   }): SharedTaskSnapshot {
+    const prior = this.snapshot?.phraseScheduling ?? schedulingSnapshot([]);
+    const incoming = input.phraseScheduling ?? prior;
+    const changed = incoming !== prior && (Object.keys(incoming).length !== Object.keys(prior).length ||
+      Object.keys(incoming).some(uid => {
+        const row = incoming[uid];
+        return row !== prior[uid] && (!prior[uid] || (Object.keys(row) as (keyof PhraseSchedulingState)[]).some(key => row[key] !== prior[uid][key]));
+      }));
     const next = Object.freeze({
+      phraseScheduling: changed ? schedulingSnapshot(Object.values(incoming), prior) : prior,
+      phraseSchedulingRevision: (this.snapshot?.phraseSchedulingRevision ?? 0) + Number(changed),
       revision: input.revision,
       commandGeneration: input.commandGeneration,
       reverseMode: input.reverseMode ?? this.snapshot?.reverseMode ?? false,
@@ -70,11 +83,20 @@ export class AppContextStore {
       selectedTaskName: input.selectedTaskName,
       phraseUid: input.phraseUid !== undefined ? input.phraseUid : this.snapshot?.phraseUid ?? null,
     });
-    return this.publishPreparedSnapshot(next);
+    return this.publish(next);
   }
 
   /** Only for deeply frozen snapshots. Assignment completes publication before notifications. */
   publishPreparedSnapshot(preparedSnapshot: SharedTaskSnapshot): SharedTaskSnapshot {
+    const current = this.snapshot;
+    if (current && (preparedSnapshot.phraseScheduling !== current.phraseScheduling ||
+        preparedSnapshot.phraseSchedulingRevision !== current.phraseSchedulingRevision)) {
+      throw new Error('Prepared task cannot replace scheduling state');
+    }
+    return this.publish(preparedSnapshot);
+  }
+
+  private publish(preparedSnapshot:SharedTaskSnapshot):SharedTaskSnapshot {
     this.snapshot = preparedSnapshot;
     const listeners = this.listeners;
     for (let index = 0; index < listeners.length; index++) {

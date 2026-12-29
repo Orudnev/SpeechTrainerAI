@@ -5,6 +5,7 @@ import type {ApplyTaskUseCase} from './ApplyTaskUseCase';
 import type {TrainingController} from './TrainingController';
 import type {MatchedOperationUseCase} from './MatchedOperationUseCase';
 import type {SetTrainingDirectionUseCase} from './SetTrainingDirectionUseCase';
+import type {SetPhraseDifficultyUseCase} from './SetPhraseDifficultyUseCase';
 
 export type TPages = 'main' | 'score' | 'task' | 'settings';
 export type AppContextType = {
@@ -16,6 +17,7 @@ export type AppContextType = {
   trainingController: TrainingController;
   matchedOperation: MatchedOperationUseCase;
   setTrainingDirection: SetTrainingDirectionUseCase;
+  setPhraseDifficulty: SetPhraseDifficultyUseCase;
   startupStatus: import('./useStartup').StartupState['status'];
   isStartupReady: () => boolean;
 };

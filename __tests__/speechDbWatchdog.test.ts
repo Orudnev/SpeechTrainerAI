@@ -120,7 +120,7 @@ test.each([ok, failure])('timeout ignores late SQL $type and blocks retained han
   const listener = jest.fn();
   settings.subscribeTaskTrainingFatalState(listener);
   const active = settings.runTaskTrainingCommand('write', async () => {
-    await db.executeSql('UPDATE phrases SET cntf=1');
+    await db.executeSql('UPDATE phrases SET tsf=1');
     published();
   }).catch(error => error);
   await tick();
@@ -174,36 +174,47 @@ test('SQL timeout cancels active recovery and a late SELECT cannot publish or re
   await open();
   const published = jest.fn();
   settings.registerTaskRecoveryPublisher(published);
-  let started!: () => void;
-  const reading = new Promise<void>(resolve => { started = resolve; });
-  bridge.backgroundExecuteSqlBatch.mockImplementation(({executes}, finish) => {
-    if (executes[1].sql.includes('CREATE TABLE')) finish([ok, ok]);
-    else started();
+  const nextBatch = () => new Promise<void>(resolve => {
+    bridge.backgroundExecuteSqlBatch.mockImplementationOnce(() => resolve());
   });
+  const migration = nextBatch();
   await settings.runTaskTrainingCommand('unknown', () => ({status: 'unknown', error: new Error()}));
   const waiting = jest.fn();
   const queued = settings.runTaskTrainingCommand('blocked', waiting).catch(error => error);
-  await reading;
+  await migration;
   const calls = bridge.backgroundExecuteSqlBatch.mock.calls;
-  expect(calls).toHaveLength(4);
-  expect(calls[3][0].executes[1].sql).toContain('SELECT rowid, settings');
+  // The driver prefixes standalone executeSql batches with SELECT 1.
+  expect(calls[0][0].executes.map(s => s.sql)).toEqual(['SELECT 1', 'PRAGMA user_version;']);
+  const reading = nextBatch();
+  calls[0][1]([ok, {type: 'success', result: {rows: [{user_version: 3}]}}]);
+  await reading;
+  expect(calls).toHaveLength(2);
+  expect(calls[1][0].executes.map(s => s.sql)).toEqual([
+    'SELECT 1', 'SELECT rowid, settings FROM appSettings ORDER BY rowid ASC;',
+  ]);
   await jest.advanceTimersByTimeAsync(deadline);
   const error = await queued;
   expect(error).toMatchObject({operation: 'executeSql'});
   expect(settings.getTaskTrainingReconciliationDiagnostics()).toMatchObject([{state: 'cancelled'}]);
-  calls[3][1]([ok, {type: 'success', result: {rows: [{rowid: 1}, {rowid: 2}]}}]);
+  calls[1][1]([ok, {type: 'success', result: {rows: [{rowid: 1}, {rowid: 2}]}}]);
   await tick();
   await expect(settings.retryTaskTrainingReconciliation()).rejects.toBe(error);
   expect(waiting).not.toHaveBeenCalled();
   expect(published).not.toHaveBeenCalled();
-  expect(calls).toHaveLength(4);
+  expect(calls).toHaveLength(2);
 });
 
 test.each(['rollback-outcome-unknown', 'callback-timeout'])('Matched %s shuts down the same runtime', async kind => {
   await open();
   const publish = jest.fn();
   const saving = settings.runTaskTrainingCommand('matched', async () => {
-    await speech.persistMatchedOperationTransaction({uid: 'a', topic: 't', q: 'q', a: 'a'}, {}, {});
+    await speech.persistMatchedOperationTransaction(
+      {uid:'a'},
+      {dfcltF:4,intf:0},
+      {},
+      {answeredAt: 1, direction: 'forward', difficulty: 4, mss: 5,
+        hintedWordCount: 0, totalWordCount: 1, fullPhraseHint: false},
+    );
     publish();
   }).catch(error => error);
   await tick();

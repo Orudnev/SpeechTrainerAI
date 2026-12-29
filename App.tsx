@@ -5,15 +5,25 @@ import { registerDebugApi } from './src/debug/registerDebugApi';
 import {useStartup} from './src/application/useStartup';
 import { BottomNavigation, Button, MD3DarkTheme, PaperProvider, Text } from 'react-native-paper';
 import { Settings } from './src/components/Settings';
-import { clearPendingTrainingCommands, runTaskTrainingCommand, saveAppSettingsToDb } from './src/db/settings';
+import {
+  enterTaskTrainingFatalState,
+  clearPendingTrainingCommands,
+  runTaskTrainingCommand,
+  saveAppSettingsToDb,
+} from './src/db/settings';
 import { Score } from './src/components/Score';
 import { TaskEditor } from './src/components/TaskEditor';
 import {AppContextStore} from './src/application/AppContext';
+import {PersistenceCoordinator} from './src/application/PersistenceCoordinator';
+import {TaskSnapshotRepository} from './src/application/TaskSnapshotRepository';
+import type {TaskTrainingPersistencePayload} from './src/application/TaskTrainingPersistencePayload';
+import {writeTaskTrainingPersistencePayload} from './src/db/taskTrainingPersistenceWriter';
 import {TaskManager} from './src/application/TaskManager';
 import {ApplyTaskUseCase} from './src/application/ApplyTaskUseCase';
 import {TrainingController} from './src/application/TrainingController';
 import {MatchedOperationUseCase} from './src/application/MatchedOperationUseCase';
 import {SetTrainingDirectionUseCase} from './src/application/SetTrainingDirectionUseCase';
+import {SetPhraseDifficultyUseCase} from './src/application/SetPhraseDifficultyUseCase';
 import {AppContext, TPages} from './src/application/AppReactContext';
 
 export {AppContext};
@@ -34,20 +44,44 @@ const APP_ROUTES: AppRoute[] = [
   { key: 'settings', title: 'Settings', focusedIcon: 'cog-outline' },
 ];
 
+const repository = new TaskSnapshotRepository(
+  new PersistenceCoordinator<TaskTrainingPersistencePayload>({
+    write: writeTaskTrainingPersistencePayload,
+    onFatal: enterTaskTrainingFatalState,
+  }),
+);
+
 export default function App() {
   const isDark = useColorScheme() === 'dark';
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   const taskState = useMemo(() => new AppContextStore(), []);
-  const taskManager = useMemo(() => new TaskManager(taskState), [taskState]);
+  const taskManager = useMemo(
+    () => new TaskManager(taskState, repository),
+    [taskState],
+  );
   const trainingController = useMemo(() => new TrainingController(taskManager, taskState,
     {run: runTaskTrainingCommand}),
     [taskManager, taskState]);
-  const setTrainingDirection = useMemo(() => new SetTrainingDirectionUseCase(taskState), [taskState]);
+  const setPhraseDifficulty = useMemo(
+    () => new SetPhraseDifficultyUseCase(taskManager, {run: runTaskTrainingCommand}),
+    [taskManager],
+  );
+  const setTrainingDirection = useMemo(
+    () =>
+      new SetTrainingDirectionUseCase(
+        taskState,
+        {run: runTaskTrainingCommand},
+        repository.enqueueAndMirror.bind(repository),
+      ),
+    [taskState],
+  );
   const applyTask = useMemo(() => new ApplyTaskUseCase(taskManager, taskState, trainingController),
     [taskManager, taskState, trainingController]);
-  const matchedOperation = useMemo(() => new MatchedOperationUseCase(taskManager, trainingController),
-    [taskManager, trainingController, taskState]);
+  const matchedOperation = useMemo(
+    () => new MatchedOperationUseCase(taskManager, trainingController),
+    [taskManager, trainingController],
+  );
   const {state: startup, isReady, run} = useStartup(taskManager, trainingController);
   const [currPage, setCurrPage] = useState<TPages>('main');
   const navigating = useRef(false);
@@ -117,8 +151,8 @@ export default function App() {
         try {
           await saveAppSettingsToDb(nextPage === 'task' ? clearTrainingCommands : undefined);
         } catch (error) {
-          console.warn('Failed to save app settings', error);
           if (isReady()) {
+            console.warn('Failed to save app settings', error);
             Alert.alert(
               'Settings not saved',
               'You’re still on Settings. Select the destination again to retry saving.',
@@ -142,7 +176,7 @@ export default function App() {
 
   return (
     <PaperProvider theme={MD3DarkTheme}>
-      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, startupStatus: startup.status, isStartupReady: isReady }}>
+      <AppContext.Provider value={{ currPage, setCurrPage: handlePageChange, taskState, taskManager, applyTask, trainingController, matchedOperation, setTrainingDirection, setPhraseDifficulty, startupStatus: startup.status, isStartupReady: isReady }}>
         <View
           style={{
             flex: 1,

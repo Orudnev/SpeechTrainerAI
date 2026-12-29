@@ -1,3 +1,5 @@
+import {jest,it,expect,describe,beforeEach,afterEach} from '@jest/globals';
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 jest.mock('../src/db/settings', () => ({
   applyAppSettingsPayload: jest.fn(),
   getAppSettingValue: jest.fn(() => { throw new Error('legacy settings mirror must not be read'); }),
@@ -28,8 +30,6 @@ import {registerDebugApi} from '../src/debug/registerDebugApi';
 
 const phrase = {
   uid: 'phrase-1', topic: 'blue', q: 'question text', a: 'answer text', variants: '',
-  cntf: 1, df: 1, dwf: 1, correctf: 1, streakf: 1, intf: 1,
-  cntr: 1, dr: 1, dwr: 1, correctr: 1, streakr: 1, intr: 1,
 };
 
 async function flushCommandWork(): Promise<void> {
@@ -38,12 +38,12 @@ async function flushCommandWork(): Promise<void> {
 
 function snapshot(reverseMode: boolean, selectedTopics: string[], revision: number): SharedTaskSnapshot {
   return Object.freeze({
-    revision,
+    phraseScheduling:schedulingSnapshot([phrase]), phraseSchedulingRevision:1, revision,
     commandGeneration: revision,
     reverseMode,
     taskList: Object.freeze([Object.freeze({
       name: 'Selected', selectedTopics: Object.freeze(selectedTopics), itemUids: Object.freeze(['phrase-1']),
-      plannedDayItemCount: 1, maxFreshItemCount: 1, indf: 0, indr: 0,
+      plannedDayItemCount: 1, indf: 0, indr: 0,
     })]),
     selectedTaskName: 'Selected',
     phraseUid: 'phrase-1',
@@ -51,15 +51,15 @@ function snapshot(reverseMode: boolean, selectedTopics: string[], revision: numb
 }
 
 describe('debug task-state consumers use the current AppContext snapshot', () => {
-  const db = {executeSql: jest.fn()};
+  const db = {executeSql: jest.fn<() => Promise<unknown[]>>()};
   let store: AppContextStore;
-  let log: jest.SpyInstance;
-  let warn: jest.SpyInstance;
+  let log: jest.SpiedFunction<typeof console.log>;
+  let warn: jest.SpiedFunction<typeof console.warn>;
 
   beforeEach(() => {
     jest.clearAllMocks();
     store = new AppContextStore();
-    (openSpeechDb as jest.Mock).mockResolvedValue(db);
+    jest.mocked(openSpeechDb).mockResolvedValue(db as unknown as Awaited<ReturnType<typeof openSpeechDb>>);
     db.executeSql.mockResolvedValue([{rows: {length: 1, item: () => phrase}}]);
     log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
     warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -127,10 +127,18 @@ describe('debug task-state consumers use the current AppContext snapshot', () =>
   it('skips the topic query when the snapshot has no valid selected task or topic list', async () => {
     store.publishTaskSnapshot({
       taskList: snapshot(false, ['blue'], 1).taskList,
-      selectedTaskName: 'missing', revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'phrase-1',
+      phraseScheduling:{}, selectedTaskName: 'missing', revision: 1, commandGeneration: 1, reverseMode: false, phraseUid: 'phrase-1',
     });
     await expect((globalThis as any).dbg.getSelTopicItems()).resolves.toEqual([]);
     expect(db.executeSql).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('no valid selected task topics'));
   });
+});
+
+it('blocks both Cloud Sync APIs before any transfer',async()=>{
+  const cloud = require('../src/helpers/webApiWrapper');
+  const debug = require('../src/debug/debugCommands');
+  for(const operation of [cloud.SendDatabaseToCloud,cloud.ReceiveAllRowsFromCloud,debug.synchCloudToLocal,debug.synchLocalToCloud]){
+    await expect(operation()).rejects.toThrow('temporarily unavailable');
+  }
 });

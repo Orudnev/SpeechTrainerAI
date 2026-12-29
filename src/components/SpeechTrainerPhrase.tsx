@@ -7,10 +7,13 @@ import {
   Image,
   ImageBackground,
   TouchableOpacity,
+  Alert,
 } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
 
-import { SpeechCompareEngine, SpeechCompareSnapshot } from './SpeechCompare';
+import { SpeechCompareEngine, SpeechCompareSnapshot, normalizeText } from './SpeechCompare';
+import { MssHintTracker } from '../tasks/mssHintTracker';
+import type {DifficultyLevel} from '../tasks/mssAlgorithm';
 import { trainerLog, type TrainerDiag } from '../speech/trainerDiag';
 import { speakAndListen } from '../speech/flow/speechOrchestrator';
 import { TtsCoordinator } from '../speech/tts/TtsCoordinator';
@@ -36,7 +39,7 @@ import {
 import { AnchoredOverlay } from './AnchoredOverlay';
 import { VariantPicker } from './VariantPicker';
 import Toolbar from './Toolbar';
-import { Appbar, FAB, Portal, Modal } from 'react-native-paper';
+import { Appbar, FAB, Portal, Modal, RadioButton } from 'react-native-paper';
 import { AppContext } from '../../App';
 import {
   LearnTask,
@@ -90,6 +93,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   }
   trainerActiveRef.current = trainerPageActive;
   const commandSessionManagerRef = useRef<CommandAsrSessionManager | null>(null);
+  const mssHintTrackerRef = useRef(new MssHintTracker());
   const screenSize = useWindowDimensions();
   const isLandscape = screenSize.width > screenSize.height;
   
@@ -156,6 +160,11 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     setListeningStartedAt(null);
     trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'activateCurrentTaskItem'});
     setPhase('idle');
+    // Startup already restored the saved cursor. A null selection can be a completed answer.
+    if (ctx.taskState.getTaskSnapshot()?.phraseUid === null) {
+      idleWithoutSelectedPhrase();
+      return;
+    }
     const result = await ctx.trainingController.selectCurrentPhrase();
     if (!isCurrentActivation()) return;
     const snapshot = ctx.taskState.getTaskSnapshot();
@@ -221,6 +230,65 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     return reverseMode ? toReverse(rawItem) : rawItem;
   }, [rawItem, reverseMode]);
   const currentQuestion = currentItem?.q ?? '';
+  const updateAnswerDifficulty = async (difficulty: DifficultyLevel) => {
+    if (
+      !ctx ||
+      !canTrain() ||
+      phaseRef.current !== 'listening' ||
+      !rawItem ||
+      manualDifficultyUpdateInFlightRef.current ||
+      handlingMatchRef.current ||
+      difficulty === answerDifficulty
+    ) return;
+
+    const phraseUid = rawItem.uid;
+    const direction = reverseMode ? 'reverse' : 'forward';
+    manualDifficultyUpdateInFlightRef.current = true;
+    setManualDifficultyUpdatePending(true);
+    let completeManualUpdate!: () => void;
+    const manualUpdateCompletion = new Promise<void>(resolve => {
+      completeManualUpdate = resolve;
+    });
+    manualDifficultyCompletionRef.current = manualUpdateCompletion;
+    try {
+      const result = await ctx.setPhraseDifficulty.execute({
+        phraseUid,
+        direction,
+        difficulty,
+      });
+      if (result.status !== 'committed') {
+        Alert.alert('Difficulty update failed', 'Check the current Difficulty before trying again.');
+        return;
+      }
+    } catch (error) {
+      console.warn('Failed to save manual phrase Difficulty', error);
+      Alert.alert('Difficulty update failed', 'Check the current Difficulty before trying again.');
+    } finally {
+      manualDifficultyUpdateInFlightRef.current = false;
+      setManualDifficultyUpdatePending(false);
+      if (manualDifficultyCompletionRef.current === manualUpdateCompletion) {
+        manualDifficultyCompletionRef.current = null;
+      }
+      completeManualUpdate();
+    }
+  };
+
+  const [published, setPublished] = useState(initialTaskSnapshot);
+  useEffect(() => {
+    const store = ctx?.taskState;
+    if (!store) return;
+    const unsubscribe = store.subscribeTask(setPublished);
+    setPublished(store.getTaskSnapshot());
+    return unsubscribe;
+  }, [ctx?.taskState]);
+  const progress = rawItem && published?.phraseScheduling?.[rawItem.uid];
+  const answerDifficulty = (reverseMode ? progress?.dfcltR : progress?.dfcltF) ?? 4;
+  const manualDifficultyUpdateInFlightRef = useRef(false);
+  const manualDifficultyCompletionRef = useRef<Promise<void> | null>(null);
+  const [manualDifficultyUpdatePending, setManualDifficultyUpdatePending] = useState(false);
+  useEffect(() => {
+    mssHintTrackerRef.current.reset();
+  }, [rawItem?.uid, reverseMode]);
   const currentQuestionRef = useRef(currentQuestion);
   currentQuestionRef.current = currentQuestion;
   const trainerActionsRef = useRef<TrainerActions | null>(null);
@@ -232,14 +300,18 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return;
       const word = compareEngineRef.current.getCurrentWord();
       if (!word) return;
+      mssHintTrackerRef.current.recordWordHint(normalizeText(word));
       const isCurrentActivation = captureTrainerActivationGuard();
       await speakAndListen(word, getConfirmedTrainingEngineId(), () => isCancelled() || !isCurrentActivation(), currentDiag('suggestWord'));
     },
     getTrainingEngineId: getConfirmedTrainingEngineId,
     isActive: canTrain,
-    nextPhrase: isCancelled => runNextPhraseAction(() => {
-      if (!hasSelectedTrainerPhrase(itemsRef.current, phraseIndexRef.current)) return Promise.resolve(undefined);
-      return ctx?.trainingController.nextPhrase(isCancelled) ?? Promise.resolve(undefined);
+    nextPhrase: isCancelled => runNextPhraseAction(async () => {
+      const result = await ctx?.trainingController.nextPhrase(isCancelled);
+      if (result?.status === 'no-eligible' && canTrain()) {
+        Alert.alert('No phrases available', 'Try again after the repeat interval.');
+      }
+      return result;
     }),
   });
   if (!commandSessionManagerRef.current) {
@@ -288,6 +360,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
         return;
       }
       setListeningStartedAt(null);
+      trainerSelectionReadyRef.current = true;
       setPhraseIndex(nextIndex);
     });
   }, [ctx?.taskState, reverseMode]);
@@ -453,7 +526,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     }
 
     if (matched) {
-      if (phraseUidAtCompare) void handleMatched(false, comparedEvent, phraseUidAtCompare).catch(() => undefined);
+      if (phraseUidAtCompare) void handleMatched(comparedEvent, phraseUidAtCompare).catch(() => undefined);
     }
   }, [lastAsrResult, perAnswerVariants, openWordCounter]);
 
@@ -547,7 +620,6 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   // Phrase matched callback
   // ============================================================
   async function handleMatched(
-    resetStreakOnError: boolean = false,
     matchedEvent: ComparisonInput | null = null,
     capturedPhraseUid: string | null = rawItem?.uid ?? null,
   ) {
@@ -558,7 +630,6 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
       uid: matchedItem?.uid,
       phase,
       alreadyHandling: handlingMatchRef.current,
-      resetStreakOnError,
       listeningStartedAt,
     });
     if (!matchedItem || !capturedPhraseUid || phase !== 'listening' || handlingMatchRef.current) {
@@ -573,65 +644,57 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     const matchedDiag = currentDiag('confirmation');
 
     try {
+      const totalWordCount = normalizeText(currentAnswer).split(' ').filter(Boolean).length;
+      const hints = mssHintTrackerRef.current.snapshot(totalWordCount);
+      const intent = createMatchedIntent({
+        phraseUid: capturedPhraseUid,
+        direction: reverseMode ? 'reverse' : 'forward',
+        hints,
+        asrEvent: matchedEvent?.engineId ? matchedEvent : null,
+      });
+      const pendingDifficultyUpdate = manualDifficultyCompletionRef.current;
+      if (pendingDifficultyUpdate) await pendingDifficultyUpdate;
+      if (!isCurrentTrainerActivation()) return;
       setPhase('speaking');
       await AsrService.stopSession();
       if (!isCurrentTrainerActivation()) return;
       console.log('[PhraseMatch] Submitting matched intent', { uid: matchedItem.uid });
 
-      const intent = createMatchedIntent({
-        phraseUid: capturedPhraseUid,
-        item: matchedItem,
-        currentAnswer,
-        listeningStartedAt,
-        direction: reverseMode ? 'reverse' : 'forward',
-        resetStreakOnError,
-        asrEvent: matchedEvent,
-      });
       const result = await runMatchedTrainerContinuation(
         () => ctx?.matchedOperation.execute(intent),
         operationResult => operationResult.status === 'committed',
         isCurrentTrainerActivation,
         async result => {
           if (result.status !== 'committed') return;
-      const updatedItems = itemsRef.current.map(it =>
-        it.uid === matchedItem.uid ? { ...it, ...result.itemPatch } : it,
-      );
-      console.log('[PhraseMatch] Advanced task cursor', {
-        nextUid: result.snapshot.phraseUid,
-      });
+          if (result.snapshot.phraseUid === null) {
+            Alert.alert('No phrases available', 'Answer recorded. Try again after the repeat interval.');
+            return;
+          }
+          setListeningStartedAt(null);
+          const currTask = result.snapshot.taskList.find(task => task.name === result.snapshot.selectedTaskName);
+          if (!currTask) {
+            trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'missingTask'});
+            setPhase('idle');
+            return;
+          }
+          updateCounterText(currTask as LearnTask);
+          const nextIndex = result.snapshot.phraseUid
+            ? itemsRef.current.findIndex(item => item.uid === result.snapshot.phraseUid)
+            : -1;
+          if (nextIndex < 0) {
+            console.warn('[PhraseMatch] Next phrase not found in loaded items', {
+              nextUid: result.snapshot.phraseUid,
+            });
+            trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'nextPhraseMissing'});
+            setPhase('idle');
+            await AsrService.stopAudioCapture();
+            return;
+          }
 
-      setItems(updatedItems);
-      setListeningStartedAt(null);
-      const currTask = result.snapshot.taskList.find(task => task.name === result.snapshot.selectedTaskName);
-      if (!currTask) {
-        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'missingTask'});
-        setPhase('idle');
-        return;
-      }
-      updateCounterText(currTask as LearnTask);
-      const nextIndex = result.snapshot.phraseUid
-        ? updatedItems.findIndex(item => item.uid === result.snapshot.phraseUid)
-        : -1;
-      if (nextIndex < 0) {
-        console.warn('[PhraseMatch] Next phrase not found in loaded items', {
-          nextUid: result.snapshot.phraseUid,
-        });
-        trainerLog(currentDiag(), 'IDLE_REQUEST', {source: 'nextPhraseMissing'});
-        setPhase('idle');
-        await AsrService.stopAudioCapture();
-        return;
-      }
-
-      console.log('[PhraseMatch] Moving to next phrase', { nextIndex });
-      if (!isCurrentTrainerActivation()) return;
-      setPhraseIndex(nextIndex);
-      if (!resetStreakOnError) {
-        console.log('✅ Phrase complete!');
-        console.log('[PhraseMatch] Starting confirmation TTS', { text: 'Correct!' });
-        if (!isCurrentTrainerActivation()) return;
-        await TtsCoordinator.speakAndWait('Correct!', matchedDiag);
-        console.log('[PhraseMatch] Confirmation TTS finished');
-      }
+          console.log('[PhraseMatch] Moving to next phrase', { nextIndex });
+          if (!isCurrentTrainerActivation()) return;
+          setPhraseIndex(nextIndex);
+          await TtsCoordinator.speakAndWait('Correct!', matchedDiag);
         },
       );
       if (!isCurrentTrainerActivation()) return;
@@ -705,6 +768,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
 
     try {
       setPhase('listening');
+      mssHintTrackerRef.current.reset();
       await AsrService.stopSession();
       if (!isCurrentTrainerActivation()) return;
       const trainingSession = await AsrService.startSession({ engineId: getConfirmedTrainingEngineId() });
@@ -783,7 +847,12 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           <View style={styles.questionSection}>
             <GradientPanel label="Current question:" mainText={currentQuestion} counterText={counterText}
 
-            onPress={() => { setShowCurrentItem(true); }} />
+            onPress={() => {
+              if (phaseRef.current === 'listening') {
+                mssHintTrackerRef.current.recordFullPhraseHint();
+              }
+              setShowCurrentItem(true);
+            }} />
           </View>
         </>
       )}
@@ -794,6 +863,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           statusText={compareSnapshot.status}
           onPress={async () => { 
             const isCurrentTrainerActivation = captureTrainerActivationGuard();
+            if (phaseRef.current === 'listening') mssHintTrackerRef.current.recordFullPhraseHint();
             if(currentItem && isCurrentTrainerActivation()){
               await speakAndListen(currentItem.a, getConfirmedTrainingEngineId(), () => !isCurrentTrainerActivation(), currentDiag('answer'));
             }
@@ -815,9 +885,29 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
             console.warn('Failed to skip phrase', err);
           });
         }} width={isLandscape ? 120 : 150} />
-        <SvgButton title="Can't Remember" iconId='cantRemember' onPress={() => { void handleMatched(true).catch(() => undefined); }} width={isLandscape ? 120 : 150} />
+        {rawItem && (
+          <RadioButton.Group
+            value={String(answerDifficulty)}
+            onValueChange={value => {
+              if (value === '1' || value === '2' || value === '3' || value === '4') {
+                void updateAnswerDifficulty(Number(value) as DifficultyLevel);
+              }
+            }}
+          >
+            <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
+              <Text style={{marginRight: 6}}>Difficulty</Text>
+              {([4, 3, 2, 1] as const).map(difficulty => (
+                <View key={difficulty} style={{flexDirection: 'row', alignItems: 'center'}}>
+                  <RadioButton value={String(difficulty)} disabled={phase !== 'listening' || manualDifficultyUpdatePending} />
+                  <Text>D{difficulty}</Text>
+                </View>
+              ))}
+            </View>
+          </RadioButton.Group>
+        )}
         <SvgButton title="Open Word" iconId='openWord' onPress={() => {
-          if (!canTrain() || !currentWord) return;
+          if (!canTrain() || !currentWord || phaseRef.current !== 'listening') return;
+          mssHintTrackerRef.current.recordWordHint(normalizeText(currentWord));
           lastAsrResultRoleRef.current = null;
           setLastAsrResult({
             type: 'final',

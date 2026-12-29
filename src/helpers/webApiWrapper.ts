@@ -1,10 +1,13 @@
 import {getAppSettingsSnapshot} from '../db/settings';
-import { loadAllPhrases, SpItem } from "../db/speechDb";
+export function requireCloudSync(): void {
+  throw new Error('Cloud Sync temporarily unavailable');
+}
 const API_URL = "https://script.google.com/macros/s/AKfycbz4WxbxI8mHZZFF70H2awGjtF_7JvvwmOoXEIcESlMh1sfQzz-FZROtADzhZcwvCf_mKw/exec";
 
 
 async function backupSettings(){ 
   const settings = getAppSettingsSnapshot();
+  requireCloudSync();
   const response = await fetch(API_URL, {
     method: "POST",
     headers: {
@@ -19,6 +22,7 @@ async function backupSettings(){
 }
 
 export async function restoreSettings(){ 
+  requireCloudSync();
   const response = await fetch(API_URL, {
     method: "POST",
     headers: {
@@ -38,6 +42,7 @@ export async function restoreSettings(){
 
 
 export async function SendDatabaseToCloud(Payload: any) {
+  requireCloudSync();
   const response = await fetch(API_URL, {
     method: "POST",
     headers: {
@@ -59,6 +64,7 @@ export async function SendDatabaseToCloud(Payload: any) {
 }
 
 export async function ReceiveAllRowsFromCloud() {
+  requireCloudSync();
   const response = await fetch(API_URL, {
     method: "POST",
     headers: {

@@ -1,3 +1,5 @@
+import {Alert} from 'react-native';
+import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
 import React from 'react';
 import {afterEach, expect, it, jest} from '@jest/globals';
 import renderer, {act} from 'react-test-renderer';
@@ -15,7 +17,6 @@ import {speakAndListen} from '../src/speech/flow/speechOrchestrator';
 
 jest.mock('../App', () => require('../src/application/AppReactContext'));
 jest.mock('../src/db/speechDb', () => ({registerSpeechDbRuntime: jest.fn()}));
-jest.mock('../src/db/settings', () => ({registerTaskRecoveryPublisher: jest.fn()}));
 jest.mock('../src/speech/sound/SoundEffectsService', () => ({SoundEffectsService: {play: async () => undefined}}));
 jest.mock('../src/speech/asr/AsrService', () => ({
   getAsrEngineId: jest.fn(() => 'android-en'),
@@ -32,7 +33,10 @@ jest.mock('../src/speech/flow/speechOrchestrator', () => ({
 jest.mock('../src/speech/tts/TtsCoordinator', () => ({TtsCoordinator: {
   stop: async () => undefined, speakAndWait: jest.fn(async () => undefined),
 }}));
-jest.mock('react-native-paper', () => ({FAB: 'Mic', Portal: () => null, Modal: 'Modal', Appbar: {Action: 'Action'}}));
+jest.mock('react-native-paper', () => ({
+  FAB: 'Mic', Portal: () => null, Modal: 'Modal', Appbar: {Action: 'Action'},
+  RadioButton: Object.assign(() => null, {Group: 'RadioButtonGroup'}),
+}));
 jest.mock('react-native-linear-gradient', () => 'Gradient');
 jest.mock('react-native-svg', () => 'Svg');
 jest.mock('../src/components/Toolbar', () => 'Toolbar');
@@ -81,29 +85,34 @@ it('checks live readiness before manual speech, cursor changes, automatic speech
   await act(async () => { skip(); await mic(); });
   expect(nextPhrase).toHaveBeenCalledTimes(1);
   expect(AsrService.startSession).toHaveBeenCalledTimes(1);
-  const matched = tree.root.findByProps({title: "Can't Remember"}).props.onPress;
+  const receive = jest.mocked(AsrService.subscribeResults).mock.calls[0][0];
   ready = false;
-  await act(async () => { matched(); skip(); });
+  await act(async () => {
+    receive({type: 'final', text: 'answer', engineId: 'android-en', sessionId: '1', sessionRole: 'training'});
+    skip();
+  });
   expect(execute).not.toHaveBeenCalled();
   expect(nextPhrase).toHaveBeenCalledTimes(1);
   act(() => tree.unmount());
 });
 
 const task = {name: 'Practice', selectedTopics: ['topic'], plannedDayItemCount: 2,
-  maxFreshItemCount: 1, itemUids: ['a', 'b'], indf: 0, indr: 0};
+  itemUids: ['a', 'b'], indf: 0, indr: 0};
 const items = [{uid: 'a', topic: 'topic', q: 'first', a: 'hello'},
   {uid: 'b', topic: 'topic', q: 'second', a: 'world'}];
 
-async function mountTrainer() {
+async function mountTrainer(single=false) {
   jest.useFakeTimers();
   const taskState = new AppContextStore();
-  taskState.publishTaskSnapshot({taskList: [task], selectedTaskName: task.name, phraseUid: 'a',
+  taskState.publishTaskSnapshot({phraseScheduling:schedulingSnapshot(items),taskList: [single ? {...task,itemUids:['a']} : task], selectedTaskName: task.name, phraseUid: 'a',
     commandGeneration: 1, revision: 1});
   const runtime: ConstructorParameters<typeof TrainingController>[2] = {
     run: async (_name, execute) => execute({generation: 2} as any),
   };
   const manager = new TaskManager(taskState, {
-    persistMatched: async () => ({status: 'committed'}), publish: jest.fn(),
+    assertActive: jest.fn(),
+    enqueueAndMirror: jest.fn(),
+    publishApplied: jest.fn(),
   } as any);
   const trainingController = new TrainingController(manager, taskState, runtime);
   const select = jest.spyOn(trainingController, 'selectCurrentPhrase');
@@ -158,7 +167,7 @@ it('reselects after task switches and configuration changes and stays idle witho
   await publish(4, [{...other, itemUids: []}], null);
   expect(tree.root.findByProps({icon: 'microphone'})).toBeDefined();
   await publish(5, [], null);
-  expect(select).toHaveBeenCalledTimes(4);
+  expect(select).toHaveBeenCalledTimes(2);
   await act(async () => { jest.advanceTimersByTime(300); });
   expect(speakAndListen).not.toHaveBeenCalled();
   act(() => tree.unmount());
@@ -180,4 +189,27 @@ it('cancels speech on exit and reactivates on return and engine change', async (
   jest.advanceTimersByTime(300);
   expect(speakAndListen).toHaveBeenCalledTimes(1);
   jest.mocked(getAsrEngineId).mockReturnValue('android-en');
+});
+
+it('keeps the trainer idle on no-eligible and allows a later Skip from null', async()=>{
+  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>undefined);
+  const {tree,taskState,select}=await mountTrainer(true);
+  await act(async()=>{jest.advanceTimersByTime(300);});
+  const receive=jest.mocked(AsrService.subscribeResults).mock.calls[0][0];
+  await act(async()=>{receive({type:'final',text:'hello',engineId:'android-en',sessionId:'1',sessionRole:'training'});});
+  const before=taskState.getTaskSnapshot();
+  expect(before).toMatchObject({phraseUid:null,taskList:[{indf:0,itemUids:['a']}]});
+  expect(alert).toHaveBeenCalledTimes(1);
+  const skip=tree.root.findByProps({title:'Skip Phrase'}).props.onPress;
+  await act(async()=>{skip();});
+  expect(alert).toHaveBeenCalledTimes(2);
+  expect(taskState.getTaskSnapshot()).toBe(before);
+  expect(select).not.toHaveBeenCalled();
+  await act(async()=>{jest.advanceTimersByTime(120000);});
+  expect(speakAndListen).toHaveBeenCalledTimes(1);
+  await act(async()=>{skip();});
+  expect(taskState.getTaskSnapshot()?.phraseUid).toBe('a');
+  await act(async()=>{jest.advanceTimersByTime(300);});
+  expect(speakAndListen).toHaveBeenCalledTimes(2);
+  act(()=>tree.unmount());
 });

@@ -10,7 +10,6 @@ import {
   SpItem,
   initSpeechDb,
   loadAllPhrases,
-  seedSpeechDbIfEmpty,
   toReverse,
 } from '../db/speechDb';
 import {
@@ -46,7 +45,6 @@ export function Score() {
     let active = true;
     async function loadScoreScreen() {
       await initSpeechDb();
-      await seedSpeechDbIfEmpty();
       // This is still needed to load ordinary chart grouping preferences before the first query.
       await loadAppSettingsFromDb();
       const data = await loadAllPhrases();

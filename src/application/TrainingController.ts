@@ -1,10 +1,12 @@
+import {selectPhrase, type PhraseSchedulingSnapshot} from '../tasks/PhraseSchedulingPolicy';
+import {getAppSettingValue} from '../db/settings';
 import type {AppContextStore, SharedTaskSnapshot} from './AppContext';
 import type {TaskManager, TaskResult} from './TaskManager';
 import type {CommandContext, TrainingCommandRuntime} from './TrainingCommandQueue';
 
 export type NextPhraseResult =
   | {status: 'advanced'; snapshot: SharedTaskSnapshot}
-  | {status: 'cancelled' | 'empty' | 'no-task'}
+  | {status: 'cancelled' | 'no-eligible' | 'empty' | 'no-task'}
   | {status: 'failed'; reason: unknown};
 
 export type MatchedCursorTransition = Readonly<{
@@ -30,7 +32,7 @@ export type PhraseSelectionResult = PhraseSelection | Readonly<{
 
 /** Resolves the active UID from one supplied confirmed snapshot without modifying it. */
 export function resolvePhraseSelection(
-  snapshot: SharedTaskSnapshot | null,
+  snapshot: Pick<SharedTaskSnapshot, 'taskList'|'selectedTaskName'> | null,
   direction: 'forward' | 'reverse',
 ): PhraseSelection {
   if (!snapshot) return Object.freeze({status: 'no-task', direction, phraseUid: null});
@@ -73,9 +75,9 @@ export class TrainingController {
   }
 
   /** Calculates the cursor projection for an already matched displayed phrase. */
-  prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse'): MatchedCursorTransition | null {
+  prepareMatchedTransition(phraseUid: string, direction: 'forward' | 'reverse', phrases: PhraseSchedulingSnapshot, now:number, minimumRepeatIntervalMs:number): MatchedCursorTransition | null {
     const current = this.appContext.getTaskSnapshot();
-    if (!current) return null;
+    if (!current || current.phraseUid !== phraseUid) return null;
     if ((direction === 'reverse') !== current.reverseMode) return null;
     const tasks = current.taskList.filter(task => task.name === current.selectedTaskName);
     if (tasks.length !== 1) return null;
@@ -84,9 +86,10 @@ export class TrainingController {
     const key = direction === 'reverse' ? 'indr' : 'indf';
     const cursor = task[key];
     if (!Number.isInteger(cursor) || cursor < 0 || cursor >= task.itemUids.length || task.itemUids[cursor] !== phraseUid) return null;
-    const nextCursor = (cursor + 1) % task.itemUids.length;
+    const selected = selectPhrase({itemUids: task.itemUids, direction, phrases, now, minimumRepeatIntervalMs});
+    const nextCursor = selected.status === 'selected' ? selected.index : cursor;
     return Object.freeze({taskName: task.name, direction, expectedCursor: cursor,
-      expectedRevision: current.revision, nextCursor, nextPhraseUid: task.itemUids[nextCursor] ?? null});
+      expectedRevision: current.revision, nextCursor, nextPhraseUid: selected.status === 'selected' ? selected.uid : null});
   }
 
   /** Owns one in-flight Next transition, matching the former Trainer interaction guard. */
@@ -110,17 +113,19 @@ export class TrainingController {
       const tasks = current.taskList.filter(task => task.name === current.selectedTaskName);
       if (tasks.length !== 1) return {status: 'no-task'};
       const task = tasks[0];
-      if (task.itemUids.length === 0) return {status: 'empty'};
+
 
       const direction = current.reverseMode ? 'reverse' : 'forward';
       const cursorKey = direction === 'reverse' ? 'indr' : 'indf';
-      const nextCursor = (task[cursorKey] + 1) % task.itemUids.length;
+      const selection = selectPhrase({itemUids:task.itemUids, direction, now:Date.now(),
+        phrases:current.phraseScheduling, minimumRepeatIntervalMs:getAppSettingValue('minimumRepeatIntervalMs')});
+      if (selection.status === 'no-eligible') return selection;
       const result: TaskResult<unknown> = await this.taskManager.advanceCursor({
         taskName: task.name,
         direction,
         expectedCursor: task[cursorKey],
         expectedRevision: current.revision,
-        phraseUid: task.itemUids[nextCursor] ?? null,
+        phraseUid: selection.uid,
         isCancelled,
       }, context);
       if (result.status === 'unknown') {

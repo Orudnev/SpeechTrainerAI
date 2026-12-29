@@ -43,7 +43,7 @@ function makeSnapshot(overrides: Partial<SharedTaskSnapshot> = {}): SharedTaskSn
     reverseMode: false,
     taskList: [{
       name: 'Chosen', selectedTopics: ['alpha'], plannedDayItemCount: 2,
-      maxFreshItemCount: 2, itemUids: ['two', 'three'], indf: 1, indr: 0,
+      itemUids: ['two', 'three'], indf: 1, indr: 0,
     }],
     selectedTaskName: 'Chosen',
     phraseUid: 'one',
@@ -105,7 +105,7 @@ describe('Score AppContext task snapshot', () => {
         reverseMode: true,
         taskList: [{
           name: 'Chosen', selectedTopics: ['alpha'], plannedDayItemCount: 2,
-          maxFreshItemCount: 2, itemUids: ['one', 'three'], indf: 0, indr: 1,
+          itemUids: ['one', 'three'], indf: 0, indr: 1,
         }],
       }));
     });
@@ -127,7 +127,7 @@ describe('Score AppContext task snapshot', () => {
     store.publishTaskSnapshot(makeSnapshot({
       taskList: [{
         name: 'Chosen', selectedTopics: ['beta'], plannedDayItemCount: 2,
-        maxFreshItemCount: 2, itemUids: ['one', 'two'], indf: 8, indr: 1,
+        itemUids: ['one', 'two'], indf: 8, indr: 1,
       }],
     }));
     mount();
