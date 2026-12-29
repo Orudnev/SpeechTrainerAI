@@ -6,6 +6,7 @@ apply plugin: "com.facebook.react"
  * By default you don't need to apply any configuration, just uncomment the lines you need.
  */
 react {
+    debuggableVariants = ["debug", "deviceTestDebug"]
     /* Folders */
     //   The root of your project, i.e. where "package.json" lives. Default is '..'
     // root = file("../")
@@ -74,6 +75,21 @@ android {
     compileSdkVersion rootProject.ext.compileSdkVersion
 
     namespace "com.speechtrainerai"
+    // Opt in with -PdeviceStartupVerification to keep the default variants unchanged.
+    if (project.hasProperty("deviceStartupVerification")) {
+        flavorDimensions "verification"
+        productFlavors {
+            deviceTest {
+                dimension "verification"
+                applicationId "com.speechtrainerai.stage0537test"
+            }
+        }
+        variantFilter { variant ->
+            if (variant.buildType.name != "debug") {
+                variant.setIgnore(true)
+            }
+        }
+    }
     externalNativeBuild {
         cmake {
             path "src/main/cpp/CMakeLists.txt"
