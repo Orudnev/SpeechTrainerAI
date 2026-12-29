@@ -652,9 +652,6 @@ This ADR defines the target contract. It does not claim that the current impleme
 
 ---
 
-**End of ADR**
-
-
 ## 13. Stage 05.3.1 — PhraseSchedulingSnapshot and phrase progress schema
 
 **Normative source:** [Stage 05.3.1. AppContext PhraseSchedulingSnapshot и новая модель phrases](https://github.com/Orudnev/MyNotes/blob/main/01%20Projects/SpeechTrainerAI/Prompt/Update%20MSS%20Algorithm/%D0%90%D0%BD%D0%B0%D0%BB%D0%B8%D0%B7/Stage%2005.3.1.%20AppContext%20PhraseSchedulingSnapshot%20%D0%B8%20%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D0%BE%D0%B4%D0%B5%D0%BB%D1%8C%20phrases.md)
@@ -723,3 +720,5 @@ Cloud Sync remains deferred until the local MSS refactor is complete; both direc
 ### 13.6 Implementation boundary
 
 This is an approved target architecture/schema decision, not implementation evidence. It does not authorize changing production TypeScript or SQLite migrations by itself. Implementation remains a separately bounded stage with migration, hydration, scheduler, Matched, manual Difficulty, writer, Cloud Sync disabling, and test acceptance criteria.
+
+**End of ADR**
