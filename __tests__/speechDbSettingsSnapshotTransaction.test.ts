@@ -77,6 +77,70 @@ describe('task training persistence writer', () => {
     }
   });
 
+  it('passes only the transaction body and settles once after COMMIT', async () => {
+    const db = await openSpeechDb();
+    const done = jest.fn();
+    NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+      ({executes}: {executes: Statement[]}, finish: Finish) => {
+        commands.push(...executes);
+        finish(executes.map(success));
+        if (executes[0].sql === 'COMMIT') finish([failure]);
+      },
+    );
+    const attempt = write(snapshot);
+    void attempt.then(done);
+    await expect(attempt).resolves.toEqual({status: 'committed'});
+    expect(db.transaction).toHaveBeenCalledWith(expect.any(Function));
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(commands.filter(c => c.sql === 'COMMIT')).toHaveLength(1);
+  });
+
+  it('rejects with the original SQL error only after ROLLBACK', async () => {
+    const db = await openSpeechDb();
+    const reason = {code: 19, message: 'constraint failed'};
+    let release!: () => void;
+    let signal!: () => void;
+    const rollingBack = new Promise<void>(resolve => { signal = resolve; });
+    NativeModules.SQLite.backgroundExecuteSqlBatch.mockImplementation(
+      ({executes}: {executes: Statement[]}, finish: Finish) => {
+        if (executes[0].sql === 'ROLLBACK') {
+          release = () => finish([ok()]);
+          signal();
+        } else {
+          finish(executes.map(s => s.sql.startsWith(insert)
+            ? {type: 'error', result: reason} : success(s)));
+        }
+      },
+    );
+    const rejected = jest.fn();
+    const pending = db.transaction(tx => tx.executeSql(
+      'INSERT INTO appSettings(settings) VALUES(?);', [json],
+    ));
+    void pending.catch(rejected);
+    await rollingBack;
+    expect(rejected).not.toHaveBeenCalled();
+    release();
+    await expect(pending).rejects.toBe(reason);
+    expect(rejected).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a throwing transaction body before dispatch without claiming rollback', async () => {
+    const db = await openSpeechDb();
+    const error = new Error('body failed');
+    await expect(db.transaction(() => { throw error; })).rejects.toBe(error);
+    expect(commands).toHaveLength(0);
+  });
+
+  it('fails closed if the driver swallows a statement callback exception', async () => {
+    respond = statement => {
+      if (!statement.sql.startsWith(insert)) return success(statement);
+      return ok({get insertId(): number { throw new Error('unreadable id'); }});
+    };
+    await expect(write(snapshot)).resolves.toMatchObject({
+      status: 'unknown', error: {kind: 'unclassified-outcome'},
+    });
+  });
+
   it.each(['COMMIT', 'ROLLBACK'])(
     'isolates unrelated shared SQL until %s',
     async terminal => {
@@ -190,8 +254,17 @@ describe('task training persistence writer', () => {
           ? failure
           : success(statement);
       const outcome = await write(snapshot);
-      const uncertain = step === 'COMMIT' || step === 'ROLLBACK';
-      expect(outcome.status).toBe(uncertain ? 'unknown' : 'not-committed');
+      if (step === 'COMMIT' || step === 'ROLLBACK') {
+        expect(outcome).toMatchObject({
+          status: 'unknown',
+          error: {
+            requiresFatalShutdown: true,
+            kind: step === 'COMMIT' ? 'commit-outcome-unknown' : 'rollback-outcome-unknown',
+          },
+        });
+      } else {
+        expect(outcome).toMatchObject({status: 'not-committed', reason: failure.result});
+      }
       expect(commands[commands.length - 1].sql).toBe(
         step === 'COMMIT' ? 'COMMIT' : 'ROLLBACK',
       );

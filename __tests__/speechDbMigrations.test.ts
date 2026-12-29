@@ -1,4 +1,4 @@
-import {describe, expect, it} from '@jest/globals';
+import {describe, expect, it, jest} from '@jest/globals';
 import type {
   SQLiteDatabase,
   SQLiteTransaction,
@@ -103,26 +103,18 @@ function createDatabaseAdapter(
       sqlLog.push(sql);
       return [execute(database, sql, params)];
     },
-    async transaction(
-      callback: (tx: SQLiteTransaction) => void,
-      onError?: (reason: unknown) => void,
-      onSuccess?: () => void,
-    ) {
+    async transaction(callback: (tx: SQLiteTransaction) => void): Promise<[]> {
       transactionCount += 1;
       database.exec('BEGIN;');
       try {
         callback(transaction as unknown as SQLiteTransaction);
         database.exec('COMMIT;');
-        onSuccess?.();
+        return [];
       } catch (reason) {
         try {
           database.exec('ROLLBACK;');
         } catch {
           // Preserve the original transaction failure.
-        }
-        if (onError) {
-          onError(reason);
-          return;
         }
         throw reason;
       }
@@ -582,3 +574,58 @@ sqliteTest('keeps the committed v1 to v2 migration when the later v2 to v3 trans
   }
 });
 
+// Keep the installed 6.0.1 JS queue, Promise wrapper and transaction callbacks.
+// Only the native batch transport is replaced with in-memory SQLite.
+jest.mock('react-native', () => ({
+  NativeModules: {SQLite: {
+    open: (_options: unknown, success: () => void) => success(),
+    backgroundExecuteSqlBatch: jest.fn(),
+  }},
+}));
+
+sqliteTest.each([false, true])('driver migration from v0 (v2 rollback and retry: %s)', async retry => {
+  const database = new sqlite!.DatabaseSync(':memory:');
+  const log: string[] = [];
+  const bridge = require('react-native').NativeModules.SQLite;
+  bridge.backgroundExecuteSqlBatch.mockImplementation(
+    ({executes}: {executes: {sql: string; params: unknown[]}[]}, finish: (results: unknown[]) => void) => {
+      const results = executes.map(({sql, params}) => {
+        log.push(sql);
+        try {
+          const result = execute(database, sql, params);
+          const rows = Array.from({length: result.rows.length}, (_, i) => result.rows.item(i));
+          return {type: 'success', result: {...result, rows}};
+        } catch (error) {
+          return {type: 'error', result: {message: String(error)}};
+        }
+      });
+      setImmediate(() => finish(results));
+    },
+  );
+  const {initSpeechDb, openSpeechDb} = require('../src/db/speechDb') as typeof import('../src/db/speechDb');
+  require('../src/db/settings');
+  const version = () => database.prepare('PRAGMA user_version').all()[0].user_version;
+  try {
+    jest.clearAllMocks();
+    createLegacySchema(database);
+    database.exec("INSERT INTO phrases(uid, topic, q, a) VALUES ('probe', 't', 'q', 'a')");
+    const transaction = jest.spyOn(await openSpeechDb(), 'transaction');
+    if (retry) {
+      // Same controlled INSERT failure as the device's C2 fixture.
+      database.exec('ALTER TABLE phrases RENAME COLUMN intr TO intr_fixture');
+      await expect(initSpeechDb()).rejects.toThrow('SQLite migration 2 -> 3 failed at step 2');
+      expect(version()).toBe(2);
+      expect(log.filter(s => s === 'ROLLBACK')).toHaveLength(1);
+      expect(database.prepare("SELECT name FROM sqlite_master WHERE name='phrases_v3'").all()).toEqual([]);
+      database.exec('ALTER TABLE phrases RENAME COLUMN intr_fixture TO intr');
+    }
+    await expect(initSpeechDb()).resolves.toBeUndefined();
+    expect(version()).toBe(3);
+    expect(transaction).toHaveBeenCalledTimes(retry ? 4 : 3);
+    expect(transaction.mock.calls.every(args => args.length === 1)).toBe(true);
+    expect(log.filter(s => s === 'COMMIT')).toHaveLength(3);
+    expect(database.prepare('SELECT uid FROM phrases').all()).toEqual([{uid: 'probe'}]);
+  } finally {
+    database.close();
+  }
+});

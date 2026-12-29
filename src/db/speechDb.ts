@@ -149,9 +149,10 @@ export function openSpeechDb(): Promise<SQLiteDatabase> {
     const handle: SQLiteDatabase = {
       executeSql: (statement, params) =>
         watchSqlite('executeSql', () => nativeDb.executeSql(statement, params)),
-      transaction: (callback, error, success) => {
+      transaction: callback => {
         operationalRuntime();
-        return nativeDb.transaction(callback, error, success);
+        // 6.0.1 appends reject/resolve after all supplied arguments.
+        return nativeDb.transaction(callback);
       },
     };
     db = handle;

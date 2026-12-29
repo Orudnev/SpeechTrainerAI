@@ -257,7 +257,7 @@ describe('persistMatchedOperationTransaction', () => {
   it('times out if the transaction never leaves the driver queue', async () => {
     jest.useFakeTimers({doNotFake: ['setImmediate']});
     const db = await openSpeechDb();
-    const transaction = jest.spyOn(db, 'transaction').mockImplementation(() => undefined as any);
+    const transaction = jest.spyOn(db, 'transaction').mockImplementation(() => new Promise<[]>(() => {}));
     try {
       const saving = persistMatchedOperationTransaction(item, result, {taskList: []}, testMssHistory);
       await tick();

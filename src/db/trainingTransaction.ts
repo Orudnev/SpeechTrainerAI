@@ -199,35 +199,17 @@ export function runTrainingTransaction(
     // Bound both queue wait and execution. BEGIN shares its batch with SELECT 1.
     armWatchdog();
     try {
-      const pending = db.transaction(
-        tx => {
-          if (settled) {
-            return abort(tx);
-          }
-          active = tx;
-          armWatchdog();
-          tx.executeSql('SELECT 1', [], writeEffects);
-        },
-        error => {
-          if (settled) {
-            return;
-          }
-          // Only the 6.0.1 transaction error callback following a started
-          // transaction can confirm rollback. A Promise rejection cannot.
-          const {kind} = classifySqliteTransactionFailure(error);
-          if (kind === 'not-committed') {
-            if (active?.finalized !== true || complete) {
-              return fail('unclassified-outcome', error);
-            }
-            if (finish()) {
-              resolve({status: 'not-committed', reason: error});
-            }
-            return;
-          }
-          fail(kind, error);
-        },
+      const pending = db.transaction(tx => {
+        if (settled) {
+          return abort(tx);
+        }
+        active = tx;
+        armWatchdog();
+        tx.executeSql('SELECT 1', [], writeEffects);
+      });
+      pending.then(
         () => {
-          if (!complete) {
+          if (!complete || active?.finalized !== true) {
             return fail(
               'unclassified-outcome',
               new Error('Incomplete transaction'),
@@ -237,8 +219,22 @@ export function runTrainingTransaction(
             resolve({status: 'committed'});
           }
         },
+        error => {
+          if (settled) return;
+          // The driver's rejection also covers start() throwing before BEGIN.
+          // Only abort() forwards a statement error after a successful rollback.
+          const {kind} = classifySqliteTransactionFailure(error);
+          if (kind !== 'not-committed') {
+            return fail(kind, error);
+          }
+          if (active?.finalized !== true || complete) {
+            return fail('unclassified-outcome', error);
+          }
+          if (finish()) {
+            resolve({status: 'not-committed', reason: error});
+          }
+        },
       );
-      pending?.catch(error => fail('unclassified-outcome', error));
     } catch (error) {
       fail('unclassified-outcome', error);
     }
