@@ -600,6 +600,8 @@ If implementation reveals a need to change an accepted decision, the change must
 
 This section records the Stage 04 decision and is normative for every persisted business-state transition. If any earlier wording in this ADR or a related design document implies that SQLite success must precede runtime publication, that wording is superseded by this section.
 
+**Temporary refactoring-completion directive:** The remaining work of the current refactoring is governed by [`RefactoringCompletionStrategy.md`](RefactoringCompletionStrategy.md). For this limited scope, any reported SQLite persistence failure must be logged, shown to the user as a critical error, and routed to fatal shutdown; additional retry/recovery hardening and investigation of hypothetical persistence failures are deferred. This is a temporary delivery-scope exception, not a replacement of the long-term target architecture in this ADR. See the linked document for scope and completion criteria.
+
 ### 12.1 Runtime state and durable state
 
 - AppContext is the single runtime source of current shared application/business state.
