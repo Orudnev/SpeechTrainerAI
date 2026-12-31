@@ -23,6 +23,7 @@ type GradientPanelProps = {
     counterText?: string,
     width?: number,
     height?: number,
+    fillHeight?: boolean,
     onPress: () => void
 };
 
@@ -34,6 +35,7 @@ export const GradientPanel: React.FC<GradientPanelProps> = ({
     counterText,
     width = 400,
     height = 170,
+    fillHeight = false,
     onPress
 }) => {
     const screenSize = useWindowDimensions();
@@ -45,7 +47,7 @@ export const GradientPanel: React.FC<GradientPanelProps> = ({
     let counterRight = 15;
     let textLeft = 12;
     if (isLandscape) {
-        width = screenSize.width - 150;
+        width = screenSize.width - 8;
         labelLeft = 20;
         textTop = 8;
         textLeft = 155;
@@ -57,8 +59,8 @@ export const GradientPanel: React.FC<GradientPanelProps> = ({
         height = 250;
     }
     return (
-        <View style={{ width: '100%' }} onTouchEnd={onPress}>
-            <Svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`}>
+        <View style={{ width: '100%', height: '100%', maxHeight: fillHeight ? undefined : height }} onTouchEnd={onPress}>
+            <Svg width="100%" height="100%" preserveAspectRatio="none" viewBox={`0 0 ${width} ${height}`}>
 
                 <Defs>
                     <LinearGradient id="borderGradient" y2="100%">

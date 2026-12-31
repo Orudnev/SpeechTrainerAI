@@ -25,7 +25,7 @@ function setup(options: {reverse?: boolean; task?: ReturnType<typeof makeTask>} 
       const task = {...current.taskList[0], selectedTopics: [...current.taskList[0].selectedTopics], itemUids: [...current.taskList[0].itemUids],
         [cursor]: current.taskList[0].itemUids.indexOf(input.phraseUid)};
       const snapshot = state.publishTaskSnapshot({taskList: [task], selectedTaskName: 'A', phraseUid: input.phraseUid,
-        revision: current.revision + 1, commandGeneration: 9});
+        revision: current.revision + 1, commandGeneration: 9}, input.navigation);
       return {status: 'committed', value: task, snapshot};
     }),
   } as unknown as TaskManager;
@@ -36,9 +36,37 @@ function setup(options: {reverse?: boolean; task?: ReturnType<typeof makeTask>} 
 function makeNextActions(controller: TrainingController) {
   return createTrainerActions({getCurrentQuestion: () => 'q', getTrainingEngineId: () => 'vosk-ru',
     isActive: () => true,
+    previousPhrase: isCancelled => runNextPhraseAction(() => controller.previousPhrase(isCancelled)),
     nextPhrase: isCancelled => runNextPhraseAction(() => controller.nextPhrase(isCancelled)),
     repeatQuestion: async () => undefined});
 }
+
+describe('TrainingController previousPhrase', () => {
+  it('walks back through confirmed phrases in display order and stops at the first', async () => {
+    const {state, controller, manager} = setup();
+    const voice = new CommandExecutor(makeNextActions(controller));
+    const initial = state.getTaskSnapshot()!;
+    state.publishTaskSnapshot({...initial, phraseUid: 'u3', taskList: [makeTask(2)]});
+    await controller.nextPhrase();
+    expect(state.getTaskSnapshot()?.phraseUid).toBe('u2');
+    await expect(voice.execute('previous_word')).resolves.toEqual({status: 'success'});
+    expect(state.getTaskSnapshot()?.phraseUid).toBe('u3');
+    await controller.previousPhrase();
+    expect(state.getTaskSnapshot()?.phraseUid).toBe('u1');
+    expect(await controller.previousPhrase()).toEqual({status: 'no-previous'});
+    expect(manager.advanceCursor).toHaveBeenCalledTimes(3);
+  });
+
+  it('resets history on direction change and preserves it on cancellation', async () => {
+    const {state, controller} = setup();
+    await controller.nextPhrase();
+    state.publishTrainingDirection(state.getTaskSnapshot()!.revision, true, 'u2');
+    expect(await controller.previousPhrase()).toEqual({status: 'no-previous'});
+    await controller.nextPhrase();
+    expect(await controller.previousPhrase(() => true)).toEqual({status: 'cancelled'});
+    expect(await controller.previousPhrase()).toMatchObject({snapshot: {phraseUid: 'u2', taskList: [{indr: 1}]}});
+  });
+});
 
 describe('TrainingController nextPhrase', () => {
   it('persists and publishes one forward cursor transition with its phrase UID atomically', async () => {

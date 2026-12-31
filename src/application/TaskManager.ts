@@ -65,12 +65,16 @@ export class TaskManager {
     selectedTaskName: string,
     context: CommandContext,
     phraseUid?: string | null,
-    matched?: MatchedEffects,
-    phraseScheduling?: PhraseSchedulingSnapshot,
-    taskChanged = true,
+    options: {
+      matched?: MatchedEffects;
+      phraseScheduling?: PhraseSchedulingSnapshot;
+      taskChanged?: boolean;
+      navigation?: 'next' | 'previous';
+    } = {},
   ): SharedTaskSnapshot {
     this.repository.assertActive(context);
     const prior = this.getSnapshot();
+    const {matched, phraseScheduling, taskChanged = true, navigation} = options;
     const snapshot = this.appContext.publishTaskSnapshot({
       taskList,
       selectedTaskName,
@@ -78,7 +82,7 @@ export class TaskManager {
       revision: (prior?.revision ?? 0) + Number(taskChanged),
       commandGeneration: context.generation,
       ...(phraseUid !== undefined ? {phraseUid} : {}),
-    });
+    }, navigation);
     this.repository.enqueueAndMirror(snapshot, context, matched);
     return snapshot;
   }
@@ -181,7 +185,7 @@ export class TaskManager {
     return this.save(rest, options.replacementSelectedTaskName, context).then(r => r.status === 'committed' ? {...r, value: undefined} : r);
   }
 
-  async advanceCursor(input: {taskName: string; direction: 'forward' | 'reverse'; expectedCursor: number; expectedRevision: number; phraseUid?: string | null; isCancelled?: () => boolean}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
+  async advanceCursor(input: {navigation?: 'next' | 'previous'; taskName: string; direction: 'forward' | 'reverse'; expectedCursor: number; expectedRevision: number; phraseUid?: string | null; isCancelled?: () => boolean}, context: CommandContext): Promise<TaskResult<ReadonlyLearnTask>> {
     const current = this.getSnapshot();
     if (!current || current.revision !== input.expectedRevision) throw new Error('Task revision is stale');
     const matches = current.taskList.filter(task => task.name === input.taskName);
@@ -198,7 +202,7 @@ export class TaskManager {
     if (input.isCancelled?.()) {
       return {status: 'not-committed', reason: 'cancelled'};
     }
-    const snapshot = this.publish(list, current.selectedTaskName, context, input.phraseUid);
+    const snapshot = this.publish(list, current.selectedTaskName, context, input.phraseUid, {navigation: input.navigation});
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }
 
@@ -254,7 +258,7 @@ export class TaskManager {
       current.selectedTaskName,
       context,
       input.transition.nextPhraseUid,
-      input.effects, input.phrases, input.transition.nextCursor !== input.transition.expectedCursor,
+      {matched: input.effects, phraseScheduling: input.phrases, taskChanged: input.transition.nextCursor !== input.transition.expectedCursor},
     );
     return {status: 'committed', value: snapshot.taskList.find(value => value.name === task.name)!, snapshot};
   }

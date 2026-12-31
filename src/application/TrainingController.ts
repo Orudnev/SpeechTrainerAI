@@ -6,7 +6,7 @@ import type {CommandContext, TrainingCommandRuntime} from './TrainingCommandQueu
 
 export type NextPhraseResult =
   | {status: 'advanced'; snapshot: SharedTaskSnapshot}
-  | {status: 'cancelled' | 'no-eligible' | 'empty' | 'no-task'}
+  | {status: 'cancelled' | 'no-previous' | 'no-eligible' | 'empty' | 'no-task'}
   | {status: 'failed'; reason: unknown};
 
 export type MatchedCursorTransition = Readonly<{
@@ -92,11 +92,15 @@ export class TrainingController {
       expectedRevision: current.revision, nextCursor, nextPhraseUid: selected.status === 'selected' ? selected.uid : null});
   }
 
-  /** Owns one in-flight Next transition, matching the former Trainer interaction guard. */
+  previousPhrase(isCancelled: () => boolean = () => false): Promise<NextPhraseResult> {
+    if (isCancelled()) return Promise.resolve({status: 'cancelled'});
+    return this.navigate('previous', isCancelled);
+  }
+
   nextPhrase(isCancelled: () => boolean = () => false): Promise<NextPhraseResult> {
     if (isCancelled()) return Promise.resolve({status: 'cancelled'});
     if (this.nextPhraseInFlight) return this.nextPhraseInFlight;
-    const transition = this.executeNextPhrase(isCancelled);
+    const transition = this.navigate('next', isCancelled);
     this.nextPhraseInFlight = transition;
     const clearInFlight = () => {
       if (this.nextPhraseInFlight === transition) this.nextPhraseInFlight = null;
@@ -105,8 +109,8 @@ export class TrainingController {
     return transition;
   }
 
-  private executeNextPhrase(isCancelled: () => boolean): Promise<NextPhraseResult> {
-    return this.runtime.run<NextPhraseResult>('training-next-phrase', async (context: CommandContext): Promise<NextPhraseResult> => {
+  private navigate(navigation: 'next' | 'previous', isCancelled: () => boolean): Promise<NextPhraseResult> {
+    return this.runtime.run<NextPhraseResult>(`training-${navigation}-phrase`, async (context: CommandContext): Promise<NextPhraseResult> => {
       if (isCancelled()) return {status: 'cancelled'};
       const current = this.appContext.getTaskSnapshot();
       if (!current) return {status: 'no-task'};
@@ -117,15 +121,24 @@ export class TrainingController {
 
       const direction = current.reverseMode ? 'reverse' : 'forward';
       const cursorKey = direction === 'reverse' ? 'indr' : 'indf';
-      const selection = selectPhrase({itemUids:task.itemUids, direction, now:Date.now(),
-        phrases:current.phraseScheduling, minimumRepeatIntervalMs:getAppSettingValue('minimumRepeatIntervalMs')});
-      if (selection.status === 'no-eligible') return selection;
+      let phraseUid: string;
+      if (navigation === 'previous') {
+        const previous = this.appContext.getPreviousPhraseUid();
+        if (!previous || !task.itemUids.includes(previous)) return {status: 'no-previous'};
+        phraseUid = previous;
+      } else {
+        const selection = selectPhrase({itemUids: task.itemUids, direction, now: Date.now(),
+          phrases: current.phraseScheduling, minimumRepeatIntervalMs: getAppSettingValue('minimumRepeatIntervalMs')});
+        if (selection.status === 'no-eligible') return selection;
+        phraseUid = selection.uid;
+      }
       const result: TaskResult<unknown> = await this.taskManager.advanceCursor({
         taskName: task.name,
         direction,
         expectedCursor: task[cursorKey],
         expectedRevision: current.revision,
-        phraseUid: selection.uid,
+        phraseUid,
+        navigation,
         isCancelled,
       }, context);
       if (result.status === 'unknown') {

@@ -116,6 +116,7 @@ export function Score() {
       setHasData(true);
     }
 
+    return () => { active = false; }; //2do (to be removed)
     updateDiagram().catch(err => {
       console.warn('Failed to update score diagram', err);
       if (active) {

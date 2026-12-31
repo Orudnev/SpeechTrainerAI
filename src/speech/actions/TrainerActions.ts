@@ -8,6 +8,7 @@ export type TrainerActionsDependencies = {
   getTrainingEngineId: () => AsrEngineId;
   isActive: () => boolean;
   repeatQuestion: (question: string, engineId: AsrEngineId, isCancelled: () => boolean) => Promise<unknown>;
+  previousPhrase?: (isCancelled: () => boolean) => Promise<void>;
   nextPhrase: (isCancelled: () => boolean) => Promise<void>;
   playSound: (soundUid: string, isCancelled: () => boolean) => Promise<void>;
 };
@@ -50,6 +51,12 @@ export class TrainerActions {
     const isCancelled = () => !this.dependencies.isActive() || isExecutionCancelled();
     if (isCancelled()) return;
     await this.dependencies.nextPhrase(isCancelled);
+  }
+
+  async previousPhrase(isExecutionCancelled: () => boolean = () => false): Promise<void> {
+    const isCancelled = () => !this.dependencies.isActive() || isExecutionCancelled();
+    if (isCancelled()) return;
+    await this.dependencies.previousPhrase?.(isCancelled);
   }
 
   async playSound(soundUid: string, isExecutionCancelled: () => boolean = () => false): Promise<void> {

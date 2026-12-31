@@ -6,7 +6,8 @@ import {
   useWindowDimensions,
   Image,
   ImageBackground,
-  TouchableOpacity,
+  Animated,
+  Pressable,
   Alert,
 } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
@@ -39,7 +40,7 @@ import {
 import { AnchoredOverlay } from './AnchoredOverlay';
 import { VariantPicker } from './VariantPicker';
 import Toolbar from './Toolbar';
-import { Appbar, FAB, Portal, Modal, RadioButton } from 'react-native-paper';
+import { Appbar, FAB, Portal, Modal } from 'react-native-paper';
 import { AppContext } from '../../App';
 import {
   LearnTask,
@@ -281,8 +282,9 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     setPublished(store.getTaskSnapshot());
     return unsubscribe;
   }, [ctx?.taskState]);
+  const difficultyKey = reverseMode ? 'dfcltR' : 'dfcltF';
   const progress = rawItem && published?.phraseScheduling?.[rawItem.uid];
-  const answerDifficulty = (reverseMode ? progress?.dfcltR : progress?.dfcltF) ?? 4;
+  const answerDifficulty = progress?.[difficultyKey] ?? rawItem?.[difficultyKey] ?? 4;
   const manualDifficultyUpdateInFlightRef = useRef(false);
   const manualDifficultyCompletionRef = useRef<Promise<void> | null>(null);
   const [manualDifficultyUpdatePending, setManualDifficultyUpdatePending] = useState(false);
@@ -306,6 +308,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
     },
     getTrainingEngineId: getConfirmedTrainingEngineId,
     isActive: canTrain,
+    previousPhrase: isCancelled => runNextPhraseAction(async () => ctx?.trainingController.previousPhrase(isCancelled)),
     nextPhrase: isCancelled => runNextPhraseAction(async () => {
       const result = await ctx?.trainingController.nextPhrase(isCancelled);
       if (result?.status === 'no-eligible' && canTrain()) {
@@ -791,7 +794,7 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
   }
 
   const openWordDisabled = phase !== 'listening';
-  const styles = isLandscape ? lStyles : pStyles;
+  const actionWidth = Math.min(150, Math.floor((screenSize.width - 4 * actionGap) / 3));
   const openWordStyle = openWordDisabled ? { opacity: 0.5 } : {};
   const matchedText = compareSnapshot.matchedWords.join(' ');
   const matchedTextDlm = matchedText ? "  " : "";
@@ -844,8 +847,8 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
               </LinearGradient>
             </Modal>
           </Portal>
-          <View style={styles.questionSection}>
-            <GradientPanel label="Current question:" mainText={currentQuestion} counterText={counterText}
+          <View style={[styles.panelSection, styles.questionSection]}>
+            <GradientPanel fillHeight label="Current question:" mainText={currentQuestion} counterText={counterText}
 
             onPress={() => {
               if (phaseRef.current === 'listening') {
@@ -856,8 +859,8 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           </View>
         </>
       )}
-      <View style={styles.asrResultSection}>
-        <GradientPanel label="Current ASR result:"
+      <View style={styles.panelSection}>
+        <GradientPanel fillHeight label="Current ASR result:"
           mainText={matchedText}
           suffixText={compareSnapshot.asrResult}
           statusText={compareSnapshot.status}
@@ -871,53 +874,49 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
           />
       </View>
       <View style={styles.buttonSection}>
-        {phase === 'idle' && (
-          <View style={styles.manualStartButton}>
-            <FAB
-              icon="microphone"
-              size="large"
-              onPress={handleStartListeningPress}
-            />
-          </View>
-        )}
-        <SvgButton title="Skip Phrase" iconId='skipPhrase' onPress={() => {
-          trainerActions.nextPhrase().catch(err => {
-            console.warn('Failed to skip phrase', err);
-          });
-        }} width={isLandscape ? 120 : 150} />
-        {rawItem && (
-          <RadioButton.Group
-            value={String(answerDifficulty)}
-            onValueChange={value => {
-              if (value === '1' || value === '2' || value === '3' || value === '4') {
-                void updateAnswerDifficulty(Number(value) as DifficultyLevel);
-              }
-            }}
-          >
-            <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
-              <Text style={{marginRight: 6}}>Difficulty</Text>
-              {([4, 3, 2, 1] as const).map(difficulty => (
-                <View key={difficulty} style={{flexDirection: 'row', alignItems: 'center'}}>
-                  <RadioButton value={String(difficulty)} disabled={phase !== 'listening' || manualDifficultyUpdatePending} />
-                  <Text>D{difficulty}</Text>
-                </View>
-              ))}
+        <View style={styles.topRow}>
+          {rawItem && (
+            <View style={difficultyStyles.group} accessibilityRole="radiogroup">
+              <Text style={difficultyStyles.title}>Difficulty</Text>
+              <View style={difficultyStyles.row}>
+                {difficultyOptions.map(({level, color}) => (
+                  <DifficultyButton
+                    key={level}
+                    level={level}
+                    color={color}
+                    checked={answerDifficulty === level}
+                    compact={isLandscape}
+                    disabled={phase !== 'listening' || manualDifficultyUpdatePending}
+                    onPress={() => void updateAnswerDifficulty(level)}
+                  />
+                ))}
+              </View>
             </View>
-          </RadioButton.Group>
-        )}
-        <SvgButton title="Open Word" iconId='openWord' onPress={() => {
-          if (!canTrain() || !currentWord || phaseRef.current !== 'listening') return;
-          mssHintTrackerRef.current.recordWordHint(normalizeText(currentWord));
-          lastAsrResultRoleRef.current = null;
-          setLastAsrResult({
-            type: 'final',
-            text: currentWord,
-          });
-          setOpenWordCounter(prev => prev + 1); // Увеличиваем счетчик при открытии слова
-        }} width={isLandscape ? 120 : 150} />
-        <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
-          await trainerActions.suggestCurrentWord();
-        }} width={isLandscape ? 120 : 150} />
+          )}
+          {phase === 'idle' && (
+            <FAB icon="microphone" size="small" onPress={handleStartListeningPress} />
+          )}
+        </View>
+        <View style={styles.actionRow}>
+          <SvgButton title="Skip Phrase" iconId='skipPhrase' onPress={() => {
+            trainerActions.nextPhrase().catch(err => {
+              console.warn('Failed to skip phrase', err);
+            });
+          }} width={actionWidth} />
+          <SvgButton title="Open Word" iconId='openWord' onPress={() => {
+            if (!canTrain() || !currentWord || phaseRef.current !== 'listening') return;
+            mssHintTrackerRef.current.recordWordHint(normalizeText(currentWord));
+            lastAsrResultRoleRef.current = null;
+            setLastAsrResult({
+              type: 'final',
+              text: currentWord,
+            });
+            setOpenWordCounter(prev => prev + 1); // Увеличиваем счетчик при открытии слова
+          }} width={actionWidth} />
+          <SvgButton title="Say Word" iconId='sayWord' onPress={async () => {
+            await trainerActions.suggestCurrentWord();
+          }} width={actionWidth} />
+        </View>
       </View>
     </View>
   );
@@ -926,6 +925,79 @@ export default function SpeechTrainerPhrase({initialItems}: {initialItems: SpIte
 // ============================================================
 // Styles
 // ============================================================
+function DifficultyButton({level, color, checked, compact, disabled, onPress}: {
+  level: DifficultyLevel;
+  color: string;
+  checked: boolean;
+  compact: boolean;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  const [opacity] = useState(() => new Animated.Value(1));
+  const pressed = useRef(false);
+
+  const setPressed = (active: boolean) => {
+    if (pressed.current === active) return;
+    pressed.current = active;
+    Animated.timing(opacity, {
+      toValue: active ? 0.7 : 1,
+      duration: active ? 30 : 70,
+      useNativeDriver: true,
+    }).start();
+  };
+
+  return (
+    <Animated.View style={{opacity}}>
+      <Pressable
+        accessibilityRole="radio"
+        accessibilityLabel={`Difficulty ${level}`}
+        accessibilityState={{checked, disabled}}
+        disabled={disabled}
+        onPressIn={() => setPressed(true)}
+        onPressOut={() => setPressed(false)}
+        onPress={() => {
+          // On quick taps React Native may defer onPressOut until after onPress.
+          setPressed(false);
+          onPress();
+        }}
+        style={[
+          difficultyStyles.button,
+          compact && difficultyStyles.compact,
+          {backgroundColor: checked ? color : '#000'},
+        ]}>
+        <Text style={[difficultyStyles.label, checked && difficultyStyles.selectedLabel]}>
+          {level}
+        </Text>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
+const difficultyOptions = [
+  {level: 4, color: '#FF6464'},
+  {level: 3, color: '#FF9933'},
+  {level: 2, color: '#FFDA44'},
+  {level: 1, color: '#52CE82'},
+] as const;
+
+const difficultyStyles = StyleSheet.create({
+  group: {flexDirection: 'row', alignItems: 'center', gap: 25},
+  title: {fontWeight: '600'},
+  row: {flexDirection: 'row', gap: 14},
+  button: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 8,
+    borderWidth: 3,
+    borderColor: '#FFF',
+  },
+  compact: {width: 27, height: 27},
+  label: {color: '#FFF', fontSize: 16, fontWeight: '700', includeFontPadding: false},
+  selectedLabel: {color: '#172033'},
+});
+
 const fieldStylesCommon = StyleSheet.create({
   modalDetailsOfItem: {
     borderRadius: 18,
@@ -945,58 +1017,34 @@ const fieldStylesCommon = StyleSheet.create({
   },
 });
 
-const pStyles = StyleSheet.create({
-  root: {
-    flex: 1,
-  },
-  questionSection: {
-    flex: 40,
-  },
-  asrResultSection: {
-    flex: 40,
-  },
-  buttonSection: {
-    flex: 20,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    gap: 10
-  },
-  manualStartButton: {
-    position: 'absolute',
-    alignSelf: 'center',
-    top: '50%',
-    marginTop: -28,
-    zIndex: 2,
-  },
-});
+const actionGap = 6;
+const maxPanelHeight = 250;
+const panelGap = 8;
 
-const lStyles = StyleSheet.create({
-  root: {
-    flex: 1,
-  },
-  questionSection: {
-    flex: 50,
-    width: "85%",
-  },
-  asrResultSection: {
-    flex: 50,
-    width: "85%",
+const styles = StyleSheet.create({
+  root: {flex: 1},
+  questionSection: {marginBottom: panelGap},
+  panelSection: {
+    flexBasis: maxPanelHeight,
+    flexShrink: 1,
+    paddingHorizontal: 4,
   },
   buttonSection: {
-    flex: 1,
-    position: "absolute",
-    top: 60,
-    right: 25,
-    width: 100,
-    gap: 10,
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 4,
   },
-  manualStartButton: {
-    position: 'absolute',
-    alignSelf: 'center',
-    top: '50%',
-    marginTop: -28,
-    zIndex: 2,
+  topRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingBottom:20,
+    gap: 12,
+  },
+  actionRow: {
+    flexDirection: 'row',
+    gap: actionGap,
   },
 });
 
@@ -1013,41 +1061,3 @@ const pFieldstyles = StyleSheet.create({
     lineHeight: 24,
   },
 });
-
-
-
-// data={[
-//   { bottomLabel: "01", value: 10 },
-//   { bottomLabel: "02", value: 15 },
-//   { bottomLabel: "03", value: 20 },
-//   { bottomLabel: "04", value: 88 },
-//   { bottomLabel: "05", value: 60 },
-//   { bottomLabel: "06", value: 45 },
-//   { bottomLabel: "07", value: 72 },
-//   { bottomLabel: "08", value: 30 },
-//   { bottomLabel: "09", value: 88 },
-//   { bottomLabel: "10", value: 60 },
-//   isLandscape?"Feb 26":"Feb 2026",
-//   { bottomLabel: "11", value: 60 },
-//   { bottomLabel: "12", value: 45 },
-//   { bottomLabel: "13", value: 72 },
-//   { bottomLabel: "14", value: 30 },
-//   { bottomLabel: "15", value: 88 },
-//   { bottomLabel: "16", value: 10 },
-//   { bottomLabel: "17", value: 15 },
-//   { bottomLabel: "18", value: 20 },
-//   { bottomLabel: "19", value: 88 },
-//   { bottomLabel: "20", value: 60 },
-//   { bottomLabel: "21", value: 45 },
-//   { bottomLabel: "22", value: 72 },
-//   { bottomLabel: "23", value: 30 },
-//   { bottomLabel: "24", value: 88 },
-//   { bottomLabel: "25", value: 60 },
-//   { bottomLabel: "26", value: 60 },
-//   { bottomLabel: "27", value: 45 },
-//   { bottomLabel: "28", value: 72 },
-//   { bottomLabel: "29", value: 30 },
-//   { bottomLabel: "30", value: 88 }
-
-// ]}
-

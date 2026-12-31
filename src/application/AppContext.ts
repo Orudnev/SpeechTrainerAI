@@ -23,6 +23,12 @@ function isolate(tasks: readonly ReadonlyLearnTask[]): LearnTask[] {
 
 /** Atomic shared read view for the currently confirmed task projection. */
 export class AppContextStore {
+  private readonly phraseHistory: string[] = [];
+
+  getPreviousPhraseUid(): string | undefined {
+    return this.phraseHistory[this.phraseHistory.length - 1];
+  }
+
   private snapshot: SharedTaskSnapshot | null = null;
   // Copy on subscription changes so notification can iterate a stable list without copying it.
   private listeners: readonly ((snapshot: SharedTaskSnapshot) => void)[] = [];
@@ -63,7 +69,7 @@ export class AppContextStore {
   publishTaskSnapshot(input: Omit<SharedTaskSnapshot, 'taskList' | 'phraseUid' | 'reverseMode' | 'phraseScheduling' | 'phraseSchedulingRevision'> & {
     phraseScheduling?: PhraseSchedulingSnapshot;
     taskList: readonly ReadonlyLearnTask[]; phraseUid?: string | null; reverseMode?: boolean;
-  }): SharedTaskSnapshot {
+  }, navigation: 'next' | 'previous' = 'next'): SharedTaskSnapshot {
     const prior = this.snapshot?.phraseScheduling ?? schedulingSnapshot([]);
     const incoming = input.phraseScheduling ?? prior;
     const changed = incoming !== prior && (Object.keys(incoming).length !== Object.keys(prior).length ||
@@ -83,7 +89,7 @@ export class AppContextStore {
       selectedTaskName: input.selectedTaskName,
       phraseUid: input.phraseUid !== undefined ? input.phraseUid : this.snapshot?.phraseUid ?? null,
     });
-    return this.publish(next);
+    return this.publish(next, navigation);
   }
 
   /** Only for deeply frozen snapshots. Assignment completes publication before notifications. */
@@ -96,7 +102,17 @@ export class AppContextStore {
     return this.publish(preparedSnapshot);
   }
 
-  private publish(preparedSnapshot:SharedTaskSnapshot):SharedTaskSnapshot {
+  private publish(preparedSnapshot: SharedTaskSnapshot, navigation: 'next' | 'previous' = 'next'): SharedTaskSnapshot {
+    // Include automatic advances after a match, and consume history only on publication.
+    const prior = this.snapshot;
+    if (!prior || prior.selectedTaskName !== preparedSnapshot.selectedTaskName ||
+        prior.reverseMode !== preparedSnapshot.reverseMode) {
+      this.phraseHistory.length = 0;
+    } else if (navigation === 'previous') {
+      this.phraseHistory.pop();
+    } else if (prior.phraseUid && prior.phraseUid !== preparedSnapshot.phraseUid) {
+      this.phraseHistory.push(prior.phraseUid);
+    }
     this.snapshot = preparedSnapshot;
     const listeners = this.listeners;
     for (let index = 0; index < listeners.length; index++) {

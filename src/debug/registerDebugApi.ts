@@ -13,6 +13,8 @@ export function registerDebugApi(taskState: AppContextStore) {
 
   // Создаём глобальный объект dbg
   (global as any).dbg = {
+    taskState,
+    getSnapshot: () => taskState.getTaskSnapshot(),
     getSettingsValidationDiagnostics,
     list: (predicate?: () => boolean) => list(predicate, taskState.getTaskSnapshot()),
     listc: (predicate?: () => boolean) => listc(predicate, taskState.getTaskSnapshot()),

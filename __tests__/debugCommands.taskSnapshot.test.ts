@@ -72,6 +72,16 @@ describe('debug task-state consumers use the current AppContext snapshot', () =>
     delete (globalThis as any).dbg;
   });
 
+  it('exposes the active store and reads the latest snapshot on every call', () => {
+    const {taskState, getSnapshot} = (globalThis as any).dbg;
+    expect(taskState).toBe(store);
+    expect(getSnapshot()).toBeNull();
+    const first = store.publishTaskSnapshot(snapshot(false, ['blue'], 1));
+    expect(getSnapshot()).toBe(first);
+    const next = store.publishPhraseSelection(first.revision, null);
+    expect(getSnapshot()).toBe(next);
+  });
+
   it('uses the latest published reverseMode for listc and preserves the row output format', async () => {
     store.publishTaskSnapshot(snapshot(false, ['blue'], 1));
     log.mockClear();
