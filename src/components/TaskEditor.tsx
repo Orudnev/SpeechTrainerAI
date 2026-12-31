@@ -217,6 +217,7 @@ export function TaskEditor() {
   const [selectedTaskName, setSelectedTaskName] = useState('Default Task');
   const [plannedDayItemCountInput, setPlannedDayItemCountInput] = useState(0);
   const [tableData, setTableData] = useState<TaskDisplayItem[]>([]);
+  const [showPreview, setShowPreview] = useState(false);
   const [isPreviewDirty, setIsPreviewDirty] = useState(false);
   const [showSaveAs, setShowSaveAs] = useState(false);
   const [newTaskName, setNewTaskName] = useState('');
@@ -250,10 +251,15 @@ export function TaskEditor() {
   const selectedTaskNameRef = useRef('Default Task');
   const plannedDayItemCountInputRef = useRef(0);
 
+  // Navigation can leave the editor mounted. Keep the draft when returning
+  // from Trainer, but start by showing the task currently being trained.
+  useEffect(() => {
+    if (appContext?.currPage === 'task') setShowPreview(false);
+  }, [appContext?.currPage]);
+
   useEffect(() => {
     if (!appContext) return;
     const taskState = appContext.taskState;
-    let previousDirection = taskState.getTaskSnapshot()?.reverseMode;
     const acceptSnapshot = (snapshot: SharedTaskSnapshot) => {
       setConfirmedSnapshot(snapshot);
       const baseRevision = draftBaseRevisionRef.current;
@@ -261,11 +267,12 @@ export function TaskEditor() {
         setDraftStale(true);
         setApplyError('Task state changed while this draft was open. Reload before applying it.');
       }
-      if (snapshot.reverseMode === previousDirection) return;
-      previousDirection = snapshot.reverseMode;
+      // Initial loading builds the first preview when phrase content is ready.
+      if (!hasDataRef.current) return;
+      const schedulingChanged = previewRevision.current !== snapshot.phraseSchedulingRevision;
+      if (!schedulingChanged && isReverseRef.current === snapshot.reverseMode) return;
       isReverseRef.current = snapshot.reverseMode;
       setIsReverse(snapshot.reverseMode);
-      if (!hasDataRef.current) return;
 
       const recalculated = calculateTaskEditorTableData(
         previewRows(snapshot),
@@ -390,6 +397,23 @@ export function TaskEditor() {
   const topics = [...new Set(Object.values(confirmedSnapshot?.phraseScheduling ?? {}).map(row => row.topic))].sort();
   const selectedTopicsSet = new Set(selectedTopics);
   const currentTask = taskList.find(task => task.name === selectedTaskName);
+  const activeTask = confirmedSnapshot?.taskList.find(task => task.name === confirmedSnapshot.selectedTaskName);
+  const activeRows = useMemo(() => {
+    if (!hasData || !confirmedSnapshot || !activeTask) return [];
+    // The trainer uses the confirmed UID order, regardless of preview ranking.
+    return activeTask.itemUids.flatMap(uid => {
+      const row = confirmedSnapshot.phraseScheduling[uid];
+      if (!row) return [];
+      const text = content.current.get(uid);
+      return [convertToTaskDisplayItem({...row, a: text?.a ?? '', q: text?.q ?? ''}, confirmedSnapshot.reverseMode)];
+    });
+  }, [activeTask, confirmedSnapshot, hasData]);
+  const displayedRows = showPreview ? tableData : activeRows;
+  const membershipChanged = activeTask?.itemUids.length !== tableData.length ||
+    tableData.some((row, index) => row.uid !== activeTask?.itemUids[index]);
+  const previewStale = confirmedSnapshot?.phraseSchedulingRevision !== previewRevision.current;
+  const canApply = showPreview && !applyLocked && !draftStale &&
+    (isPreviewDirty || membershipChanged || previewStale);
   const taskOptions = useMemo(
     () =>
       taskList.map(task => ({
@@ -400,6 +424,7 @@ export function TaskEditor() {
   );
 
   function toggleTopic(topic: string) {
+    setShowPreview(true);
     const nextSelectedTopics = selectedTopicsSet.has(topic)
       ? selectedTopics.filter(currTopic => currTopic !== topic)
       : [...selectedTopics, topic];
@@ -420,6 +445,7 @@ export function TaskEditor() {
   }
 
   function handleTaskSelectionChange(nextSelectedTaskName: string) {
+    setShowPreview(true);
     console.log(nextSelectedTaskName);
     setSelectedTaskName(nextSelectedTaskName);
     selectedTaskNameRef.current = nextSelectedTaskName;
@@ -443,6 +469,7 @@ export function TaskEditor() {
   }
 
   function handlePlannedDayItemCountChange(value: number) {
+    setShowPreview(true);
     setPlannedDayItemCountInput(value);
     plannedDayItemCountInputRef.current = value;
     recalculateTaskEditorState(
@@ -454,6 +481,7 @@ export function TaskEditor() {
   }
 
   async function applyTaskPreview() {
+    if (!showPreview) return;
     if (appContext && applyPublicationFailedStores.has(appContext.taskState)) {
       setApplyLocked(true);
       return;
@@ -490,11 +518,15 @@ export function TaskEditor() {
         return;
       }
       applyingRef.current = true;
-      const result = await appContext.applyTask.execute({...projection, phraseSchedulingRevision:previewRevision.current});
+      const submitted = {...projection, phraseSchedulingRevision: previewRevision.current};
+      const result = await appContext.applyTask.execute(submitted);
       applyingRef.current = false;
 
       if (result.status === 'stale-preview') {
-        recalculateTaskEditorState(taskListRef.current, selectedTaskNameRef.current, plannedDayItemCountInputRef.current);
+        // The subscription normally refreshed the draft while Apply was queued.
+        if (previewRevision.current === submitted.phraseSchedulingRevision) {
+          recalculateTaskEditorState(taskListRef.current, selectedTaskNameRef.current, plannedDayItemCountInputRef.current);
+        }
         setIsPreviewDirty(true);
         setApplyError('Preview refreshed. Review the new phrases and press Apply again.');
         return;
@@ -520,6 +552,13 @@ export function TaskEditor() {
         console.warn('Task was applied and published to AppContext, but the compatibility mirror update failed', result.error);
       }
 
+      // A later scheduling publication may already have refreshed the preview.
+      if (previewRevision.current !== result.snapshot.phraseSchedulingRevision) {
+        draftBaseRevisionRef.current = result.snapshot.revision;
+        setIsPreviewDirty(true);
+        setApplyError('Preview refreshed. Review the new phrases and press Apply again.');
+        return;
+      }
       const confirmedTasks: LearnTask[] = result.snapshot.taskList.map(task => ({
         ...task,
         selectedTopics: [...task.selectedTopics],
@@ -538,6 +577,7 @@ export function TaskEditor() {
       setSelectedTaskName(result.snapshot.selectedTaskName);
       selectedTaskNameRef.current = result.snapshot.selectedTaskName;
       syncCurrentTaskInputs(confirmedTasks, result.snapshot.selectedTaskName);
+      setShowPreview(false);
       setIsPreviewDirty(false);
       draftBaseRevisionRef.current = result.snapshot.revision;
       setDraftStale(false);
@@ -728,11 +768,27 @@ export function TaskEditor() {
                   max={100}
                   onChange={handlePlannedDayItemCountChange}
                 />
-                {confirmedSnapshot?.phraseSchedulingRevision !== previewRevision.current && <Text>Preview is stale. Press Apply to refresh.</Text>}
+                <View style={styles.tableModes}>
+                  <Button
+                    style={styles.modeButton}
+                    mode={!showPreview ? 'contained' : 'outlined'}
+                    accessibilityState={{selected: !showPreview}}
+                    onPress={() => setShowPreview(false)}>
+                    Current Task
+                  </Button>
+                  <Button
+                    style={styles.modeButton}
+                    mode={showPreview ? 'contained' : 'outlined'}
+                    accessibilityState={{selected: showPreview}}
+                    onPress={() => setShowPreview(true)}>
+                    Task Preview
+                  </Button>
+                </View>
+                {showPreview && previewStale && <Text>Preview is stale. Press Apply to refresh.</Text>}
                 <View style={styles.previewActions}>
                   <Button
                     mode="contained"
-                    disabled={(!isPreviewDirty && confirmedSnapshot?.phraseSchedulingRevision === previewRevision.current) || applyLocked || draftStale}
+                    disabled={!canApply}
                     onPress={() => {
                       applyTaskPreview().catch(err => {
                         console.warn(
@@ -746,7 +802,8 @@ export function TaskEditor() {
                   <Button
                     mode="contained-tonal"
                     onPress={() => {
-                      setShowSaveAs(prev => !prev);
+                      setShowPreview(true);
+                      setShowSaveAs(prev => !showPreview || !prev);
                       setSaveAsError('');
                     }}>
                     Save as
@@ -765,7 +822,7 @@ export function TaskEditor() {
                   </Button>
                 </View>
                 {!!applyError && <Text accessibilityRole="alert" style={styles.errorText}>{applyError}</Text>}
-                {showSaveAs && (
+                {showPreview && showSaveAs && (
                   <View style={styles.saveAsBox}>
                     <TextInput
                       mode="outlined"
@@ -795,7 +852,9 @@ export function TaskEditor() {
                     )}
                   </View>
                 )}
-                <Text style={styles.sectionTitle}>Task Preview</Text>
+                <Text style={styles.sectionTitle}>
+                  {showPreview ? selectedTaskName : activeTask?.name} · {displayedRows.length}
+                </Text>
                 <ScrollView horizontal>
                   <DataTable style={styles.table}>
                     <View style={[styles.gridRow, styles.gridHeader]}>
@@ -818,7 +877,7 @@ export function TaskEditor() {
                         <Text style={styles.headerTextLeft}>Last seen</Text>
                       </View>
                     </View>
-                    {tableData.map((item, index) => (
+                    {displayedRows.map((item, index) => (
                       <View key={item.uid} style={styles.gridRow}>
                         <View style={[styles.indexColumn, styles.cellBox]}>
                           <Text style={styles.cellTextRight}>
@@ -906,6 +965,13 @@ const styles = StyleSheet.create({
   },
   sliderBlock: {
     gap: 8,
+  },
+  tableModes: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  modeButton: {
+    flex: 1,
   },
   previewActions: {
     flexDirection: 'row',

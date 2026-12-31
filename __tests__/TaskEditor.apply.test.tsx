@@ -1,5 +1,6 @@
 // @ts-nocheck
 import {schedulingSnapshot} from '../src/tasks/PhraseSchedulingPolicy';
+import {buildTaskItems} from '../src/tasks/taskBuilder';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {AppContext} from '../src/application/AppReactContext';
@@ -15,6 +16,10 @@ const mockInitialTask: LearnTask = {name: 'Default Task', selectedTopics: ['topi
   itemUids: ['phrase-1'], indf: 2, indr: 3};
 const mockPhrases = [{uid: 'phrase-1', topic: 'topic-a', q: 'question', a: 'answer'}];
 let mockPhraseRows = mockPhrases;
+jest.mock('../src/tasks/taskBuilder', () => {
+  const actual = jest.requireActual('../src/tasks/taskBuilder');
+  return {...actual, buildTaskItems: jest.fn(actual.buildTaskItems)};
+});
 function directionalPhrases() {
   const now = Date.now();
   return [
@@ -135,13 +140,16 @@ function makeTree(
 async function renderReady(result?: Parameters<typeof makeTree>[0], existingStore?: AppContextStore) {
   const {store, manager, trainingController, useCase} = makeTree(result, existingStore);
   let tree!: renderer.ReactTestRenderer;
-  await act(async () => {
-    tree = renderer.create(<AppContext.Provider value={{currPage: 'task', setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController, matchedOperation: {} as any, setTrainingDirection: {} as any}}>
+  const page = (currPage: 'main' | 'task') => (
+    <AppContext.Provider value={{currPage, setCurrPage: jest.fn(), taskState: store, taskManager: manager, applyTask: useCase, trainingController, matchedOperation: {} as any, setTrainingDirection: {} as any}}>
       <TaskEditor />
-    </AppContext.Provider>);
+    </AppContext.Provider>
+  );
+  await act(async () => {
+    tree = renderer.create(page('task'));
     await new Promise<void>(resolve => setImmediate(resolve));
   });
-  return {tree, store, manager, useCase};
+  return {tree, store, manager, useCase, page};
 }
 
 async function dirtyAndApply(tree: renderer.ReactTestRenderer) {
@@ -169,6 +177,169 @@ function directionUseCase(store: AppContextStore) {
 
 describe('TaskEditor Apply migration', () => {
   beforeEach(() => { jest.clearAllMocks(); mockPhraseRows = mockPhrases; });
+
+  it('refreshes membership and displayed Difficulty once from the delivered snapshot', async () => {
+    const store = new AppContextStore();
+    const rows = [...mockPhrases, {...mockPhrases[0], uid: 'second', dfcltF: 2}];
+    const initial = store.publishTaskSnapshot({phraseScheduling: schedulingSnapshot(rows),
+      taskList: [{...mockInitialTask, plannedDayItemCount: 1}], selectedTaskName: mockInitialTask.name,
+      phraseUid: 'phrase-1', revision: 1, commandGeneration: 1});
+    const {tree, manager} = await renderReady(undefined, store);
+    expect(buildTaskItems).toHaveBeenCalledTimes(1);
+    expect(tree.root.findAllByProps({children: 'phrase-1'}).length).toBeGreaterThan(0);
+    manager.getSnapshot = jest.fn(() => initial);
+    await act(async () => {
+      store.publishTaskSnapshot({...initial, phraseScheduling: schedulingSnapshot([
+        {...rows[0], dfcltF: 1}, rows[1],
+      ])});
+    });
+    expect(buildTaskItems).toHaveBeenCalledTimes(2);
+    expect(tree.root.findAllByProps({children: 'phrase-1'}).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({children: 1}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    act(() => tree.root.findByProps({testID: 'button-Task Preview'}).props.onPress());
+    expect(tree.root.findAllByProps({children: 'phrase-1'})).toHaveLength(0);
+    expect(tree.root.findAllByProps({children: 'second'}).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({children: 2}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    await act(async () => {
+      store.publishTaskSnapshot({...store.getTaskSnapshot(), revision: 2});
+    });
+    expect(buildTaskItems).toHaveBeenCalledTimes(2);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    tree.unmount();
+  });
+
+  it('opens on the actual reverse task and keeps a lower ranked phrase separate from the preview', async () => {
+    const store = new AppContextStore();
+    mockPhraseRows = [
+      {...mockPhrases[0], uid: 'priority', dfcltR: 4},
+      {...mockPhrases[0], uid: 'active', dfcltR: 3, mssR: 23.75},
+    ];
+    store.publishTaskSnapshot({phraseScheduling: schedulingSnapshot(mockPhraseRows),
+      taskList: [{...mockInitialTask, plannedDayItemCount: 1, itemUids: ['active']}],
+      selectedTaskName: mockInitialTask.name, reverseMode: true, phraseUid: 'active',
+      revision: 1, commandGeneration: 1});
+    const {tree, manager, useCase} = await renderReady(undefined, store);
+    manager.prepareProjection.mockImplementation(TaskManager.prototype.prepareProjection.bind(manager));
+    const visible = children => tree.root.findAllByProps({children}).length > 0;
+    const press = name => tree.root.findByProps({testID: 'button-' + name}).props.onPress();
+    expect(visible('active')).toBe(true);
+    expect(visible(3)).toBe(true);
+    expect(visible('23.75')).toBe(true);
+    expect(visible('priority')).toBe(false);
+    act(() => press('Apply'));
+    expect(useCase.execute).not.toHaveBeenCalled();
+    act(() => press('Task Preview'));
+    expect(visible('priority')).toBe(true);
+    expect(visible(4)).toBe(true);
+    expect(visible('active')).toBe(false);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    act(() => press('Current Task'));
+    expect(visible('active')).toBe(true);
+    expect(buildTaskItems).toHaveBeenCalledTimes(1);
+    act(() => press('Task Preview'));
+    await act(async () => { press('Apply'); });
+    expect(useCase.execute).toHaveBeenCalledWith(expect.objectContaining({itemUids: ['priority']}));
+    expect(store.getTaskSnapshot().taskList[0].itemUids).toEqual(['priority']);
+    expect(visible('priority')).toBe(true);
+    tree.unmount();
+  });
+
+  it('returns from Trainer to the current rows without discarding the edited preview', async () => {
+    const {tree, store, page} = await renderReady();
+    act(() => tree.root.findByProps({testID: 'chip-topic-b'}).props.onPress());
+    expect(tree.root.findAllByProps({children: 'b'}).length).toBeGreaterThan(0);
+    act(() => tree.update(page('main')));
+    const snapshot = store.getTaskSnapshot();
+    act(() => {
+      store.publishTaskSnapshot({...snapshot, phraseScheduling: schedulingSnapshot([
+        {...mockPhrases[0], dfcltF: 3}, snapshot.phraseScheduling.b,
+      ])});
+    });
+    act(() => tree.update(page('task')));
+    expect(tree.root.findAllByProps({children: 'b'})).toHaveLength(0);
+    expect(tree.root.findAllByProps({children: 3}).length).toBeGreaterThan(0);
+    act(() => tree.root.findByProps({testID: 'button-Task Preview'}).props.onPress());
+    expect(tree.root.findAllByProps({children: 'b'}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'chip-topic-b'}).props.accessibilityState.selected).toBe(true);
+    tree.unmount();
+  });
+
+  it('updates Difficulty in place without dirtying an unchanged task or rebuilding on duplicate notifications', async () => {
+    const {tree, store} = await renderReady();
+    const prior = store.getTaskSnapshot();
+    const phraseScheduling = schedulingSnapshot([
+      {...prior.phraseScheduling['phrase-1'], dfcltF: 3}, prior.phraseScheduling.b,
+    ]);
+    buildTaskItems.mockClear();
+    act(() => {
+      store.publishTaskSnapshot({...prior, phraseScheduling});
+      store.publishTaskSnapshot({...prior, phraseScheduling});
+    });
+    expect(buildTaskItems).toHaveBeenCalledTimes(1);
+    expect(tree.root.findAllByProps({children: 3}).length).toBeGreaterThan(0);
+    act(() => tree.root.findByProps({testID: 'button-Task Preview'}).props.onPress());
+    expect(tree.root.findAllByProps({children: 3}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    tree.unmount();
+  });
+
+  it('keeps a newer scheduling publication when the successful Apply result arrives late', async () => {
+    const {tree, store, useCase} = await renderReady();
+    useCase.execute.mockImplementationOnce(async projection => {
+      const result = await ApplyTaskUseCase.prototype.execute.call(useCase, projection);
+      store.publishTaskSnapshot({...result.snapshot, phraseScheduling: schedulingSnapshot([
+        {...mockPhrases[0], dfcltF: 2}, {uid: 'b', topic: 'topic-b'},
+      ])});
+      return result;
+    });
+    await dirtyAndApply(tree);
+    expect(tree.root.findAllByProps({children: 2}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    expect(JSON.stringify(tree.toJSON())).toContain('press Apply again');
+    tree.unmount();
+  });
+
+  it('uses the edited task, topics and limit once when scheduling and direction change together', async () => {
+    const store = new AppContextStore();
+    const rows = [...mockPhrases, {uid: 'b', topic: 'topic-b', dfcltF: 1, dfcltR: 1}];
+    const initial = store.publishTaskSnapshot({phraseScheduling: schedulingSnapshot(rows),
+      taskList: [mockInitialTask, {...mockInitialTask, name: 'Other'}],
+      selectedTaskName: mockInitialTask.name, revision: 1, commandGeneration: 1});
+    const {tree} = await renderReady(undefined, store);
+    const dropdown = () => tree.root.findByProps({testID: 'task-dropdown'});
+    const slider = () => tree.root.findByProps({label: 'Planned day item count'});
+    const topic = () => tree.root.findByProps({testID: 'chip-topic-b'});
+    act(() => dropdown().props.onChange({value: 'Other'}));
+    act(() => topic().props.onPress());
+    act(() => slider().props.onChange(1));
+    buildTaskItems.mockClear();
+    act(() => {
+      store.publishTaskSnapshot({...initial, reverseMode: true, phraseScheduling: schedulingSnapshot([
+        {...rows[0], dfcltR: 2}, {...rows[1], dfcltR: 3},
+      ])});
+    });
+    expect(buildTaskItems).toHaveBeenCalledTimes(1);
+    expect(buildTaskItems).toHaveBeenCalledWith(expect.objectContaining({
+      isReverse: true, plannedDayItemCount: 1, selectedTopics: ['topic-a', 'topic-b'],
+    }));
+    expect(dropdown().props.value).toBe('Other');
+    expect(slider().props.value).toBe(1);
+    expect(topic().props.accessibilityState.selected).toBe(true);
+    expect(tree.root.findAllByProps({children: 'b'}).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({children: 3}).length).toBeGreaterThan(0);
+    act(() => tree.root.findByProps({testID: 'button-Current Task'}).props.onPress());
+    expect(tree.root.findAllByProps({children: 'phrase-1'}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
+    act(() => tree.root.findByProps({testID: 'button-Task Preview'}).props.onPress());
+    expect(dropdown().props.value).toBe('Other');
+    expect(slider().props.value).toBe(1);
+    expect(topic().props.accessibilityState.selected).toBe(true);
+    expect(tree.root.findAllByProps({children: 'b'}).length).toBeGreaterThan(0);
+    expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(false);
+    tree.unmount();
+  });
 
   it('uses ApplyTaskUseCase, publishes the returned snapshot once, refreshes preview and clears dirty state', async () => {
     const {tree, store, manager, useCase} = await renderReady('applied');
@@ -242,7 +413,9 @@ describe('TaskEditor Apply migration', () => {
     await act(async () => { tree.root.findByProps({testID: 'chip-topic-b'}).props.onPress(); });
     expect(tree.root.findByProps({testID: 'chip-topic-b'}).props.accessibilityState.selected).toBe(true);
 
+    buildTaskItems.mockClear();
     await act(async () => { await directionUseCase(store).execute(nextReverse); });
+    expect(buildTaskItems).toHaveBeenCalledTimes(1);
 
     expect(tree.root.findAllByProps({children: nextUid}).length).toBeGreaterThan(0);
     expect(tree.root.findAllByProps({children: initialUid})).toHaveLength(0);
@@ -297,10 +470,16 @@ describe('TaskEditor Apply migration', () => {
     await waitForSignal(started);
     await act(async () => {
       store.publishTaskSnapshot({taskList: [{...mockInitialTask, indf: 3}], selectedTaskName: 'Default Task',
+        phraseScheduling: schedulingSnapshot([{...mockPhrases[0], dfcltF: 2}]),
         phraseUid: 'phrase-1', revision: 2, commandGeneration: 2});
+    });
+    expect(buildTaskItems).not.toHaveBeenCalled();
+    await act(async () => {
       loading.resolve(mockPhrases);
       await Promise.resolve();
     });
+    expect(buildTaskItems).toHaveBeenCalledTimes(1);
+    expect(tree.root.findAllByProps({children: 2}).length).toBeGreaterThan(0);
     expect(tree.root.findByProps({testID: 'button-Apply'}).props.disabled).toBe(true);
     expect(tree.root.findByProps({testID: 'task-dropdown'}).props.value).toBe('Default Task');
     expect((useCase as any).execute).not.toHaveBeenCalled();
@@ -503,25 +682,41 @@ describe('TaskEditor Apply migration', () => {
   });
 });
 
-it('keeps edits, rejects a stale preview and waits for explicit re-apply', async () => {
+it('refreshes once while Apply is queued and waits for explicit re-apply after stale-preview', async () => {
   mockPhraseRows = mockPhrases;
-  const {tree,store,manager} = await renderReady();
+  const {tree,store,manager,useCase} = await renderReady();
   const chip = () => tree.root.findByProps({testID:'chip-topic-b'});
   await act(async () => {chip().props.onPress();});
   const prior = store.getTaskSnapshot();
+  const apply = () => tree.root.findByProps({testID:'button-Apply'}).props.onPress();
+  const gate = deferred<void>();
+  useCase.execute.mockImplementationOnce(async projection => {
+    await gate.promise;
+    return ApplyTaskUseCase.prototype.execute.call(useCase, projection);
+  });
+  buildTaskItems.mockClear();
+  act(() => { apply(); });
+  expect(useCase.execute).toHaveBeenCalledWith(expect.objectContaining({
+    phraseSchedulingRevision: prior.phraseSchedulingRevision,
+  }));
   await act(async () => {
     store.publishTaskSnapshot({...prior,phraseScheduling:schedulingSnapshot([
       ...Object.values(prior.phraseScheduling),{uid:'added',topic:'topic-b'},
     ])});
   });
   const changed = store.getTaskSnapshot();
-  const apply = () => tree.root.findByProps({testID:'button-Apply'}).props.onPress();
-  await act(async () => {await apply();});
+  expect(tree.root.findAllByProps({children:'added'}).length).toBeGreaterThan(0);
+  await act(async () => {gate.resolve(); await useCase.execute.mock.results[0].value;});
+  expect(buildTaskItems).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(tree.toJSON())).toContain('press Apply again');
   expect(store.getTaskSnapshot()).toBe(changed);
   expect(manager.enqueuePublished).not.toHaveBeenCalled();
   expect(chip().props.accessibilityState.selected).toBe(true);
   expect(tree.root.findAllByProps({children:'added'}).length).toBeGreaterThan(0);
   await act(async () => {await apply();});
+  expect(useCase.execute).toHaveBeenLastCalledWith(expect.objectContaining({
+    phraseSchedulingRevision: changed.phraseSchedulingRevision,
+  }));
   expect(manager.enqueuePublished).toHaveBeenCalledTimes(1);
   tree.unmount();
 });
