@@ -67,6 +67,7 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
     public static native boolean nativeIsInitialized();
     public static native boolean nativeStartRecognition(String engineId, String sessionId, String modelPath);
     public static native void nativeStopRecognition(String engineId, String sessionId);
+    private static native void nativeBeginUtterance(String engineId, String sessionId);
     public static native void nativeDestroySession(String engineId, String sessionId);
     public static native void nativePushAudio(String engineId, String sessionId, short[] data, int frames);
 
@@ -685,6 +686,17 @@ public class RnJavaConnectorModule extends ReactContextBaseJavaModule {
                     failCreatedSessionLocked(runtime, "start-failed");
                 }
                 p.reject("START_FAILED", e);
+            }
+        }
+    }
+
+    @ReactMethod public void beginCommandUtterance(String engineId, String sessionId) {
+        synchronized (audioLock) {
+            AsrSessionRuntimeRegistry.Runtime runtime = sessionRuntimes.get(
+                    engineId, sessionId, AsrSessionRuntimeRegistry.Role.COMMAND);
+            if (runtime != null && runtime.state == AsrSessionRuntimeRegistry.State.ACTIVE
+                    && runtime.engine.needsExternalAudio()) {
+                nativeBeginUtterance(engineId, sessionId);
             }
         }
     }

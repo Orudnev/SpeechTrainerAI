@@ -22,10 +22,10 @@ describe('CommandAsrController', () => {
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: speak});
     controller.start('vosk-ru', 'session-1');
     expect(controller.state).toBe('WAITING_WAKE_WORD');
-    controller.handleResult(event('слушай'));
+    controller.handleResult(event('эхо'));
     expect(controller.state).toBe('RECOGNIZING_COMMAND');
-    controller.handleResult(event('слушай повтори последнее слово'));
-    controller.handleResult(event('слушай повтори последнее слово', 'final'));
+    controller.handleResult(event('эхо повтор'));
+    controller.handleResult(event('эхо повтор', 'final'));
     expect(controller.state).toBe('EXECUTING_COMMAND');
     await flush();
     expect(execute).toHaveBeenCalledTimes(1);
@@ -37,13 +37,13 @@ describe('CommandAsrController', () => {
     const execute = jest.fn().mockResolvedValue(undefined);
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: jest.fn().mockResolvedValue(undefined)});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай'));
-    controller.handleResult(event('повтори последнее слово'));
+    controller.handleResult(event('эхо'));
+    controller.handleResult(event('повтор'));
     expect(execute).not.toHaveBeenCalled();
     expect(controller.state).toBe('RECOGNIZING_COMMAND');
   });
 
-  test.each(['повтори последнее слово слушай', 'пожалуйста слушай'])('does not start timeout for misplaced wake word: %s', phrase => {
+  test.each(['повтор эхо', 'пожалуйста эхо'])('does not start timeout for misplaced wake word: %s', phrase => {
     const controller = new CommandAsrController({executeCommand: jest.fn(), speakAndWait: jest.fn(), timeoutMs: 10});
     controller.start('vosk-ru', 'session-1');
     controller.handleResult(event(phrase));
@@ -56,11 +56,11 @@ describe('CommandAsrController', () => {
     const execute = jest.fn().mockResolvedValue(undefined);
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: tts, timeoutMs: 10});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай пожалуйста'));
+    controller.handleResult(event('эхо пожалуйста'));
     expect(controller.state).toBe('RECOGNIZING_COMMAND');
     controller.stop();
     controller.start('vosk-ru', 'session-2');
-    controller.handleResult(event('слушай повтори последнее слово', 'partial', {sessionId: 'session-2'}));
+    controller.handleResult(event('эхо повтор', 'partial', {sessionId: 'session-2'}));
     expect(execute).toHaveBeenCalledTimes(1);
     await flush();
     expect(controller.state).toBe('WAITING_WAKE_WORD');
@@ -70,18 +70,18 @@ describe('CommandAsrController', () => {
     const execute = jest.fn().mockResolvedValue(undefined);
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: jest.fn().mockResolvedValue(undefined)});
     controller.start('vosk-ru', 'session-1');
-    for (const text of ['слушай', 'повтори', 'повтори последнее', 'повтори последнее слово']) {
+    for (const text of ['эхо', 'повтори', 'повтори последнее', 'повтор']) {
       controller.handleResult(event(text));
     }
-    controller.handleResult(event('повтори последнее слово', 'final'));
+    controller.handleResult(event('повтор', 'final'));
     expect(execute).not.toHaveBeenCalled();
 
     controller.start('vosk-ru', 'session-2');
-    for (const text of ['слушай', 'слушай повтори', 'слушай повтори последнее']) {
+    for (const text of ['эхо', 'эхо повтори', 'эхо повтори последнее']) {
       controller.handleResult(event(text, 'partial', {sessionId: 'session-2'}));
     }
-    controller.handleResult(event('слушай повтори последнее слово', 'partial', {sessionId: 'session-2'}));
-    controller.handleResult(event('слушай повтори последнее слово', 'final', {sessionId: 'session-2'}));
+    controller.handleResult(event('эхо повтор', 'partial', {sessionId: 'session-2'}));
+    controller.handleResult(event('эхо повтор', 'final', {sessionId: 'session-2'}));
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
@@ -90,9 +90,9 @@ describe('CommandAsrController', () => {
     const speak = jest.fn(() => tts.promise);
     const controller = new CommandAsrController({executeCommand: jest.fn(), speakAndWait: speak, timeoutMs: 5000});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай'));
+    controller.handleResult(event('эхо'));
     jest.advanceTimersByTime(4000);
-    controller.handleResult(event('слушай повтори'));
+    controller.handleResult(event('эхо повтори'));
     jest.advanceTimersByTime(1000);
     await flush();
     expect(speak).toHaveBeenCalledWith('Я слушаю. Какую команду выполнить?');
@@ -111,11 +111,11 @@ describe('CommandAsrController', () => {
       timeoutMs: 5000,
     });
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай'));
+    controller.handleResult(event('эхо'));
     jest.advanceTimersByTime(2000);
     controller.suspend();
     jest.advanceTimersByTime(10000);
-    controller.handleResult(event('слушай пауза'));
+    controller.handleResult(event('эхо пауза'));
     expect(execute).not.toHaveBeenCalled();
     expect(controller.state).toBe('RECOGNIZING_COMMAND');
 
@@ -137,9 +137,9 @@ describe('CommandAsrController', () => {
     const speak = jest.fn(() => tts.promise);
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: speak, timeoutMs: 10});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай'));
-    controller.handleResult(event('слушай пауза'));
-    controller.handleResult(event('слушай пауза'));
+    controller.handleResult(event('эхо'));
+    controller.handleResult(event('эхо пауза'));
+    controller.handleResult(event('эхо пауза'));
     jest.advanceTimersByTime(20);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(speak).not.toHaveBeenCalled();
@@ -154,7 +154,7 @@ describe('CommandAsrController', () => {
       speakAndWait: jest.fn().mockRejectedValue(new Error('tts failed')),
     });
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай пауза'));
+    controller.handleResult(event('эхо пауза'));
     await flush();
     expect(controller.state).toBe('WAITING_WAKE_WORD');
   });
@@ -164,14 +164,14 @@ describe('CommandAsrController', () => {
     const execute = jest.fn(() => execution.promise);
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: jest.fn().mockResolvedValue(undefined), timeoutMs: 10});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай'));
+    controller.handleResult(event('эхо'));
     controller.stop();
     jest.advanceTimersByTime(20);
     expect(controller.state).toBe('RECOGNIZING_COMMAND');
     controller.start('vosk-ru', 'session-2');
-    controller.handleResult(event('слушай пауза'));
+    controller.handleResult(event('эхо пауза'));
     expect(execute).not.toHaveBeenCalled();
-    controller.handleResult(event('слушай пауза', 'partial', {sessionId: 'session-2'}));
+    controller.handleResult(event('эхо пауза', 'partial', {sessionId: 'session-2'}));
     expect(execute).toHaveBeenCalledTimes(1);
     controller.stop();
     execution.resolve();
@@ -183,9 +183,9 @@ describe('CommandAsrController', () => {
     const execute = jest.fn();
     const controller = new CommandAsrController({executeCommand: execute, speakAndWait: jest.fn()});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай пауза', 'partial', {sessionRole: 'training'}));
-    controller.handleResult(event('слушай пауза', 'partial', {sessionId: 'other'}));
-    controller.handleResult(event('слушай пауза', 'partial', {engineId: 'vosk-en'}));
+    controller.handleResult(event('эхо пауза', 'partial', {sessionRole: 'training'}));
+    controller.handleResult(event('эхо пауза', 'partial', {sessionId: 'other'}));
+    controller.handleResult(event('эхо пауза', 'partial', {engineId: 'vosk-en'}));
     expect(execute).not.toHaveBeenCalled();
   });
 
@@ -193,7 +193,7 @@ describe('CommandAsrController', () => {
     const tts = deferred<void>();
     const controller = new CommandAsrController({executeCommand: jest.fn(), speakAndWait: () => tts.promise, timeoutMs: 1});
     controller.start('vosk-ru', 'session-1');
-    controller.handleResult(event('слушай'));
+    controller.handleResult(event('эхо'));
     jest.advanceTimersByTime(1);
     await flush();
     expect(controller.state).toBe('POST_ACTIONS');

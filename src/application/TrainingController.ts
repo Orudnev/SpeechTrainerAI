@@ -50,6 +50,7 @@ export function resolvePhraseSelection(
 /** Coordinates cursor navigation while keeping confirmed state in AppContextStore. */
 export class TrainingController {
   private nextPhraseInFlight: Promise<NextPhraseResult> | null = null;
+  private readonly skippedBySnapshot = new WeakMap<SharedTaskSnapshot, ReadonlySet<string>>();
 
   constructor(
     private readonly taskManager: TaskManager,
@@ -122,13 +123,28 @@ export class TrainingController {
       const direction = current.reverseMode ? 'reverse' : 'forward';
       const cursorKey = direction === 'reverse' ? 'indr' : 'indf';
       let phraseUid: string;
+      let skipped: Set<string> | undefined;
       if (navigation === 'previous') {
         const previous = this.appContext.getPreviousPhraseUid();
         if (!previous || !task.itemUids.includes(previous)) return {status: 'no-previous'};
         phraseUid = previous;
       } else {
-        const selection = selectPhrase({itemUids: task.itemUids, direction, now: Date.now(),
-          phrases: current.phraseScheduling, minimumRepeatIntervalMs: getAppSettingValue('minimumRepeatIntervalMs')});
+        // Skipping doesn't change difficulty or timestamps. Without exclusions
+        // the scheduler can keep returning the same highest-priority phrase.
+        skipped = new Set(this.skippedBySnapshot.get(current));
+        if (current.phraseUid) skipped.add(current.phraseUid);
+        const now = Date.now();
+        const choose = (excluded: ReadonlySet<string>) => selectPhrase({
+          itemUids: task.itemUids.filter(uid => !excluded.has(uid)),
+          direction, now, phrases: current.phraseScheduling,
+          minimumRepeatIntervalMs: getAppSettingValue('minimumRepeatIntervalMs'),
+        });
+        let selection = choose(skipped);
+        if (selection.status === 'no-eligible' && skipped.size > 1) {
+          skipped.clear();
+          if (current.phraseUid) skipped.add(current.phraseUid);
+          selection = choose(skipped);
+        }
         if (selection.status === 'no-eligible') return selection;
         phraseUid = selection.uid;
       }
@@ -147,6 +163,7 @@ export class TrainingController {
         throw error;
       }
       if (result.status !== 'committed') return {status: isCancelled() ? 'cancelled' : 'failed', reason: result};
+      if (skipped) this.skippedBySnapshot.set(result.snapshot, skipped);
       return {status: 'advanced', snapshot: result.snapshot};
     }, undefined, 'training').catch(reason => {
       if (reason && typeof reason === 'object' && (reason as {requiresReconciliation?: unknown}).requiresReconciliation === true) throw reason;

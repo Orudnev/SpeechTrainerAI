@@ -69,6 +69,23 @@ describe('TrainingController previousPhrase', () => {
 });
 
 describe('TrainingController nextPhrase', () => {
+  it('shows a different phrase on every consecutive voice skip and preserves back navigation', async () => {
+    const {state, controller} = setup();
+    const voice = new CommandExecutor(makeNextActions(controller));
+    for (const uid of ['u2', 'u3', 'u2']) {
+      await voice.execute('next_word');
+      expect(state.getTaskSnapshot()?.phraseUid).toBe(uid);
+    }
+    await voice.execute('previous_word');
+    expect(state.getTaskSnapshot()?.phraseUid).toBe('u3');
+  });
+
+  it('does not publish a false advance when only the current phrase is available', async () => {
+    const {controller, manager} = setup({task: makeTask(0, 0, ['u1'])});
+    expect(await controller.nextPhrase()).toEqual({status: 'no-eligible'});
+    expect(manager.advanceCursor).not.toHaveBeenCalled();
+  });
+
   it('persists and publishes one forward cursor transition with its phrase UID atomically', async () => {
     const {state, manager, controller} = setup();
     const observed: Array<[number, string | null]> = [];

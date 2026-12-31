@@ -18,12 +18,45 @@ const event = (text: string, overrides: Partial<AsrResultEvent> = {}): AsrResult
 const flushPromises = async () => { for (let index = 0; index < 10; index += 1) await Promise.resolve(); };
 
 describe('CommandAsrSessionManager', () => {
+  test.each([
+    ['эхо дальше', 'nextPhrase'],
+    ['эхо назад', 'previousPhrase'],
+    ['эхо повтор', 'repeatLastWord'],
+    ['эхо слово', 'suggestCurrentWord'],
+  ])('accepts consecutive %s without waiting for a final', async (phrase, method) => {
+    const action = jest.fn().mockResolvedValue(undefined);
+    const beginCommandUtterance = jest.fn();
+    const service = {
+      startSession: jest.fn().mockResolvedValue(identity),
+      stopSession: jest.fn(),
+      beginCommandUtterance,
+    } as unknown as AsrServiceImpl;
+    const manager = new CommandAsrSessionManager(service, undefined, undefined,
+      new CommandExecutor({[method]: action} as unknown as TrainerActions));
+    await manager.activate();
+    manager.handleResult(event('эхо'));
+    expect(beginCommandUtterance).not.toHaveBeenCalled();
+    for (let count = 1; count <= 2; count++) {
+      manager.handleResult(event(phrase));
+      manager.handleResult(event(phrase));
+      await flushPromises();
+      expect(action).toHaveBeenCalledTimes(count);
+      expect(beginCommandUtterance).toHaveBeenCalledTimes(count);
+      expect(beginCommandUtterance).toHaveBeenCalledWith(identity.engineId, identity.sessionId);
+    }
+    manager.handleResult(event(phrase, {type: 'final'}));
+    await flushPromises();
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(beginCommandUtterance).toHaveBeenCalledTimes(2);
+    await manager.deactivate();
+  });
+
   test('starts one Vosk command session and stops that exact role without touching Training', async () => {
     const startSession = jest.fn().mockResolvedValue(identity);
     const stopSession = jest.fn().mockResolvedValue(undefined);
     const pauseSession = jest.fn().mockResolvedValue(undefined);
     const resumeSession = jest.fn().mockResolvedValue(undefined);
-    const service = {startSession, stopSession, pauseSession, resumeSession} as unknown as AsrServiceImpl;
+    const service = {startSession, stopSession, pauseSession, resumeSession, beginCommandUtterance: jest.fn()} as unknown as AsrServiceImpl;
     const participants: Array<{pause: () => Promise<void>; resume: () => Promise<void>}> = [];
     const unregister = jest.fn();
     const tts = {
@@ -114,7 +147,7 @@ describe('CommandAsrSessionManager', () => {
     expect(manager.activeSession).toBeNull();
   });
 
-  test('routes repeat and next through the controller once and leaves previous/pause unimplemented', async () => {
+  test('routes repeat and next through the controller once and ignores unknown phrases and pause', async () => {
     const phraseHistory = ['Текущая фраза'];
     const spoken: string[] = [];
     const actions = {
@@ -122,6 +155,7 @@ describe('CommandAsrSessionManager', () => {
       nextWord: async () => { phraseHistory.push('Следующая фраза'); },
     };
     const service = {
+      beginCommandUtterance: jest.fn(),
       startSession: jest.fn().mockResolvedValue(identity),
       stopSession: jest.fn().mockResolvedValue(undefined),
     } as unknown as AsrServiceImpl;
@@ -135,8 +169,8 @@ describe('CommandAsrSessionManager', () => {
     expect(spoken).toEqual(['Текущая фраза']);
     expect(phraseHistory).toEqual(['Текущая фраза']);
 
-    manager.handleResult(event('эхо следующее слово'));
-    manager.handleResult(event('эхо следующее слово', {type: 'final'}));
+    manager.handleResult(event('эхо дальше'));
+    manager.handleResult(event('эхо дальше', {type: 'final'}));
     await flushPromises();
     expect(phraseHistory).toEqual(['Текущая фраза', 'Следующая фраза']);
 
@@ -170,6 +204,7 @@ describe('CommandAsrSessionManager', () => {
     };
     const speakAndWait = jest.fn().mockResolvedValue(undefined);
     const service = {
+      beginCommandUtterance: jest.fn(),
       startSession: jest.fn().mockResolvedValue(identity),
       stopSession: jest.fn().mockResolvedValue(undefined),
     } as unknown as AsrServiceImpl;

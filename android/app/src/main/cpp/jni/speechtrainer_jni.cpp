@@ -69,6 +69,11 @@ JNIEXPORT jboolean JNICALL Java_com_speechtrainerai_asr_VoskGrammarDebugSession_
 JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativePushAudio(JNIEnv*e,jclass,jstring ei,jstring si,jshortArray data,jint frames){std::string engine,session;if(!data||frames<=0||!str(e,ei,&engine)||!str(e,si,&session))return;jsize len=e->GetArrayLength(data);if(e->ExceptionCheck()){e->ExceptionClear();return;}if(frames!=len)return;jshort* p=e->GetShortArrayElements(data,nullptr);if(!p){if(e->ExceptionCheck())e->ExceptionClear();return;}try{gRegistry.push(engine,session,reinterpret_cast<int16_t*>(p),frames);}catch(...){}e->ReleaseShortArrayElements(data,p,JNI_ABORT);if(e->ExceptionCheck())e->ExceptionClear();}
 JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeStopRecognition(JNIEnv*e,jclass,jstring ei,jstring si){std::string engine,session;if(!str(e,ei,&engine)||!str(e,si,&session))return;try{gRegistry.stop(engine,session);}catch(...){}}
 JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeDestroySession(JNIEnv*e,jclass,jstring ei,jstring si){std::string engine,session;if(!str(e,ei,&engine)||!str(e,si,&session))return;try{gRegistry.destroy(engine,session);}catch(...){}}
+JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeBeginUtterance(JNIEnv* env,jclass,jstring ei,jstring si){
+    std::string engine, session;
+    if (!str(env,ei,&engine) || !str(env,si,&session)) return;
+    try { gRegistry.beginUtterance(engine,session); } catch(...) {}
+}
 JNIEXPORT void JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeShutdown(JNIEnv*,jclass){try{gRegistry.shutdown();}catch(...){}}
 JNIEXPORT jboolean JNICALL Java_com_speechtrainerai_rn_1java_1connector_RnJavaConnectorModule_nativeIsInitialized(JNIEnv*,jclass){return gRegistry.isInitialized()?JNI_TRUE:JNI_FALSE;}
 JNIEXPORT void JNICALL JNI_OnUnload(JavaVM*vm,void*){gRegistry.shutdown();JNIEnv*e=nullptr;if(vm->GetEnv((void**)&e,JNI_VERSION_1_6)==JNI_OK){std::lock_guard<std::mutex>l(gCallbackMutex);if(gModuleClass)e->DeleteGlobalRef(gModuleClass);gModuleClass=nullptr;gOnResult=nullptr;

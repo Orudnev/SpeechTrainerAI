@@ -55,6 +55,30 @@ static void callback(const char* e,const char* s,const char* t,const char* x,boo
 static void check(bool condition,const char* message){if(!condition){std::cerr<<"FAILED: "<<message<<std::endl;std::abort();}}
 static void settle(){std::this_thread::sleep_for(std::chrono::milliseconds(40));}
 
+static void repeatedCommandWithoutFinal(){
+    FakeVosk api;
+    SpeechEngineRegistry registry(api);
+    registry.init(callback);
+    check(registry.start("vosk-ru","cmd","model"),"start command recognizer");
+    short samples[8000] = {};
+    registry.push("vosk-ru","cmd",samples,8000);
+    {
+        std::unique_lock<std::mutex> lock(api.mutex);
+        check(api.cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return api.acceptedSamples[1].size() == 8000 && api.activeCalls == 0;
+        }), "first command processed before the boundary");
+    }
+    registry.beginUtterance("vosk-ru","cmd");
+    registry.push("vosk-ru","cmd",samples,8000);
+    registry.shutdown();
+    std::lock_guard<std::mutex> lock(eventsMutex);
+    check(events.size()==3 && events[0].type=="partial" && events[1].type=="partial"
+        && events[0].text==events[1].text && events[2].type=="final",
+        "same partial once per command, even without an intervening final");
+    check(api.resets==2,"reset on command boundary and stop");
+    events.clear();
+}
+
 static void independentSessionsAndStaleCalls(){
     FakeVosk api; SpeechEngineRegistry r(api);check(r.init(callback),"init");
     check(r.start("train","A","model-a"),"start A");check(r.start("command","B","model-b"),"start B");check(r.sessionCount()==2,"two registry entries");
@@ -168,4 +192,4 @@ static void identityStaysReservedUntilDestroyCleanup(){
     check(api.modelsCreated==api.modelsFreed&&api.recognizersCreated==api.recognizersFreed,"destroy identity race balances allocations");
 }
 
-int main(){independentSessionsAndStaleCalls();grammarRecognizerIsSeparateFromTraining();startDestroyAndShutdownRaces();failedInitializationAndRepeatedCycles();concurrentPushStopAndShutdownDrain();stoppedEngineCannotRestart();identityStaysReservedUntilDestroyCleanup();std::cout<<"All native Vosk lifecycle tests passed"<<std::endl;}
+int main(){repeatedCommandWithoutFinal();independentSessionsAndStaleCalls();grammarRecognizerIsSeparateFromTraining();startDestroyAndShutdownRaces();failedInitializationAndRepeatedCycles();concurrentPushStopAndShutdownDrain();stoppedEngineCannotRestart();identityStaysReservedUntilDestroyCleanup();std::cout<<"All native Vosk lifecycle tests passed"<<std::endl;}

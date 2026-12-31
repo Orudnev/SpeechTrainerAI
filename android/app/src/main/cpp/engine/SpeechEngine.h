@@ -24,6 +24,7 @@ public:
     bool startGrammar(const std::string& modelPath, const std::string& grammar);
 #endif
     void pushAudio(const int16_t* data, size_t frames);
+    void beginUtterance() { audioBuffer_.beginUtterance(); }
     void stop();
     void destroy();
 private:
@@ -52,6 +53,7 @@ public:
     bool startGrammar(const std::string& engineId, const std::string& sessionId, const std::string& modelPath, const std::string& grammar);
 #endif
     void push(const std::string& engineId, const std::string& sessionId, const int16_t* data, size_t frames);
+    void beginUtterance(const std::string& engineId, const std::string& sessionId);
     void stop(const std::string& engineId, const std::string& sessionId);
     void destroy(const std::string& engineId, const std::string& sessionId);
     void shutdown();

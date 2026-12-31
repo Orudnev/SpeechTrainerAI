@@ -217,6 +217,11 @@ export class AsrServiceImpl {
     await RnJavaConnector.pauseRecognitionSession(engineId, sessionId, sessionRole);
   }
 
+  beginCommandUtterance(engineId: AsrEngineId, sessionId: string): void {
+    // Fast Refresh can load this JS before the Android bridge is rebuilt.
+    RnJavaConnector.beginCommandUtterance?.(engineId, sessionId);
+  }
+
   // [CM_TA_03] [TT_TA_01] Возобновляет указанную native ASR identity.
   async resumeSession(engineId: AsrEngineId, sessionId: string, sessionRole: SessionRole): Promise<void> {
     await RnJavaConnector.resumeRecognitionSession(engineId, sessionId, sessionRole);

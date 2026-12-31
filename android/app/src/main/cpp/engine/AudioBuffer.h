@@ -25,8 +25,18 @@ public:
         buffer_.insert(buffer_.end(), data, data + frames);
     }
 
-    size_t pop(int16_t* out, size_t maxFrames) {
+    // Discard the tail of a consumed command. Take the boundary and the
+    // next samples under the same lock so new speech cannot precede reset.
+    void beginUtterance() {
         std::lock_guard<std::mutex> lock(mutex_);
+        buffer_.clear();
+        resetPending_ = true;
+    }
+
+    size_t pop(int16_t* out, size_t maxFrames, bool& reset) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reset = resetPending_;
+        resetPending_ = false;
 
         size_t n = std::min(maxFrames, buffer_.size());
 
@@ -51,6 +61,7 @@ public:
     }
 
 private:
+    bool resetPending_ = false;
     std::vector<int16_t> buffer_;
     size_t maxFrames_;
     mutable std::mutex mutex_;

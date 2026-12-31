@@ -92,12 +92,14 @@ export class CommandAsrSessionManager {
       return;
     }
 
+    const {engineId, sessionId} = identity;
     const controller = new CommandAsrController({
       executor: this.executor,
+      onPartialCommandAccepted: () => this.asr.beginCommandUtterance(engineId, sessionId),
       speakAndWait: text => this.tts.speakAndWait(text),
       log: (message, details) => console.log(message, details),
     });
-    controller.start(identity.engineId, identity.sessionId);
+    controller.start(engineId, sessionId);
     let unregisterTts = () => {};
     // [CM_TD_03] [TT_TD_01] Координирует suspend/resume controller с native session.
     unregisterTts = this.tts.registerPauseParticipant({

@@ -6,6 +6,7 @@ import {CommandExecutor} from './CommandExecutor';
 export type CommandAsrState = 'WAITING_WAKE_WORD' | 'RECOGNIZING_COMMAND' | 'EXECUTING_COMMAND' | 'POST_ACTIONS';
 export type CommandAsrDependencies = {
   executor?: CommandExecutor;
+  onPartialCommandAccepted?: () => void;
   /** @deprecated Compatibility for isolated legacy controller tests; production injects CommandExecutor. */
   executeCommand?: (commandId: CommandId) => Promise<void>;
   speakAndWait: (text: string) => Promise<void>;
@@ -101,6 +102,9 @@ export class CommandAsrController {
     const result = this.matcher.match(event.text);
     if (result.status === 'matched') {
       this.clearTimeout();
+      // Vosk normally clears its partial hypothesis at the final result.
+      // Acting early can interrupt that utterance before a final arrives.
+      if (event.type === 'partial') this.dependencies.onPartialCommandAccepted?.();
       void this.runCommand(result.commandId, this.generation);
       return;
     }

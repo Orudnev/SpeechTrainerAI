@@ -104,7 +104,12 @@ void SpeechEngine::destroy(){
 void SpeechEngine::recognitionLoop(){
     int16_t tmp[4000]; std::string lastPartial;
     try { while(recognition_.running || recognition_.drainPending){
-        size_t n=audioBuffer_.pop(tmp,4000);
+        bool reset = false;
+        size_t n=audioBuffer_.pop(tmp,4000,reset);
+        if (reset) {
+            api_.reset(recognizer_);
+            lastPartial.clear();
+        }
         if(n && recognizer_){
             if(api_.acceptWaveform(recognizer_,tmp,static_cast<int>(n))){emit("final",extractText(api_.result(recognizer_),"text"));lastPartial.clear();}
             else {auto p=extractText(api_.partialResult(recognizer_),"partial");if(!p.empty()&&p!=lastPartial){lastPartial=p;emit("partial",p);}}
@@ -141,6 +146,11 @@ bool SpeechEngineRegistry::startInternal(const std::string& e,const std::string&
 }
 void SpeechEngineRegistry::push(const std::string&e,const std::string&s,const int16_t*d,size_t n){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(!initialized_||shuttingDown_||i==sessions_.end())return;x=i->second;++inFlightOperations_;}x->pushAudio(d,n);{std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
 void SpeechEngineRegistry::stop(const std::string&e,const std::string&s){std::shared_ptr<SpeechEngine>x;{std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(key(e,s));if(i==sessions_.end()||shuttingDown_)return;x=i->second;++inFlightOperations_;}try{x->stop();}catch(...){} {std::lock_guard<std::mutex>l(mutex_);--inFlightOperations_;operationsDone_.notify_all();}}
+void SpeechEngineRegistry::beginUtterance(const std::string& engine, const std::string& session) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sessions_.find(key(engine, session));
+    if (initialized_ && !shuttingDown_ && it != sessions_.end()) it->second->beginUtterance();
+}
 void SpeechEngineRegistry::destroy(const std::string&e,const std::string&s){
     const auto k=key(e,s);std::shared_ptr<SpeechEngine>x;
     {std::lock_guard<std::mutex>l(mutex_);auto i=sessions_.find(k);if(i==sessions_.end()||shuttingDown_)return;
