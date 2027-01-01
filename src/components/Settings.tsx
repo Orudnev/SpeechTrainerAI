@@ -19,6 +19,12 @@ import {AppContext} from '../application/AppReactContext';
 import type {SharedTaskSnapshot} from '../application/AppContext';
 import { initSpeechDb } from '../db/speechDb';
 
+const MS_PER_SECOND = 1000;
+
+function readMinimumRepeatIntervalSeconds() {
+    return String(getAppSettingValue('minimumRepeatIntervalMs') / MS_PER_SECOND);
+}
+
 export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const app = useContext(AppContext);
     const directionChangeInFlight = useRef(false);
@@ -34,8 +40,8 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
     const [automaticDifficultyAdjustmentEnabled, setAutomaticDifficultyAdjustmentEnabled] = useState(
         getAppSettingValue('automaticDifficultyAdjustmentEnabled'),
     );
-    const [minimumRepeatIntervalMinutesDraft, setMinimumRepeatIntervalMinutesDraft] = useState(
-        String(getAppSettingValue('minimumRepeatIntervalMs') / 1000),
+    const [minimumRepeatIntervalSecondsDraft, setMinimumRepeatIntervalSecondsDraft] = useState(
+        readMinimumRepeatIntervalSeconds,
     );
     const editedMssRow = useRef<number | null>(null);
     const [mssIntervalTableDraft, setMssIntervalTableDraft] = useState<MssIntervalTable>(
@@ -62,7 +68,7 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
             setOpenAiApiKeyDraft(getAppSettingValue('openAiApiKey'));
             setRowsCloudDataSourceDraft(getAppSettingValue('rowsCloudDataSource'));
             setAutomaticDifficultyAdjustmentEnabled(getAppSettingValue('automaticDifficultyAdjustmentEnabled'));
-            setMinimumRepeatIntervalMinutesDraft(String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000));
+            setMinimumRepeatIntervalSecondsDraft(readMinimumRepeatIntervalSeconds());
             setMssIntervalTableDraft(getAppSettingValue('mssIntervalTable'));
             setHasData(true);
             setSettingsVersion(prev => prev + 1);
@@ -172,25 +178,23 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                 <Text style={styles.sectionTitle}>Minimum repeat interval (seconds)</Text>
                                 <TextInput
                                     mode="outlined"
-                                    value={minimumRepeatIntervalMinutesDraft}
+                                    accessibilityLabel="Minimum repeat interval (seconds)"
+                                    value={minimumRepeatIntervalSecondsDraft}
                                     keyboardType="numeric"
-                                    onChangeText={setMinimumRepeatIntervalMinutesDraft}
+                                    onChangeText={setMinimumRepeatIntervalSecondsDraft}
                                     onBlur={() => {
-                                        const seconds = Number(minimumRepeatIntervalMinutesDraft);
+                                        const seconds = Number(minimumRepeatIntervalSecondsDraft);
+                                        const intervalMs = seconds * MS_PER_SECOND;
                                         if (!Number.isSafeInteger(seconds) || seconds <= 0 ||
-                                            !Number.isSafeInteger(seconds * 1000)) {
-                                            setMinimumRepeatIntervalMinutesDraft(
-                                                String(getAppSettingValue('minimumRepeatIntervalMs') / 1000),
-                                            );
-                                            Alert.alert('Invalid interval', 'Enter a positive whole number of minutes.');
+                                            !Number.isSafeInteger(intervalMs)) {
+                                            setMinimumRepeatIntervalSecondsDraft(readMinimumRepeatIntervalSeconds());
+                                            Alert.alert('Invalid interval', 'Enter a positive whole number of seconds.');
                                             return;
                                         }
-                                        void setAppSettingValue('minimumRepeatIntervalMs', seconds * 1000)
+                                        void setAppSettingValue('minimumRepeatIntervalMs', intervalMs)
                                             .catch(error => {
                                                 console.warn('Failed to update minimum repeat interval', error);
-                                                setMinimumRepeatIntervalMinutesDraft(
-                                                    String(getAppSettingValue('minimumRepeatIntervalMs') / 1000),
-                                                );
+                                                setMinimumRepeatIntervalSecondsDraft(readMinimumRepeatIntervalSeconds());
                                             });
                                     }}
                                 />

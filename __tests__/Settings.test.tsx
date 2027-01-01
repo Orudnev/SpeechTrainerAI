@@ -1,4 +1,5 @@
 import React from 'react';
+import {Alert} from 'react-native';
 import {afterEach, beforeEach, describe, expect, jest, test} from '@jest/globals';
 import TestRenderer, {act} from 'react-test-renderer';
 import {Settings} from '../src/components/Settings';
@@ -139,6 +140,41 @@ describe('Settings text input drafts', () => {
   function inputByValue(value: string) {
     return inputs().find(input => input.props.value === value);
   }
+
+  function repeatIntervalInput() {
+    return renderer.root.find(instance =>
+      (instance.type as unknown) === 'MockTextInput' &&
+      instance.props.accessibilityLabel === 'Minimum repeat interval (seconds)',
+    );
+  }
+
+  test('loads seconds, saves milliseconds and shows one second after reopening', async () => {
+    mockStore.minimumRepeatIntervalMs = 60_000;
+    await renderAfterLoading();
+    expect(repeatIntervalInput().props.value).toBe('60');
+    act(() => repeatIntervalInput().props.onChangeText('1'));
+    act(() => repeatIntervalInput().props.onBlur());
+    expect(mockWrites).toMatchObject([{name: 'minimumRepeatIntervalMs', value: 1000}]);
+    await act(async () => { mockWrites[0].resolve(); });
+    act(() => renderer.unmount());
+    await renderAfterLoading();
+    expect(repeatIntervalInput().props.value).toBe('1');
+  });
+
+  test('rejects fractional seconds and restores the saved interval in seconds', async () => {
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    try {
+      mockStore.minimumRepeatIntervalMs = 1000;
+      await renderAfterLoading();
+      act(() => repeatIntervalInput().props.onChangeText('0.5'));
+      act(() => repeatIntervalInput().props.onBlur());
+      expect(alert).toHaveBeenCalledWith('Invalid interval', 'Enter a positive whole number of seconds.');
+      expect(mockWrites).toHaveLength(0);
+      expect(repeatIntervalInput().props.value).toBe('1');
+    } finally {
+      alert.mockRestore();
+    }
+  });
 
   test('offers only ASR configuration and continuation without reloading startup settings', async () => {
     const resume = jest.fn();
