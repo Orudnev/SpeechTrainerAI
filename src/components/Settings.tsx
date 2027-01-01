@@ -169,27 +169,27 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
                                         />
                                     </View>
                                 ))}
-                                <Text style={styles.sectionTitle}>Minimum repeat interval (minutes)</Text>
+                                <Text style={styles.sectionTitle}>Minimum repeat interval (seconds)</Text>
                                 <TextInput
                                     mode="outlined"
                                     value={minimumRepeatIntervalMinutesDraft}
                                     keyboardType="numeric"
                                     onChangeText={setMinimumRepeatIntervalMinutesDraft}
                                     onBlur={() => {
-                                        const minutes = Number(minimumRepeatIntervalMinutesDraft);
-                                        if (!Number.isSafeInteger(minutes) || minutes <= 0 ||
-                                            !Number.isSafeInteger(minutes * 60_000)) {
+                                        const seconds = Number(minimumRepeatIntervalMinutesDraft);
+                                        if (!Number.isSafeInteger(seconds) || seconds <= 0 ||
+                                            !Number.isSafeInteger(seconds * 1000)) {
                                             setMinimumRepeatIntervalMinutesDraft(
-                                                String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
+                                                String(getAppSettingValue('minimumRepeatIntervalMs') / 1000),
                                             );
                                             Alert.alert('Invalid interval', 'Enter a positive whole number of minutes.');
                                             return;
                                         }
-                                        void setAppSettingValue('minimumRepeatIntervalMs', minutes * 60_000)
+                                        void setAppSettingValue('minimumRepeatIntervalMs', seconds * 1000)
                                             .catch(error => {
                                                 console.warn('Failed to update minimum repeat interval', error);
                                                 setMinimumRepeatIntervalMinutesDraft(
-                                                    String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
+                                                    String(getAppSettingValue('minimumRepeatIntervalMs') / 1000),
                                                 );
                                             });
                                     }}
