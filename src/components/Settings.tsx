@@ -35,7 +35,7 @@ export function Settings({onContinue}: {onContinue?: () => void} = {}) {
         getAppSettingValue('automaticDifficultyAdjustmentEnabled'),
     );
     const [minimumRepeatIntervalMinutesDraft, setMinimumRepeatIntervalMinutesDraft] = useState(
-        String(getAppSettingValue('minimumRepeatIntervalMs') / 60_000),
+        String(getAppSettingValue('minimumRepeatIntervalMs') / 1000),
     );
     const editedMssRow = useRef<number | null>(null);
     const [mssIntervalTableDraft, setMssIntervalTableDraft] = useState<MssIntervalTable>(
